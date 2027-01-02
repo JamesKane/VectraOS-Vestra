@@ -19,6 +19,9 @@ Plain numbers are the C tree's and come from there with each sync
 | V1 | 2027-01-01 | What language is this tree written in? | **Vestra**, the system and `vx`, in parallel with the C tree. | 46 |
 | V2 | 2027-01-01 | How is the compiler pinned? | By commit of Vestra, in `.toolchain/PIN`, with its own standard library. Follows from V1. | 50 |
 | V3 | 2027-01-01 | Style? | What `vestrac fmt` writes; `./vx check` compares. Follows from V1. | 51 |
+| V4 | 2027-01-01 | Linux as a build host (49)? | Yes, set up later. The compiler has been tested there before. (Was VQ1.) | |
+| V5 | 2027-01-01 | Shared libraries (2)? | Vestra is to have them. What is missing is a bug for the compiler: [report](../compiler/libraries.md). (Was VQ2.) | |
+| V6 | 2027-01-01 | The interface generator of [system §3.5](../design/system.md)? | `comptime` and reflection first: it is one of the reasons the language has them. The bytes on the wire stay the same. (Was VQ3.) | |
 
 47 (no in-process hot reload) stands: it is about the system, not the language.
 
@@ -26,9 +29,7 @@ Plain numbers are the C tree's and come from there with each sync
 
 | # | Question | Recommendation |
 |---|---|---|
-| VQ1 | Linux as a build host (49): `vx` is built for macOS only, and Vestra has not been tried on Linux here. | Keep 49 as the aim; not before M2. |
-| VQ2 | Shared libraries (2): `vestrac` has not been shown to build one for a freestanding target. M3 needs them. | Settle before M3 starts; it may need work in the compiler. |
-| VQ3 | Does the interface generator of [system §3.5](../design/system.md) stay a program of its own, or do `comptime` and reflection replace it? The bytes on the wire must stay the same. | Try `comptime` first, at the start of M3. |
+| VQ4 | [System §11](../design/system.md) was written for C libraries and our own `ld`. Vestra's rules for libraries (SPEC §13) have the compiler write the interface hash, and make the checks in `vestra_start`. Which parts of §11 give way? | Settle with an LLD at the start of M3, once V5 is built. |
 
 ## Decided
 

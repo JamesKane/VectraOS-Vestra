@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause
+module mathlib
+
+public func twice(_ x: Int) -> Int { x + x }

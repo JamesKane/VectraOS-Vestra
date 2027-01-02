@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: BSD-2-Clause
+module app
+import mathlib
+
+public func run() -> Int32 { mathlib.twice(21).to[Int32]() }

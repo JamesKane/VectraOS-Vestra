@@ -9,7 +9,7 @@ the C tree's M00-1, which describes Clang, lld and the `module` files.
 How the compiler is found, the targets, the image forms, how `vx` is first built,
 packages, commands, the disk image and the QEMU harness.
 
-Not here yet: shared libraries (VQ2 in [open decisions](../../architecture/open-decisions.md)),
+Not here yet: shared libraries ([the compiler lacks them](../../compiler/libraries.md)),
 ELF notes and the interface hash (§3.5).
 
 ## 2. Ownership

@@ -1,0 +1,16 @@
+[package]
+name = "app"
+targets = ["vectraos-aarch64", "vectraos-x86_64"]
+
+[modules]
+"app" = ["app.vst"]
+
+[dependencies]
+platform = { path = "../platform" }
+mathlib = { path = "../mathlib" }
+
+[[image]]
+name = "app"
+kind = "program"
+main = "app.run"
+uses = ["mathlib"]

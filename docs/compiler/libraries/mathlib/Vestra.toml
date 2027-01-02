@@ -1,0 +1,14 @@
+[package]
+name = "mathlib"
+targets = ["vectraos-aarch64", "vectraos-x86_64"]
+
+[modules]
+"mathlib" = ["mathlib.vst"]
+
+[dependencies]
+platform = { path = "../platform" }
+
+[[image]]
+name = "mathlib"
+kind = "library"
+exports = ["mathlib"]

@@ -1,0 +1,16 @@
+[package]
+name = "root"
+targets = ["vectraos-aarch64", "vectraos-x86_64"]
+
+[modules]
+"root" = ["root.vst"]
+
+[dependencies]
+platform = { path = "../platform" }
+
+[[image]]
+name = "root"
+kind = "program"
+entry = "_start"
+exports = ["root"]
+panic = "hang"

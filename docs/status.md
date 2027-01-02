@@ -13,7 +13,7 @@ VectraOS is written twice, in parallel: in C23 (`../VectraOS`) and here in Vestr
 | 0 Toolchain | done | done, but for the shared library ([M00](milestones/M00-toolchain.md#result)) |
 | 1 Boot and kernel core | done, and mended since | done as of C's `d455063` ([retrospective](RETROSPECTIVE.md)); the catch-up below is open |
 | 2 Kernel IPC and objects | done | not started |
-| 3 System layer | done | not started; needs VQ2 and VQ3 settled |
+| 3 System layer | done | not started; waits for [shared libraries](compiler/libraries.md) in the compiler, and VQ4 |
 | 4 Drivers and isolation | done | not started |
 | 5 Remote loop | done | not started |
 | 6 Board session | under way | not started |
@@ -45,7 +45,8 @@ Fixed in both already: the other bugs in the [retrospective](RETROSPECTIVE.md#bu
 
 1. The catch-up above, as M2 builds on the scheduler, the spaces and the objects.
 2. M2, in the order of [its page](milestones/M02-ipc-objects.md), from [M02-1](milestones/lld/M02-1-ipc-waiting.md).
-3. Settle VQ2 and VQ3, then M3.
+3. M3, once the compiler builds [shared libraries](compiler/libraries.md) and VQ4 is settled. Its interfaces
+   are tried with `comptime` first (V6), which needs no libraries and can start before.
 
 **What can go on beside that.** Libraries without I/O depend only on `base` and are tested on the host, so they
 need no kernel work: in C these are `lib/crypto`, `noise`, `wire`, `manifest`, `fat32`, `inet`, `ninep`, `pci`,

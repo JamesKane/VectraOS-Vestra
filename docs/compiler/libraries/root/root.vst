@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: BSD-2-Clause
+module root
+
+public func answer() -> Int { 42 }
+
+@extern("C") public func _start() -> Never { while true {} }

@@ -69,3 +69,5 @@ Raw notes for the retrospective. Compiler: see `.toolchain/PIN`.
 26. Good: `check` covers every combination of target and feature that guards mention, in one run.
     Code for the other arch does not rot unnoticed. But a type error hides the flow errors after it.
 27. Good: arrays of values that cannot be copied (`[X.NONE; N]`) work with a `const`.
+28. **Shared libraries are not built** for a system of one's own (SPEC §13.3): [report](compiler/libraries.md).
+29. Vestra `a18464b` says it fixes 1, 5, 12 and 18. This tree still pins `1eddb165`.

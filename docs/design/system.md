@@ -213,7 +213,7 @@ before it serves. A raw `call` made around the carriage is not caught.
 ### 3.5 Interface definitions
 
 One source of truth per protocol, one generator. A protocol is described in an
-interface file; a generator (in the C tree a program in C; here question VQ3) writes the types, encode
+interface file; a generator (in the C tree a program in C; here `comptime` code if that serves, V6) writes the types, encode
 and decode, client, server dispatch and manual page. A
 protocol's **schema hash** (a generated fingerprint, not a version) is exchanged
 in attach; a mismatch fails the attach. No `@since`, no baselines, no version

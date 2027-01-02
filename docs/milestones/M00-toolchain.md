@@ -14,7 +14,7 @@ UEFI application, shared libraries and host test programs from Vestra source.
 | In | Out |
 |---|---|
 | `vestrac` and its library pinned by commit; targets and output contract ([M00-1](lld/M00-1-targets-and-output.md)) | C++, rv64 |
-| macOS as build host; Linux is open (VQ1) | |
+| macOS as build host; Linux comes later (V4) | |
 | `vx` skeleton in Vestra: build, disk image, FAT, QEMU runner | `vx` session commands (M5) |
 | repository layout, module graph, host test harness | |
 | the first C runtime pieces: memory and string functions, panic, formatting | heap, threads, collections (M2) |
@@ -69,7 +69,7 @@ None.
 
 ## Risks and unknowns
 
-- Shared libraries for a freestanding target (VQ2).
+- Shared libraries: the compiler does not build them yet ([report](../compiler/libraries.md)).
 
 ## Questions
 
@@ -84,4 +84,5 @@ None open.
 | the image built twice; differences reported | `./vx repro`: 12 outputs, none differ; a copy in another folder gave the same bytes |
 
 Run on macOS arm64 only. **Not done:** the dynamic `hello` and its shared
-library (VQ2), the interface hash and ELF notes, and a Linux build host (VQ1).
+library ([the compiler lacks them](../compiler/libraries.md)), the interface hash and ELF notes, and a
+Linux build host (V4).
