@@ -65,17 +65,24 @@ Fixed in both already: the other bugs in the [retrospective](RETROSPECTIVE.md#bu
 
 What step 2 rests on, in QEMU on both arches, debug and release:
 
-- Host: 12 tests through the system calls, among them random events on three cores that must leave no thread, deadline
+- Host: 13 tests through the system calls, among them random events on three cores that must leave no thread, deadline
   or byte behind; 4 models with 7 mutations (raise, address wait, cancel, registration).
 - **Broken on purpose**: 16 changes to the kernel's code in a copy. The first tests missed 6 of them. Two of those need a
   race that one host thread cannot make, and are mutations of the models instead; for the other four the tests were sharpened.
 - `userboot`: `wait.signal`, `wait.address`, `wait.set`, `wait.ends`, `wait.ping-pong`, and `kernel.many-waiters`
   with 10,000 threads asleep on one word, on one signal, and in a domain that is killed. C has the last name; the
   `wait.*` lines are this tree's until it has C's program `tests/m2/wait`.
-- Counted masked time with all that: 2.4 ms on arm64, 2.6 ms on amd64.
+- Counted masked time with all that: 2.9 ms on arm64, 2.2 ms on amd64. All 32 scenarios pass in release.
 
 Found on the way, and fixed: ended threads and contexts were on the slow reclaim queue (M01-2 §4.3), and a thread
 whose fault ended its domain faulted again until the domain's walk came to it.
+
+**A lost wakeup, found by one boot of many** (arm64, in `wait.set`; the run of all scenarios hung there for 180 s). A core
+ran queued work once more after it had picked its next thread, or none. Since M2 that work wakes threads, and one that
+was put on this same core was kicked by nobody: the core slept with a ready thread on its list. The work now comes
+before the pick (M01-4 §4.3), and `waits.woken-as-it-idles` fails without that. 30 arm64 boots in a row passed since;
+that this was the hang seen is inferred, as it was never caught in the act. **For the C tree**: `sched_next` has the
+same order, and `enqueue` does not kick its own core either. Read there, not reproduced.
 
 Not there yet: `addr_wait` takes an `owner` and lends it nothing, as donation comes with calls; a wait set takes
 signals, threads and domains only.

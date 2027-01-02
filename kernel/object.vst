@@ -336,8 +336,11 @@ public func work(steps: Int, reclaims: Int, _ k: inout lock.Held[0]) -> Bool {
         if let job = c[0].reclaim.pop() { run(c[0].reclaim, job, &k) } else { break }
     }
     while let job = c[0].dead.pop() { free(Name.decode(job)!, &k) }
-    !c[0].notify.isEmpty() || !c[0].reclaim.isEmpty()
+    hasWork()
 }
+
+/// Whether this core has queued work.
+public func hasWork() -> Bool { !here()[0].notify.isEmpty() || !here()[0].reclaim.isEmpty() }
 
 /// Forgets all that is queued (tests).
 public func reset() {

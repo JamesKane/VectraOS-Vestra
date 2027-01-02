@@ -30,6 +30,7 @@ public func all(_ r: inout harness.Runner) {
     r.run("waits.set", { => sets() })
     r.run("waits.set-limits", { => setLimits() })
     r.run("waits.set-ends", { => setEnds() })
+    r.run("waits.woken-as-it-idles", { => wokenAsItIdles() })
     r.run("waits.address", { => addresses() })
     r.run("waits.address-walk", { => addressWalks() })
     r.run("waits.seed", { => seeds() })
@@ -515,6 +516,23 @@ func setEnds() {
     let c = waiter(d, .waitsetWait, [other, out, 8, 0, 0, 0], &k)
     c.kill(&k)
     check(c.state() == .exited, "killed")
+}
+
+/// The last thread of a core ends, and by that wakes one that goes to the same core: it
+/// must not go idle with that one on its list, as nobody else would kick it.
+func wokenAsItIdles() {
+    var k = kernel.boot()
+    let (d, me) = threads.running(&k)
+    let (_, out) = pages(me, 1, &k)
+    let main = current()
+    let set = make(.waitsetCreate, &k)
+    let t = threads.spawn(d, 3, 0, 0, &k)
+    watch(set, handleOf(d, t, &k), 1, 1, &k)
+    _ = sched.start(t, &k)
+    begin(.waitsetWait, [set, out, 8, 0, 0, 0], &k)
+    check(threads.on(0, &k) == t.index, "only the other is left")
+    threads.quit(0, 0)
+    check(threads.on(0, &k) == main.index, "its end is heard before the core idles")
 }
 
 func addresses() {

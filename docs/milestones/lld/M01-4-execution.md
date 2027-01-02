@@ -192,7 +192,9 @@ read `kill` and the target's current priority, unlock; end it (§4.2) or kick if
 it outranks. A woken thread
 goes to its last core if idle, else to the least loaded among the fastest; if
 it lands on a busy core while another is idle, one idle core is kicked to
-steal; a core marks itself idle before its last look for work. An idle core takes the last-queued thread of the highest priority from
+steal; a core marks itself idle before its last look for work. **It runs its
+notify steps before that look, never after**: they wake threads, which may be put
+on its own list, and a core does not kick itself. An idle core takes the last-queued thread of the highest priority from
 the busiest. Every 2 ms a running core looks for a waiting thread that outranks
 its own. Run-queue locks are held one at a time.
 

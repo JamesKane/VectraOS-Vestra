@@ -559,6 +559,9 @@ public func next(_ k: inout lock.Held[0]) -> Thread? {
 
     // Idle before it looks: whoever queues a thread that it misses sees that, and kicks.
     c[0].busy.storeStrong(0)
+    // A thread that ended may have queued work, and that may wake one that comes to this
+    // core. So before it picks: nobody kicks a core for what it queues for itself.
+    _ = object.work(steps: 8, reclaims: 0, &k)
     let picked = pick(now, &k)
     c[0].yields.set(false)
     report(machine.core(), picked != nil)
@@ -579,8 +582,8 @@ public func next(_ k: inout lock.Held[0]) -> Thread? {
         chosen = t
         trace.event(.switched, b[0].id.get(), b[0].id.get(), 0)
     } else { trace.event(.switched, 0, 0, 0) }
-    // Threads that ended may have queued work.
-    c[0].hasWork.set(object.work(steps: 8, reclaims: 0, &k))
+    // More may have come since, from killed threads that it picked: that waits for the timer.
+    c[0].hasWork.set(object.hasWork())
     arm(now, left, &k)
     chosen
 }
