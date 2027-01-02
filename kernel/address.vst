@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Waiting on a word of memory (M02-1 §4.5). A word is known by its memory object and its
+// offset there, so threads of several domains meet on a shared page. The waiters are in a
+// fixed table of buckets, in the order in which they came.
+module kernel.address
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.lock
+import kernel.object
+import kernel.space
+import kernel.thread
+import kernel.wait
+
+typealias Status = abi.Status
+typealias Thread = thread.Thread
+
+/// Nodes of a bucket that one step looks at.
+const STEP: Int = 64
+const BUCKETS: Int = 256
+
+struct Bucket {
+    var waiters: wait.Queue
+    var arrivals: UInt64
+}
+static TABLE: [BUCKETS]lock.Lock[Bucket, lock.ADDRESS] = [
+    lock.Lock.of(Bucket(waiters: wait.noQueue(), arrivals: 0)); BUCKETS
+]
+
+func bucketOf(_ memory: UInt32, _ offset: UInt64) -> Int {
+    ((offset ^ memory.to[UInt64]() << 32) &* 0x9E37_79B9_7F4A_7C15 >> 56).to[Int]()
+}
+
+/// The current thread waits while the word at `va` is `expected`. None if the mapping was
+/// changed meanwhile: the call runs again.
+public func block(
+    _ t: Thread, _ space: space.Space, _ va: UInt64, _ expected: UInt32, _ until: wait.Until, _ k: inout lock.Held[0]
+) throws(Status) -> wait.Outcome? {
+    let word = try space.word(va, fill: true, &k)
+    let memory = word.memory.name
+    let offset = word.offset
+    let done: Result[wait.Outcome?, Status] = TABLE[bucketOf(memory.index, offset)].hold(&k, { b, k =>
+        // Whoever changes the word and then wakes takes this lock: it finds the waiter, or
+        // has changed the word already.
+        let now = if let found = space.read(va, memory, offset, &k) { found } else { return .ok(nil) }
+        if now != expected { return .err(.wouldBlock) }
+        do { try wait.check(t, until) } catch let why { return .err(why) }
+        b.arrivals += 1
+        t.at()[0].wait.arrival.set(b.arrivals)
+        t.at()[0].wait.key.set(offset)
+        b.waiters.add(t)
+        return .ok(.blocked(wait.arm(t, on: memory, until, cancellable: true, &k)))
+    })
+    match sink done {
+        case .ok(let outcome): outcome
+        case .err(let why): throw why
+    }
+}
+
+/// A wake in progress. The memory is held by whoever has this.
+public struct Walk {
+    public let memory: UInt32
+    public let offset: UInt64
+    /// How many to wake.
+    public let count: UInt64
+    public var woken: UInt64
+    /// Those who came later are not woken. 0 before the first step.
+    public var limit: UInt64
+}
+
+/// One step, by the current thread `t`, which keeps its place in the bucket until the next
+/// one. `true` when it is done.
+public func step(_ walk: inout Walk, _ t: Thread, _ k: inout lock.Held[0]) -> Bool {
+    var woken = wait.Woken.none()
+    let mine = Span.of(t.at()[0].wait)
+    let done = TABLE[bucketOf(walk.memory, walk.offset)].hold(&k, { b, _ =>
+        var i = b.waiters.first
+        if mine[0].cursor.get() {
+            i = mine[0].next.get()
+            b.waiters.remove(t)
+            mine[0].cursor.set(false)
+        } else { walk.limit = b.arrivals }
+        for _ in 0..<STEP {
+            if i == 0 || walk.woken >= walk.count { return true }
+            let w = wait.at(i)
+            i = wait.after(w)
+            let its = Span.of(w.at()[0].wait)
+            if its[0].cursor.get() { continue }
+            if its[0].arrival.get() > walk.limit { return true }
+            if its[0].key.get() != walk.offset || wait.source(w) != walk.memory { continue }
+            if wait.wake(w, &b.waiters, .results([0; 4]), &woken) { walk.woken += 1 }
+        }
+        if i == 0 || walk.woken >= walk.count { return true }
+        mine[0].cursor.set(true)
+        b.waiters.insert(t, before: i)
+        false
+    })
+    woken.finish(&k)
+    done
+}
+
+/// A waker that does not go on gives its place up.
+public func abandon(_ t: Thread, _ memory: UInt32, _ offset: UInt64, _ k: inout lock.Held[0]) {
+    if !t.at()[0].wait.cursor.get() { return }
+    TABLE[bucketOf(memory, offset)].hold(&k, { b, _ => b.waiters.remove(t) })
+    t.at()[0].wait.cursor.set(false)
+}
+
+/// For the winner of a wait on a word of this memory.
+public func forget(_ t: Thread, _ memory: UInt32, _ k: inout lock.Held[0]) {
+    TABLE[bucketOf(memory, t.at()[0].wait.key.get())].hold(&k, { b, _ => b.waiters.remove(t) })
+}
+
+/// Forgets every waiter (tests).
+public func reset(_ k: inout lock.Held[0]) {
+    for i in 0..<BUCKETS { TABLE[i].hold(&k, { b, _ => b = Bucket(waiters: wait.noQueue(), arrivals: 0) }) }
+}

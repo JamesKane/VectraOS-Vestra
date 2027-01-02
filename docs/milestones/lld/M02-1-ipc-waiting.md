@@ -47,8 +47,14 @@ that already exists (§4.4).
 object embeds one for its destructor, and Signal and Counter embed a second,
 `walk`, so the two are never one link. A walk node is queued only by whoever
 sets `walking` under the object's lock; it holds a pin; its step clears
-`walking` under that lock as it finishes. This changes M01-2 §2.1 and §4.3
-and `object.c`: the queues link nodes, each with its own step.
+`walking` under that lock as it finishes. This changes M01-2 §2.1 and §4.3:
+the queues link nodes, each with its own step.
+
+In this tree an object's header has both links, and a job on a queue is the
+object's name with one bit that says which of the two it is. A thread has a walk
+too: it tells the sets that watch it that it has ended, which its end cannot do
+on the spot, since a thread that this wakes may have been killed and would end in
+turn.
 
 ### 2.2 The call
 
@@ -97,9 +103,11 @@ looks the record up by page, and acts only if it still names this call.
 ### 2.3 Timers
 
 The per-core deadline heap of M01-4 §4.4 holds `struct timer` nodes (deadline,
-latest, a kind), embedded in threads and calls, keyed by `latest`. It is a
-treap: M1's leftist heap found the node to remove by search, which many equal
-keys made linear and deeply recursive. A thread's
+latest, a kind), embedded in threads and calls, keyed by `latest`. In C it is a
+treap, since M1's leftist heap found the node to remove by search. Here it stays a
+leftist heap: its nodes know their parent, so that a removal searches nothing,
+and a merge goes down right spines only, to a depth of
+at most 2 log n. A thread's
 node serves budget throttling and every wait's deadline except a call's; a
 call's deadline is its own node, so that it bounds the call whether or not
 anyone is waiting.
@@ -315,12 +323,14 @@ by a cancellable wait before it arms.
 **Signal.** `raise` ORs the bits, then walks the waiters in arrival order: for
 each whose mask meets the bits, claim, give it `bits & mask`, clear those,
 unlink. It stops when no bits are left or the list ends. **Bounded**: at most 32
-waiters are looked at inline; if more remain it leaves a cursor node in the
-list, sets `walking` and queues the signal's walk node on the notify queue,
+waiters are looked at inline; if more remain it notes the next one as the queue's
+cursor, sets `walking` and queues the signal's walk node on the notify queue,
 whose step does 32 more. While `walking`, further raises only OR their bits and
 set `again`, which makes the walk **finish its pass and then make one more** from
 the head (starting over at once would let repeated raises of a bit nobody takes
-keep the walk from ever reaching a later waiter). A waiter that links
+keep the walk from ever reaching a later waiter). The cursor moves on when the
+waiter that it names leaves the queue: there is one walk at most, so no node
+of its own has to stand in the list. A waiter that links
 while a walk is pending tests the bits itself under the lock, so it needs no
 walk.
 
@@ -350,33 +360,40 @@ resolve again **without filling**, and if the page is absent or the address no
 longer gives that key, unlock and restart; compare the word, link, arm. The
 linked wait pins the memory. `owner` donates (M01-4 §4.5). `addr_wake(count)`
 takes the bucket, notes the latest arrival number, and walks: at most 64 nodes a
-step, then it leaves a cursor node in `thread->op` and restarts the call, waking
-no waiter that arrived after it began. A waker killed half way takes its cursor
+step, then it leaves a cursor in the list and restarts the call, waking
+no waiter that arrived after it began. There may be many wakers in one bucket, so
+here the cursor is a node: the waker's own link, which it does not need, as it is
+not waiting. A waker killed half way takes its cursor
 off (the op's release, under the bucket lock): the wake is cut short, as if it
 had died just before. `thread_exit` does the same walk, waking all, before the
 thread is marked exited. Waiters of other keys in the same bucket cost a walk
 extra steps; that is accepted.
 
-**Ending a rewound wait.** One that ended with `TIMED_OUT`, `CANCELED` or a
-source's end is completed by the common entry, from the wait's reason, before it
-looks up any handle: so a source that ended answers `REVOKED`, though the handle
-has gone, and the operation's `thread->op` is released.
+**How a wait ends.** Whoever wins it writes the outcome into the thread's saved
+registers: a result or a status, and the thread goes on behind the call. Only an
+event that the thread has to collect itself (a wait set's, the seed's) backs the
+program counter up, and the call runs again. So a source that ended answers
+`REVOKED` though the handle has gone, and nothing is left for the entry to
+complete. (In C every wait with out-buffers is rewound, and the common entry
+completes it from its reason.)
 
 **Waking a killed thread.** The winner of a wake ends a killed thread instead of
 making it ready. A winner that holds a source's lock (an event) may not, since
-ending takes locks of lower rank: it queues the thread's own work node on the
-notify queue.
+ending takes locks of lower rank: it collects those that it has won, in a list
+through their links, and makes them ready or ends them once the lock is released.
+The type of that list is linear: a path that forgets it does not compile.
 
 **Cancel.** `thread_cancel` sets the mark and claims a cancellable wait (M01-4
-§4.2). The thread consumes the mark.
+§4.2). Whoever wins a wait as canceled takes the mark, and a thread that finds one
+before it arms does.
 
 ### 4.6 Wait_Set
 
 A set has at most 63 registrations; a source at most 8 sets. Each is a record of
 its own, charged to the set's account when it is made (63 do not fit the set's
 slot). A registration is
-(source weak, pinned; mask; cookie; threshold; `level`; a generation of its
-slot). `level` is the source's condition as this set sees it: the source writes
+(source weak, pinned; mask; cookie; threshold; `level`; a serial number that is
+never used again). `level` is the source's condition as this set sees it: the source writes
 it, under both locks, on every change that can alter it (raise, take of bits,
 queue empty or not, call DONE or collected, counter signal, domain or thread
 end). So `waitset_wait` reads only the set.
@@ -385,14 +402,15 @@ end). So `waitset_wait` reads only the set.
   compute `level` at once. Both full: `LIMIT`.
 - **Remove**: under the set lock take a **second pin** beside the
   registration's own (the slot is certain while that one exists, ended or not)
-  and note the slot's generation; unlock; lock source, then set; if the
-  generation is the same, unlink and drop the registration's pin; drop the
+  and note the serial number; unlock; lock source, then set; if the
+  number is the same, unlink and drop the registration's pin; drop the
   second **after both unlocks** (it may be the last, and free the slot). This
   works on a dead source. A registration already marked gone has no pin and no
   link: it is cleared under the set lock alone. By cookie (source 0) it does
   this for each match, one a step.
 - **Wait**: under the set lock collect up to `max` registrations with a nonzero
-  `level`, starting where the last wait stopped; none: arm. A source that makes
+  `level`; those reported go to the back of the set's list, so that all have
+  their turn; none: arm. A source that makes
   a level nonzero claims the armed waiter. The woken wait is rewound and
   collects again. A second waiter is `BUSY`. Output is checked before anything
   is consumed, and a `gone` registration is removed only after it was copied.

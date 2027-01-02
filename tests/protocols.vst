@@ -6,6 +6,7 @@ module tests.protocols
 import kernel.protocols
 import tests.checker
 import tests.harness
+import tests.models
 
 public func all(_ r: inout harness.Runner) {
     r.run("model.lifetime", { => lifetimes() })
@@ -16,31 +17,6 @@ public func all(_ r: inout harness.Runner) {
 }
 
 typealias Cell = checker.Cell
-
-func passes[M: checker.Model & Trivial](_ m: M, _ what: StrConst) {
-    let o = checker.explore(m)
-    harness.check(o.failure == nil, what)
-    harness.check(o.executions > 10, "a model with more than one order")
-    if let f = o.failure { harness.check(false, f) }
-}
-
-func fails[M: checker.Model & Trivial](_ m: M, _ what: StrConst) {
-    harness.check(checker.explore(m).failure != nil, what)
-}
-
-/// Something that is counted beside the protocol, and is no step of it.
-func add(_ word: Int, _ n: Int) -> UInt64 {
-    let c = Cell.at(word)
-    c.set(c.get() &+ n.toWrapping[UInt64]())
-    c.get()
-}
-func note(_ word: Int) -> Bool { Cell.at(word).get() != 0 }
-
-func lock(_ word: Int) using Suspend {
-    while Cell.at(word).exchangeAcqRel(1) != 0 { checker.yield() }
-}
-/// Strong, so that the checker cannot hold it in a buffer while another thread spins.
-func unlock(_ word: Int) using Suspend { Cell.at(word).storeStrong(0) }
 
 // ---- one object: ended once, never reused while pinned or referenced ----
 
@@ -63,8 +39,8 @@ struct Lifetime {
 
     func unpin() using Suspend {
         if self.life().unpin() {
-            checker.require(!note(USERS), "freed while it is used")
-            _ = add(FREED, 1)
+            checker.require(!models.note(USERS), "freed while it is used")
+            _ = models.add(FREED, 1)
         }
     }
 
@@ -89,14 +65,14 @@ struct Lifetime {
 
     func borrow() using Suspend {
         if !self.life().pin(1) { return }
-        _ = add(USERS, 1)
-        checker.require(!note(FREED), "pinned when it was free")
+        _ = models.add(USERS, 1)
+        checker.require(!models.note(FREED), "pinned when it was free")
         var held = true
         if self.blindHold { _ = Cell.at(1).addRelaxed(1) } else { held = self.life().hold() }
-        _ = add(USERS, -1)
+        _ = models.add(USERS, -1)
         self.unpin()
         if held {
-            checker.require(!note(FREED), "a ref keeps the slot")
+            checker.require(!models.note(FREED), "a ref keeps the slot")
             self.drop()
         }
     }
@@ -107,8 +83,8 @@ struct Lifetime {
                 checker.yield()
                 continue
             }
-            checker.require(!note(FREED), "destroyed when it was free")
-            _ = add(DESTROYED, 1)
+            checker.require(!models.note(FREED), "destroyed when it was free")
+            _ = models.add(DESTROYED, 1)
             if !self.bareEnd { self.unpin() }
             return
         }
@@ -143,10 +119,10 @@ extension Lifetime: checker.Model {
 func lifetimes() {
     let all: [4]Role = [.closer, .borrower, .destroyer, .destructor]
     let two: [4]Role = [.closer, .borrower, .borrower, .destructor]
-    passes(Lifetime(roles: all, blindHold: false, bareEnd: false), "lifetime")
-    passes(Lifetime(roles: two, blindHold: false, bareEnd: false), "lifetime, two borrowers")
-    fails(Lifetime(roles: two, blindHold: true, bareEnd: false), "a hold that does not look is caught")
-    fails(Lifetime(roles: all, blindHold: false, bareEnd: true), "an end without a pin is caught")
+    models.passes(Lifetime(roles: all, blindHold: false, bareEnd: false), "lifetime")
+    models.passes(Lifetime(roles: two, blindHold: false, bareEnd: false), "lifetime, two borrowers")
+    models.fails(Lifetime(roles: two, blindHold: true, bareEnd: false), "a hold that does not look is caught")
+    models.fails(Lifetime(roles: all, blindHold: false, bareEnd: true), "an end without a pin is caught")
 }
 
 // ---- a domain: its job is queued at one place at a time, and it reaps once, after the
@@ -167,14 +143,14 @@ struct Reaping {
     }
     func pop() using Suspend { _ = Cell.at(QUEUED).addAcqRel(UInt64.max) }
     func leave() using Suspend {
-        _ = add(ALIVE, -1)
+        _ = models.add(ALIVE, -1)
         if self.state().countOut() != .nothing { self.push() }
     }
     func kill() using Suspend { if self.state().kill() { self.push() } }
 
     func job() using Suspend {
         for _ in 0..<40 {
-            if note(REAPS) { return }
+            if models.note(REAPS) { return }
             if Cell.at(QUEUED).loadAcquire() == 0 {
                 checker.yield()
                 continue
@@ -186,9 +162,9 @@ struct Reaping {
                 if on { self.push() }
             } else {
                 checker.require(self.state().phase() == .reaping, "the job in a wrong phase")
-                checker.require(!note(ALIVE), "reaped with a thread alive")
+                checker.require(!models.note(ALIVE), "reaped with a thread alive")
                 self.pop()
-                _ = add(REAPS, 1)
+                _ = models.add(REAPS, 1)
             }
         }
     }
@@ -208,7 +184,7 @@ extension Reaping: checker.Model {
             case 1: self.leave()
             case 2: self.kill()
             case _: if self.secondKiller { self.kill() } else if self.state().countIn() {
-                _ = add(ALIVE, 1)
+                _ = models.add(ALIVE, 1)
                 self.leave()
             }
         }
@@ -217,9 +193,9 @@ extension Reaping: checker.Model {
 }
 
 func domains() {
-    passes(Reaping(secondKiller: false, latePop: false), "domain reap")
-    passes(Reaping(secondKiller: true, latePop: false), "domain reap, two killers")
-    fails(Reaping(secondKiller: false, latePop: true), "a job that is popped late is caught")
+    models.passes(Reaping(secondKiller: false, latePop: false), "domain reap")
+    models.passes(Reaping(secondKiller: true, latePop: false), "domain reap, two killers")
+    models.fails(Reaping(secondKiller: false, latePop: true), "a job that is popped late is caught")
 }
 
 // ---- CPU time: a reader beside the core that stops the clock ----
@@ -249,8 +225,8 @@ extension Time: checker.Model {
 }
 
 func times() {
-    passes(Time(unheld: false), "cpu time")
-    fails(Time(unheld: true), "a reading that is not held is caught")
+    models.passes(Time(unheld: false), "cpu time")
+    models.fails(Time(unheld: true), "a reading that is not held is caught")
 }
 
 // ---- one thread that blocks, and those that would wake it ----
@@ -289,21 +265,21 @@ struct Block {
     func enqueue() using Suspend {
         let left = Cell.at(LEFT).loadRelaxed()
         checker.require(left == 1, "enqueued while its core holds it")
-        _ = add(ENQUEUED, 1)
+        _ = models.add(ENQUEUED, 1)
     }
 
     /// The winner's duties. `held`: it has the source's lock.
     func finish(held: Bool) using Suspend {
-        _ = add(WOKEN, 1)
-        if note(HEAP) {
-            lock(DEADLINE)
+        _ = models.add(WOKEN, 1)
+        if models.note(HEAP) {
+            models.lock(DEADLINE)
             Cell.at(HEAP).set(0)
-            unlock(DEADLINE)
+            models.unlock(DEADLINE)
         }
-        if note(LINKED) {
-            if !held { lock(SOURCE) }
+        if models.note(LINKED) {
+            if !held { models.lock(SOURCE) }
             Cell.at(LINKED).set(0)
-            if !held { unlock(SOURCE) }
+            if !held { models.unlock(SOURCE) }
         }
         let mine = self.onCore().makeReady()
         if mine || self.fault == .enqueuedEarly { self.enqueue() }
@@ -316,13 +292,13 @@ struct Block {
     func block() using Suspend {
         Cell.at(LEFT).storeRelaxed(0)
         self.onCore().enter()
-        lock(SOURCE)
-        if note(SIGNALED) {
+        models.lock(SOURCE)
+        if models.note(SIGNALED) {
             // What it waits for has happened: it has its answer.
             Cell.at(SIGNALED).set(0)
-            unlock(SOURCE)
-            _ = add(WOKEN, 1)
-            _ = add(ENQUEUED, 1)
+            models.unlock(SOURCE)
+            _ = models.add(WOKEN, 1)
+            _ = models.add(ENQUEUED, 1)
             return
         }
         let before = self.fault == .checkedFirst && Cell.at(KILL).loadStrong() != 0
@@ -330,12 +306,12 @@ struct Block {
         if self.fault == .armedFirst { armed = self.arm() }
         Cell.at(LINKED).set(1)
         if self.timed {
-            lock(DEADLINE)
+            models.lock(DEADLINE)
             Cell.at(HEAP).set(1)
-            unlock(DEADLINE)
+            models.unlock(DEADLINE)
         }
         if self.fault != .armedFirst { armed = self.arm() }
-        unlock(SOURCE)
+        models.unlock(SOURCE)
         let killed = if self.fault == .checkedFirst { before } else { Cell.at(KILL).loadStrong() != 0 }
         let canceled = self.cancellable && Cell.at(CANCEL).loadStrong() != 0
         if killed || canceled {
@@ -348,16 +324,16 @@ struct Block {
     func wake(_ w: Waker) using Suspend {
         match w {
             case .event: {
-                lock(SOURCE)
-                if note(LINKED) {
+                models.lock(SOURCE)
+                if models.note(LINKED) {
                     if self.wait().claim(self.wait().peek(), .event) { self.finish(held: true) }
                 } else { Cell.at(SIGNALED).set(1) }
-                unlock(SOURCE)
+                models.unlock(SOURCE)
             }
             case .timer: {
-                lock(DEADLINE)
-                let won = note(HEAP) && self.wait().claim(self.wait().peek(), .timeout)
-                unlock(DEADLINE)
+                models.lock(DEADLINE)
+                let won = models.note(HEAP) && self.wait().claim(self.wait().peek(), .timeout)
+                models.unlock(DEADLINE)
                 if won { self.finish(held: false) }
             }
             case .cancel: {
@@ -387,7 +363,7 @@ extension Block: checker.Model {
     func done() {
         checker.require(Cell.at(WOKEN).get() == 1, "woken once")
         checker.require(Cell.at(ENQUEUED).get() == 1, "made ready once")
-        checker.require(!note(LINKED) && !note(HEAP), "on no queue any more")
+        checker.require(!models.note(LINKED) && !models.note(HEAP), "on no queue any more")
     }
 }
 
@@ -417,7 +393,7 @@ extension Stale: checker.Model {
         for _ in 0..<2 {
             if self.sameSerial { Cell.at(WORD).storeStrong(0) }
             let armed = w.arm(cancellable: true)
-            _ = add(LINKED, 1)
+            _ = models.add(LINKED, 1)
             _ = w.claim(armed, .event)
         }
     }
@@ -425,16 +401,16 @@ extension Stale: checker.Model {
 }
 
 func waits() {
-    passes(race(.event, nil, timed: false, cancellable: false, .none), "block against event")
-    passes(race(.timer, .event, timed: true, cancellable: false, .none), "block against timer and event")
-    passes(race(.cancel, .event, timed: false, cancellable: true, .none), "block against cancel and event")
-    passes(race(.kill, .event, timed: false, cancellable: false, .none), "block against kill and event")
-    passes(race(.kill, .timer, timed: true, cancellable: false, .none), "block against kill and timer")
-    fails(race(.kill, .event, timed: true, cancellable: false, .armedFirst), "a wait armed too early is caught")
-    fails(race(.kill, nil, timed: false, cancellable: false, .checkedFirst), "a mark read too early is caught")
-    fails(race(.event, nil, timed: false, cancellable: false, .enqueuedEarly), "a thread still held is caught")
-    passes(Stale(sameSerial: false), "two waits in a row")
-    fails(Stale(sameSerial: true), "a serial number that is used twice is caught")
+    models.passes(race(.event, nil, timed: false, cancellable: false, .none), "block against event")
+    models.passes(race(.timer, .event, timed: true, cancellable: false, .none), "block against timer and event")
+    models.passes(race(.cancel, .event, timed: false, cancellable: true, .none), "block against cancel and event")
+    models.passes(race(.kill, .event, timed: false, cancellable: false, .none), "block against kill and event")
+    models.passes(race(.kill, .timer, timed: true, cancellable: false, .none), "block against kill and timer")
+    models.fails(race(.kill, .event, timed: true, cancellable: false, .armedFirst), "a wait armed too early is caught")
+    models.fails(race(.kill, nil, timed: false, cancellable: false, .checkedFirst), "a mark read too early is caught")
+    models.fails(race(.event, nil, timed: false, cancellable: false, .enqueuedEarly), "a thread still held is caught")
+    models.passes(Stale(sameSerial: false), "two waits in a row")
+    models.fails(Stale(sameSerial: true), "a serial number that is used twice is caught")
 }
 
 // ---- kill against the scheduler's moves ----
@@ -460,7 +436,7 @@ struct Kill {
     func marked() using Suspend -> Bool { !self.unread && self.mark().isSet() }
     func end() using Suspend {
         Cell.at(STATE).storeStrong(EXITED)
-        _ = add(FINISHED, 1)
+        _ = models.add(FINISHED, 1)
     }
     func move(_ from: UInt64, _ to: UInt64) using Suspend -> Bool {
         let (won, _) = Cell.at(STATE).replaceStrong(from, to)
@@ -469,56 +445,56 @@ struct Kill {
 
     func start() using Suspend {
         if !self.move(CREATED, READY) { return }
-        lock(RUNLOCK)
+        models.lock(RUNLOCK)
         Cell.at(LISTED).storeStrong(1)
         if self.marked() {
             Cell.at(LISTED).storeRelaxed(0)
             self.end()
         }
-        unlock(RUNLOCK)
+        models.unlock(RUNLOCK)
     }
 
     func pick() using Suspend {
-        lock(RUNLOCK)
+        models.lock(RUNLOCK)
         var got = false
         if Cell.at(LISTED).loadRelaxed() == 1 {
             Cell.at(LISTED).storeStrong(0)
             got = self.move(READY, RUNNING)
         }
-        unlock(RUNLOCK)
+        models.unlock(RUNLOCK)
         if got && self.marked() { self.end() }
     }
 
     func takeFromHeap() using Suspend {
-        lock(DEADLINE)
-        let took = note(HEAP)
+        models.lock(DEADLINE)
+        let took = models.note(HEAP)
         Cell.at(HEAP).set(0)
-        unlock(DEADLINE)
+        models.unlock(DEADLINE)
         if took { self.end() }
     }
 
     func throttle() using Suspend {
         Cell.at(STATE).storeStrong(THROTTLED)
-        lock(DEADLINE)
+        models.lock(DEADLINE)
         Cell.at(HEAP).set(1)
-        unlock(DEADLINE)
+        models.unlock(DEADLINE)
         if self.marked() { self.takeFromHeap() }
     }
 
     func kill() using Suspend {
         match self.mark().set(then: Cell.at(STATE)) {
-            case 0: if self.move(CREATED, EXITED) { _ = add(FINISHED, 1) }
+            case 0: if self.move(CREATED, EXITED) { _ = models.add(FINISHED, 1) }
             case 1: {
                 // If it is on no list, whoever lists or picks it reads the mark.
                 if Cell.at(LISTED).loadStrong() == 0 { return }
-                lock(RUNLOCK)
+                models.lock(RUNLOCK)
                 if Cell.at(LISTED).loadRelaxed() == 1 && self.move(READY, EXITED) {
                     Cell.at(LISTED).storeRelaxed(0)
-                    _ = add(FINISHED, 1)
+                    _ = models.add(FINISHED, 1)
                 }
-                unlock(RUNLOCK)
+                models.unlock(RUNLOCK)
             }
-            case 2: _ = add(KICKED, 1)
+            case 2: _ = models.add(KICKED, 1)
             case 4: self.takeFromHeap()
             case _: ()
         }
@@ -550,14 +526,14 @@ extension Kill: checker.Model {
     func done() {
         let running = Cell.at(STATE).get() == RUNNING
         checker.require(Cell.at(FINISHED).get() == (if running { 0 } else { 1 }), "ended once")
-        checker.require(!running || note(KICKED), "its core was told")
+        checker.require(!running || models.note(KICKED), "its core was told")
     }
 }
 
 func kills() {
-    passes(Kill(from: CREATED, unread: false), "kill against start and pick")
-    passes(Kill(from: READY, unread: false), "kill against two cores that pick")
-    passes(Kill(from: RUNNING, unread: false), "kill against throttle")
-    fails(Kill(from: CREATED, unread: true), "a mark that is not read at the start is caught")
-    fails(Kill(from: RUNNING, unread: true), "nor when it is throttled")
+    models.passes(Kill(from: CREATED, unread: false), "kill against start and pick")
+    models.passes(Kill(from: READY, unread: false), "kill against two cores that pick")
+    models.passes(Kill(from: RUNNING, unread: false), "kill against throttle")
+    models.fails(Kill(from: CREATED, unread: true), "a mark that is not read at the start is caught")
+    models.fails(Kill(from: RUNNING, unread: true), "nor when it is throttled")
 }

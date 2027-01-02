@@ -108,6 +108,11 @@ enum Role: UInt8 {
     case registers = 10
     case leaves = 11
     case ports = 12
+    case sleeps = 13
+    case sleepsTwice = 14
+    case sleepsInChild = 15
+    case watches = 16
+    case waitsSelf = 17
 }
 
 // Safety: where `threadEntry` goes, with the argument that `start` made.
@@ -134,6 +139,18 @@ enum Role: UInt8 {
             }
             case .meets: meets(n.to[Int]())
             case .registers: keepsRegisters(n)
+            case .sleeps: sys.exitThread(sleepsOn(n).to[UInt64]())
+            case .sleepsTwice: {
+                _ = sys.raw(abi.Op.addrWait.rawValue, [word(), 0, 0, 0, 0, 0])
+                sys.exitThread(sys.raw(abi.Op.signalWait.rawValue, [SLEPT_ON.load(), n, 0, 0, 0, 0]).status.to[UInt64]())
+            }
+            case .sleepsInChild: {
+                machine.add(CHILD_REPORT + VALUE, 1)
+                _ = sys.raw(abi.Op.addrWait.rawValue, [CHILD_REPORT, 0, 0, 0, 0, 0])
+                sys.exitDomain(9)
+            }
+            case .watches: watches(n)
+            case .waitsSelf: marksItself()
             case .leaves: {
                 for _ in 0..<(n % 5).to[Int]() { sys.yield_() }
                 sys.exitThread(n)
@@ -318,7 +335,325 @@ func keepsRegisters(_ seed: UInt64) -> Never {
     sys.exitThread(0)
 }
 
+// ---- what waits ----
+
+const MS: UInt64 = 1_000_000
+
+/// Now, as deadlines have it.
+func now() -> UInt64 {
+    let (c, hz) = (machine.counter(), support(abi.support.COUNTER_HZ))
+    c / hz * 1_000_000_000 + c % hz * 1_000_000_000 / hz
+}
+func soon() -> UInt64 { now() + 2 * MS }
+/// Long enough for anything that is to happen.
+func late() -> UInt64 { now() + 10_000 * MS }
+
+static WORD: Atomic[UInt32] = Atomic(0)
+func word() -> UInt64 { addr(WORD).address.to[UInt64]() }
+
+/// What the sleepers sleep on: a handle's number.
+static SLEPT_ON: Atomic[UInt64] = Atomic(0)
+static GOT: Atomic[UInt64] = Atomic(0)
+static EVENTS: Atomic[UInt64] = Atomic(0)
+
+const ON_SIGNAL: UInt64 = 0
+const ON_SET: UInt64 = 1
+const ON_WORD: UInt64 = 2
+
+/// Waits with no deadline, and gives the status.
+func sleepsOn(_ what: UInt64) -> UInt32 {
+    let s = SLEPT_ON.load()
+    if what == ON_WORD { return sys.raw(abi.Op.addrWait.rawValue, [word(), 0, 0, 0, 0, 0]).status }
+    if what == ON_SIGNAL {
+        let r = sys.raw(abi.Op.signalWait.rawValue, [s, 7, 0, 0, 0, 0])
+        GOT.store(r.values[0])
+        return r.status
+    }
+    var e: [1]abi.Event = [noEvent()]
+    let at = e.mutSpan().pointer.address.to[UInt64]()
+    let r = sys.raw(abi.Op.waitsetWait.rawValue, [s, at, 1, 0, 0, 0])
+    GOT.store(r.values[0])
+    r.status
+}
+func noEvent() -> abi.Event { abi.Event(cookie: 0, bits: 0, kind: 0, reserved: 0) }
+
+/// Takes bits from a signal through a set, until there is one that ends it.
+func watches(_ set: UInt64) -> Never {
+    var e: [2]abi.Event = [noEvent(); 2]
+    let at = e.mutSpan().pointer.address.to[UInt64]()
+    while true {
+        let r = sys.raw(abi.Op.waitsetWait.rawValue, [set, at, 2, 0, 0, 0])
+        if r.status != 0 { sys.exitThread(r.status.to[UInt64]()) }
+        let t = sys.raw(abi.Op.signalWait.rawValue, [SLEPT_ON.load(), UInt64.max, abi.POLL, 0, 0, 0])
+        if t.status != 0 { continue }
+        _ = EVENTS.fetchAdd(1)
+        GOT.store(t.values[0])
+        WORD.store(1)
+        _ = sys.raw(abi.Op.addrWake.rawValue, [word(), 1, 0, 0, 0, 0])
+        if t.values[0] & 2 != 0 { sys.exitThread(0) }
+    }
+}
+
+/// With its own handle in `SLEPT_ON`: what a mark does to its next wait.
+func marksItself() -> Never {
+    let me = SLEPT_ON.load()
+    let (wait, cancel) = (abi.Op.addrWait.rawValue, abi.Op.threadCancel.rawValue)
+    var ok = sys.raw(cancel, [me, 0, 0, 0, 0, 0]).status == 0
+    ok = ok && sys.raw(wait, [word(), 0, 1, 0, 0, 0]).status == Status.wouldBlock.rawValue
+    ok = ok && sys.raw(wait, [word(), 0, late(), 0, 0, 0]).status == Status.canceled.rawValue
+    ok = ok && sys.raw(wait, [word(), 0, soon(), 0, 0, 0]).status == Status.timedOut.rawValue
+    _ = sys.raw(cancel, [me, 0, 0, 0, 0, 0])
+    _ = sys.raw(cancel, [me, 1, 0, 0, 0, 0])
+    ok = ok && sys.raw(wait, [word(), 0, soon(), 0, 0, 0]).status == Status.timedOut.rawValue
+    sys.exitThread(if ok { 0 } else { 1 })
+}
+
+func asleep(_ t: sys.Thread) throws(Status) {
+    let d = Deadline.after(ms: 10_000)
+    while (try t.progress()).state != .blocked && !d.passed() { sys.yield_() }
+    expect((try t.progress()).state == .blocked, "a thread sleeps")
+}
+/// A thread that sleeps, on the stack of this number.
+func sleeper(_ b: Bench, _ what: UInt64, _ stack: Int = 0) throws(Status) -> sys.Thread {
+    let c = try sys.Context.create(abi.TIMESHARE)
+    let t = try start(b.me, c, .sleeps, what, stack: b.stacks - stack.to[UInt64]() * 2 * PAGE)
+    try asleep(t)
+    t
+}
+func codeOf(_ s: Status) -> UInt64 { s.rawValue.to[UInt64]() }
+
 // ---- the checks ----
+
+func signals(_ b: Bench) throws(Status) {
+    let s = try sys.Signal.create()
+    expectRefused(.invalid, "no bits", { => try s.wait(0, until: abi.POLL) })
+    expectRefused(.wouldBlock, "a poll", { => try s.wait(1, until: abi.POLL) })
+    expectRefused(.timedOut, "a deadline that has passed", { => try s.wait(1, until: now() - MS) })
+    expectRefused(.timedOut, "a deadline that passes", { => try s.wait(1, until: soon(), leeway: MS) })
+    try s.raise(6)
+    expectRefused(.wouldBlock, "other bits", { => try s.wait(1, until: abi.POLL) })
+    expect((try s.wait(3, until: abi.POLL)) == 2, "the bits asked for")
+    expect((try s.wait(UInt64.max, until: late())) == 4, "the bits left")
+    SLEPT_ON.store(s.handle.name)
+    let t = try sleeper(b, ON_SIGNAL)
+    try s.raise(8)
+    try s.raise(4)
+    try waitExit(t, 0)
+    expect(GOT.load() == 4, "a sleeper gets its bit")
+    expect((try s.wait(8, until: abi.POLL)) == 8, "and only that")
+
+    expectRefused(.invalid, "a doorbell that rings nothing", { => _ = try sys.Doorbell.create(s, ring: 0, gone: 2) })
+    expectRefused(.invalid, "one bit for two things", { => _ = try sys.Doorbell.create(s, ring: 3, gone: 2) })
+    if true {
+        let bell = try sys.Doorbell.create(s, ring: 1, gone: 2)
+        try bell.ring()
+        expect((try s.wait(3, until: late())) == 1, "the doorbell rings")
+    }
+    expect((try s.wait(3, until: late())) == 2, "its holder has gone")
+}
+
+func addresses(_ b: Bench) throws(Status) {
+    WORD.store(5)
+    let at = word()
+    expectRefused(.invalid, "a word that is not aligned", { => try sys.addressWait(at + 2, 5, until: abi.POLL) })
+    expectRefused(.invalid, "nothing there", { => try sys.addressWait(16, 0, until: abi.POLL) })
+    expectRefused(.invalid, "not writable", { => try sys.addressWait(machine.entry() & ~3, 0, until: abi.POLL) })
+    let me = sys.threadSelf()
+    expectRefused(.invalid, "its own owner", { => try sys.addressWait(at, 5, until: abi.POLL, owner: me) })
+    expectRefused(.wouldBlock, "another value", { => try sys.addressWait(at, 4, until: late()) })
+    expectRefused(.wouldBlock, "a poll", { => try sys.addressWait(at, 5, until: abi.POLL) })
+    expectRefused(.timedOut, "a deadline that passes", { => try sys.addressWait(at, 5, until: soon(), leeway: MS) })
+    expect((try sys.addressWake(at, 1)) == 0, "nobody to wake")
+    WORD.store(0)
+    let (x, y) = (try sleeper(b, ON_WORD, 0), try sleeper(b, ON_WORD, 1))
+    let z = try sleeper(b, ON_WORD, 2)
+    expect((try sys.addressWake(at, 0)) == 0, "nobody asked for")
+    expect((try sys.addressWake(at, 1)) == 1, "one")
+    try waitExit(x, 0)
+    expect((try sys.addressWake(at, UInt64.max)) == 2, "the rest")
+    try waitExit(y, 0)
+    try waitExit(z, 0)
+}
+
+/// Waits for one event, with this cookie.
+func one(_ set: sys.WaitSet, _ cookie: UInt64, _ kind: abi.Kind, gone: Bool = false) throws(Status) {
+    var e: [abi.EVENTS_MAX]abi.Event = [noEvent(); abi.EVENTS_MAX]
+    let n = try set.wait(e.mutSpan(), until: late())
+    let want = kind.rawValue.to[UInt64]() | if gone { abi.EVENT_GONE } else { 0 }
+    expect(n == 1 && e[0].cookie == cookie && e[0].kind == want, "one event, and the right one")
+}
+func nothing(_ set: sys.WaitSet) {
+    expectRefused(.wouldBlock, "no event", { =>
+        var e: [1]abi.Event = [noEvent()]
+        try set.wait(e.mutSpan(), until: abi.POLL)
+    })
+}
+
+func waitSets(_ b: Bench) throws(Status) {
+    let set = try sys.WaitSet.create()
+    nothing(set)
+    if true {
+        let s = try sys.Signal.create()
+        try set.watch(s.handle, 3, cookie: 1)
+        nothing(set)
+        SLEPT_ON.store(set.handle.name)
+        let t = try sleeper(b, ON_SET)
+        expectRefused(.busy, "a second waiter", { =>
+            var e: [1]abi.Event = [noEvent()]
+            try set.wait(e.mutSpan(), until: late())
+        })
+        try s.raise(2)
+        try waitExit(t, 0)
+        expect(GOT.load() == 1, "the sleeper collects one event")
+        try one(set, 1, .signal)
+        expect((try s.wait(2, until: abi.POLL)) == 2, "which takes nothing")
+        nothing(set)
+        try set.forget(cookie: 1)
+        try s.raise(1)
+        nothing(set)
+        try set.watch(s.handle, 2, cookie: 2)
+    }
+    try one(set, 2, .signal, gone: true)
+    nothing(set)
+
+    STOP.store(0)
+    let c = try sys.Context.create(abi.TIMESHARE)
+    let t = try start(b.me, c, .counts, 0, stack: b.stacks)
+    try set.watch(t.handle, 1, cookie: 3)
+    nothing(set)
+    STOP.store(1)
+    try one(set, 3, .thread)
+    try set.watch(t.handle, 0, cookie: 0)
+    nothing(set)
+    let d = try sys.Domain.create(authority: 0, priority: 5, pages: 16)
+    try set.watch(d.handle, 1, cookie: 4)
+    nothing(set)
+    try d.kill(1)
+    try one(set, 4, .domain)
+}
+
+/// Cancel, and the end of what is waited for.
+func waitEnds(_ b: Bench) throws(Status) {
+    WORD.store(0)
+    if true {
+        let s = try sys.Signal.create()
+        SLEPT_ON.store(s.handle.name)
+        let t = try sleeper(b, ON_SIGNAL)
+        try t.cancel()
+        try waitExit(t, codeOf(.canceled))
+        let u = try sleeper(b, ON_WORD)
+        try u.cancel()
+        try waitExit(u, codeOf(.canceled))
+    }
+    if true {
+        let c = try sys.Context.create(abi.TIMESHARE)
+        let argument = Role.waitsSelf.rawValue.to[UInt64]() << 56
+        let t = try sys.Thread.create(b.me, c, entry: machine.entry(), stack: b.stacks, argument: argument)
+        SLEPT_ON.store(t.handle.name)
+        try t.start()
+        try waitExit(t, 0)
+    }
+    var t: sys.Thread? = nil
+    if true {
+        let s = try sys.Signal.create()
+        SLEPT_ON.store(s.handle.name)
+        t = try sleeper(b, ON_SIGNAL)
+    }
+    if let x = sink t.take() { try waitExit(x, codeOf(.revoked)) }
+    if true {
+        let s = try sys.WaitSet.create()
+        SLEPT_ON.store(s.handle.name)
+        t = try sleeper(b, ON_SET)
+    }
+    if let x = sink t.take() { try waitExit(x, codeOf(.revoked)) }
+}
+
+/// Back and forth between two threads, by every way to wait: a wakeup that is lost would
+/// leave both asleep.
+func pingPong(_ b: Bench) throws(Status) {
+    let (s, set) = (try sys.Signal.create(), try sys.WaitSet.create())
+    try set.watch(s.handle, 3, cookie: 0)
+    SLEPT_ON.store(s.handle.name)
+    EVENTS.store(0)
+    let c = try sys.Context.create(abi.TIMESHARE)
+    let t = try start(b.me, c, .watches, set.handle.name, stack: b.stacks)
+    for i in 0..<2000 {
+        WORD.store(0)
+        try s.raise(if i == 1999 { 2 } else { 1 })
+        while WORD.load() == 0 {
+            do { try sys.addressWait(word(), 0, until: late()) } catch let e {
+                if e != .wouldBlock { throw e }
+            }
+        }
+    }
+    try waitExit(t, 0)
+    expect(EVENTS.load() == 2000, "each raise is seen once")
+}
+
+const SLEEPERS: UInt64 = 10_000
+const SLEEPER_STACK: UInt64 = PAGE // an unoptimized `run` has a frame of 1.1 KiB
+const SLEEPERS_AT: UInt64 = 0x6400_0000
+
+func progressOf(_ t: UInt64) -> sys.Raw { sys.raw(abi.Op.threadInfo.rawValue, [t, 0, 0, 0, 0, 0]) }
+func until(_ t: UInt64, _ s: abi.ThreadState) {
+    let want = s.rawValue.to[UInt64]()
+    _ = wait(ms: 60_000, { => progressOf(t).values[0] == want })
+    expect(progressOf(t).values[0] == want, "a sleeper is where it should be")
+}
+
+/// Ten thousand threads asleep on one address and one signal, and as many in a domain that
+/// is killed: every walk over them is in steps (bounded work).
+func manyWaiters(_ b: Bench) throws(Status) {
+    let room = SLEEPERS * SLEEPER_STACK / PAGE
+    if true {
+        let stacks = try sys.Memory.create(pages: room, flags: abi.MEM_EAGER)
+        let base = try b.me.map(stacks, pages: room, RW)
+        let list = try sys.Memory.create(pages: 20)
+        let names = try b.me.map(list, pages: 20, RW)
+        WORD.store(0)
+        var last: UInt64 = 0
+        if true {
+            let s = try sys.Signal.create()
+            SLEPT_ON.store(s.handle.name)
+            for i in 0..<SLEEPERS {
+                let c = try sys.Context.create(abi.TIMESHARE)
+                // The last alone wants bit 0: a raise of it passes all the others.
+                let bits: UInt64 = if i == SLEEPERS - 1 { 1 } else { 2 }
+                let t = try start(b.me, c, .sleepsTwice, bits, stack: base.address + (i + 1) * SLEEPER_STACK)
+                last = t.keep()
+                machine.poke(names.address + i * 8, last)
+            }
+            for i in 0..<SLEEPERS { until(machine.peek(names.address + i * 8), .blocked) }
+            WORD.store(1)
+            expect((try sys.addressWake(word(), UInt64.max)) == SLEEPERS, "all are woken")
+            for i in 0..<SLEEPERS { until(machine.peek(names.address + i * 8), .blocked) }
+            try s.raise(1)
+            until(last, .exited)
+            expect(progressOf(last).values[1] == 0, "the last gets its bit")
+            until(machine.peek(names.address), .blocked)
+        }
+        // The signal has ended: the rest are told in steps.
+        for i in 0..<SLEEPERS {
+            let t = machine.peek(names.address + i * 8)
+            until(t, .exited)
+            if t != last { expect(progressOf(t).values[1] == codeOf(.revoked), "told") }
+            _ = sys.Thread.given(t)
+        }
+    }
+    b.clear()
+    let d = try b.child(pages: 16384)
+    if true {
+        let stacks = try sys.Memory.create(pages: room, flags: abi.MEM_EAGER)
+        _ = (try d.map(stacks, pages: room, at: SLEEPERS_AT, RW)).keep()
+        for i in 0..<SLEEPERS {
+            let c = try sys.Context.create(abi.TIMESHARE)
+            _ = try start(d, c, .sleepsInChild, 0, stack: SLEEPERS_AT + (i + 1) * SLEEPER_STACK)
+        }
+    }
+    expect(wait(ms: 60_000, { => b.value() == SLEEPERS }), "the child's sleepers")
+    try d.kill(4)
+    try expectDead(d, .killed, 4, "a domain of sleepers ends")
+}
 
 func handles(_ b: Bench) throws(Status) {
     var old: UInt64 = 0
@@ -681,6 +1016,12 @@ func bench(_ me: sink sys.Domain) throws(Status) -> Bench {
         check("abi.hostile-arguments", b, hostileArguments)
         check("sched.create-yield-exit", b, churn)
         check("sched.many-throttled", b, manyThrottled)
+        check("wait.signal", b, signals)
+        check("wait.address", b, addresses)
+        check("wait.set", b, waitSets)
+        check("wait.ends", b, waitEnds)
+        check("wait.ping-pong", b, pingPong)
+        check("kernel.many-waiters", b, manyWaiters)
         check("memory.shootdown", b, shootdown)
         check("kernel.full-tables", b, fullTables)
         if machine.HAS_PORTS { check("cpu.ports", b, ports) }

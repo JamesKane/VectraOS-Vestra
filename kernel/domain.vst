@@ -15,6 +15,8 @@ import kernel.pool
 import kernel.protocols
 import kernel.space
 import kernel.thread
+import kernel.wait
+import kernel.waitset
 
 typealias Status = abi.Status
 typealias F32 = field.F32
@@ -45,6 +47,8 @@ public struct Body {
     public let threads: lock.Lock[Threads, lock.LEAF]
     public let handles: handle.Body
     public let space: space.Body
+    /// The wait sets that want to know of its end.
+    public let watched: lock.Lock[waitset.Watched, lock.SOURCE]
     public let id: F64
     public let cpu: F64
     let reaping: F32
@@ -58,7 +62,7 @@ extension Body: pool.Blank {
             head: object.noHeader(), state: protocols.DomainState.over(Atomic(0)), account: F32.of(0),
             parent: F32.of(0), authorities: F32.of(0), maxPriority: F32.of(0), managers: F32.of(0),
             threads: lock.Lock.of(Threads(first: 0, last: 0)), handles: handle.noBody(), space: space.noBody(),
-            id: F64.of(0), cpu: F64.of(0), reaping: F32.of(0), cause: F32.of(0), endCode: F64.of(0)
+            watched: lock.Lock.of(waitset.noWatched()), id: F64.of(0), cpu: F64.of(0), reaping: F32.of(0), cause: F32.of(0), endCode: F64.of(0)
         )
     }
 }
@@ -216,6 +220,7 @@ public struct Domain {
     public func step(_ k: inout lock.Held[0]) -> object.Step {
         let d = self.at()
         if self.name().isDead() {
+            waitset.endSource(self.name(), &k)
             self.account().release(&k)
             if let p = self.parent() { p.name().drop() }
             return .destroyed
@@ -240,6 +245,9 @@ public struct Domain {
                 self.handles().destroy(&k)
                 self.account().end(&k)
                 d[0].state.setDead()
+                var woken = wait.Woken.none()
+                d[0].watched.hold(&k, { w, k => waitset.changed(w, waitset.happened(true), &woken, &k) })
+                woken.finish(&k)
                 if d[0].parent.get() == 0 {
                     FIRST_CAUSE.set(d[0].cause.get())
                     FIRST_CODE.set(d[0].endCode.get())

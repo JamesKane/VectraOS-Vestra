@@ -5,6 +5,7 @@ module kernel.calls
 forbid RawMemory, Mmio, Asm, Extern
 
 import base.abi
+import kernel.address
 import kernel.context
 import kernel.domain
 import kernel.handle
@@ -15,9 +16,12 @@ import kernel.memory
 import kernel.object
 import kernel.random
 import kernel.sched
+import kernel.signal
 import kernel.space
 import kernel.thread
 import kernel.trace
+import kernel.wait
+import kernel.waitset
 
 typealias Status = abi.Status
 typealias rights = abi.rights
@@ -32,6 +36,8 @@ enum Done {
     case results(Results)
     /// There is more to do: the instruction runs again.
     case again
+    /// The thread waits. Its registers are its waker's.
+    case blocked
 }
 
 /// A call in progress. What its handles name is pinned while it runs.
@@ -243,10 +249,15 @@ func threadCreate(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
 }
 
 func threadExit(_ c: inout Call, _ k: inout Key) -> Done {
-    let clear = c.a[1]
-    if clear != 0 && clear % 4 == 0 {
-        let zero: [4]UInt8 = [0; 4]
-        do { try c.domain.space().copyOut(clear, zero.span(), &k) } catch {} // if it is writable
+    if c.a[1] != 0 {
+        // If it is writable. Who waits there is woken before this thread has ended.
+        do {
+            let all = UInt64.max
+            if remembered(&c) == nil {
+                let word = try c.domain.space().clearWord(c.a[1], &k)
+                if !(try wakeFrom(&c, .threadExit, word, all, &k)) { return .again }
+            } else if wakeMore(&c, all, &k) == nil { return .again }
+        } catch {}
     }
     sched.exit(c.a[0])
     return .results(NOTHING)
@@ -296,6 +307,139 @@ func schedInfo(_ c: inout Call, _ k: inout Key) -> Done {
     })
 }
 
+// ---- waiting ----
+
+/// What an operation that may wait came to, for the program.
+func finish(_ o: sink wait.Outcome, _ k: inout Key) -> Done {
+    match sink o {
+        case .got(let r): return .results(r)
+        case .blocked(let armed): {
+            armed.settle(&k)
+            return .blocked
+        }
+    }
+}
+
+func until(_ c: inout Call, _ i: Int) -> wait.Until { wait.Until(deadline: c.a[i], leeway: c.a[i + 1]) }
+
+func addressWait(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    // Donation to the owner comes with the calls, in the next part of M2.
+    if c.a[0] % 4 != 0 || c.a[1] > UInt32.max.to[UInt64]() || c.a[4] == c.thread.at()[0].id.get() { throw .invalid }
+    let t = until(&c, 2)
+    if let out = sink (try address.block(c.thread, c.domain.space(), c.a[0], c.a[1].to[UInt32](), t, &k)) {
+        finish(out, &k)
+    } else { return .again }
+}
+
+/// Wakes up to `count` who wait on a word. `false` if the call has to run again for the
+/// rest: where it has come to is kept in the thread.
+func wakeFrom(
+    _ c: inout Call, _ op: abi.Op, _ word: space.Word, _ count: UInt64, _ k: inout Key
+) throws(Status) -> Bool {
+    let n = word.memory.name
+    var walk = address.Walk(memory: n.index, offset: word.offset, count: count, woken: 0, limit: 0)
+    let p = Span.of(c.thread.at()[0].pending)
+    // While it walks a mapping may go, but the memory must not.
+    let ref = if let found = n.hold() { found } else { throw .revoked }
+    let done = address.step(&walk, c.thread, &k)
+    p[0].woken.set(walk.woken)
+    if done { return true }
+    remember(&c, op, ref)
+    let kept = Span.of(c.thread.at()[0].pending)
+    kept[0].value.set(walk.offset)
+    kept[0].limit.set(walk.limit)
+    false
+}
+
+/// Goes on with that. Gives how many it woke in all, once it is done.
+func wakeMore(_ c: inout Call, _ count: UInt64, _ k: inout Key) -> UInt64? {
+    let p = Span.of(c.thread.at()[0].pending)
+    var walk = address.Walk(
+        memory: p[0].memory.get() - 1, offset: p[0].value.get(), count: count, woken: p[0].woken.get(),
+        limit: p[0].limit.get()
+    )
+    let done = address.step(&walk, c.thread, &k)
+    p[0].woken.set(walk.woken)
+    if !done { return nil }
+    c.thread.releasePending(&k)
+    walk.woken
+}
+
+func addressWake(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    if remembered(&c) != nil {
+        if let n = wakeMore(&c, c.a[1], &k) { return .results(one(n)) }
+        return .again
+    }
+    let word = try c.domain.space().word(c.a[0], fill: false, &k)
+    if !(try wakeFrom(&c, .addrWake, word, c.a[1], &k)) { return .again }
+    return .results(one(c.thread.at()[0].pending.woken.get()))
+}
+
+func signalCreate(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let made = try signal.Signal.create(c.domain.account(), &k)
+    let all = rights.GRANT | rights.INSPECT | rights.MANAGE | rights.SIGNAL_RAISE | rights.SIGNAL_WAIT
+    try give(&c, made, all, &k)
+}
+
+func signalWait(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    if c.a[1] == 0 { throw .invalid }
+    let t = until(&c, 2)
+    finish(try signal.Signal.named(c.object(0)).wait(c.thread, c.a[1], t, &k), &k)
+}
+
+func doorbellCreate(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let (ring, gone) = (c.a[1], c.a[2])
+    if ring == 0 || ring & gone != 0 { throw .invalid }
+    let made = try signal.Doorbell.create(c.domain.account(), signal.Signal.named(c.object(0)), ring: ring, &k)
+    let bell = signal.Doorbell.named(made.name)
+    // Before it has a handle, which another thread may close at once. One that never gets a
+    // handle is not missed: its destructor is queued on this core, and has not run yet.
+    bell.announce(gone)
+    let pin = made.name.pinAlive()
+    do { return try give(&c, made, rights.GRANT | rights.INSPECT | rights.DOORBELL_RING, &k) } catch let why {
+        signal.Doorbell.named(pin.name).announce(0)
+        throw why
+    }
+}
+
+func waitsetCreate(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let made = try waitset.WaitSet.create(c.domain.account(), &k)
+    try give(&c, made, rights.INSPECT | rights.MANAGE | rights.WAITSET_WAIT, &k)
+}
+
+func waitsetWatch(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let set = waitset.WaitSet.named(c.object(0))
+    let (mask, cookie, threshold) = (c.a[2], c.a[3], c.a[4])
+    if !c.has(1) {
+        if mask != 0 || threshold != 0 { throw .invalid }
+        return if set.unwatch(.cookie(cookie), &k) { .again } else { .results(NOTHING) }
+    }
+    let source = c.object(1)
+    if abi.watchRights(source.kind) & ~c.rights(1) != 0 { throw .noRights }
+    if threshold != 0 && (mask == 0 || source.kind != .counter) { throw .invalid }
+    if !waitset.canWatch(source.kind) { throw .unsupported } // with their objects
+    if mask == 0 { _ = set.unwatch(.source(source), &k) } else {
+        try set.watch(source, waitset.Terms(mask: mask, cookie: cookie, threshold: threshold), &k)
+    }
+    return .results(NOTHING)
+}
+
+func waitsetWait(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let set = waitset.WaitSet.named(c.object(0))
+    let t = until(&c, 3)
+    finish(try set.wait(c.thread, c.domain.space(), c.a[1], c.a[2], t, &k), &k)
+}
+
+func threadCancel(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let t = thread.Thread.named(c.object(0))
+    match c.a[1] {
+        case 0: t.cancel(&k)
+        case 1: _ = t.at()[0].wait.cancel.take()
+        case _: throw .invalid
+    }
+    return .results(NOTHING)
+}
+
 // ---- log and randomness ----
 
 func logWrite(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
@@ -315,7 +459,16 @@ func randomLength(_ n: UInt64) throws(Status) -> Int {
 
 func randomRead(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
     let n = try randomLength(c.a[1])
-    if !random.isReady(&k) { throw .wouldBlock } // waiting for a seed comes with waits (M2)
+    if !random.isReady(&k) {
+        // Woken, the call runs again.
+        match sink random.awaitSeed(c.thread, &k) {
+            case .got(_): ()
+            case .blocked(let armed): {
+                armed.settle(&k)
+                return .blocked
+            }
+        }
+    }
     var out: [abi.RANDOM_MAX]UInt8 = [0; abi.RANDOM_MAX]
     random.read(out.mutSpan().slice(from: 0, to: n)!, &k)
     try c.domain.space().copyOut(c.a[0], out.span().slice(from: 0, to: n)!, &k)
@@ -328,7 +481,7 @@ func randomAdd(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
     var bytes: [abi.RANDOM_MAX]UInt8 = [0; abi.RANDOM_MAX]
     try c.domain.space().copyIn(bytes.mutSpan().slice(from: 0, to: n)!, from: c.a[0], &k)
     random.add(bytes.span().slice(from: 0, to: n)!, real: true, &k)
-    return .results(NOTHING)
+    return if random.wakeStep(&k) { .results(NOTHING) } else { .again }
 }
 
 // ---- the entry ----
@@ -356,7 +509,8 @@ func perform(_ c: inout Call, _ op: abi.Op, _ k: inout Key) throws(Status) -> Do
         case .attenuate | .duplicate | .info | .memCreate | .memResize | .map | .unmap | .protect | .domainCreate
             | .domainKill | .domainInfo | .domainExit | .threadCreate | .threadStart | .threadExit | .threadSelf
             | .threadSetTls | .threadInfo | .schedCreate | .schedConfigure | .schedInfo | .schedBind | .yield
-            | .logWrite | .randomRead | .randomAdd: try check(&c, op, &k)
+            | .logWrite | .randomRead | .randomAdd | .addrWait | .addrWake | .signalCreate | .signalRaise | .signalWait
+            | .doorbellCreate | .doorbellRing | .waitsetCreate | .waitsetWatch | .waitsetWait | .threadCancel: try check(&c, op, &k)
         case _: throw .unsupported
     }
     match op {
@@ -378,7 +532,10 @@ func perform(_ c: inout Call, _ op: abi.Op, _ k: inout Key) throws(Status) -> Do
         case .domainCreate: return try domainCreate(&c, &k)
         case .domainKill: domain.Domain.named(c.object(0)).kill(.killed, c.a[1])
         case .domainInfo: return domainInfo(&c)
-        case .domainExit: c.domain.kill(.exit, c.a[0])
+        case .domainExit: {
+            c.domain.kill(.exit, c.a[0])
+            sched.exit(0)
+        }
         case .threadCreate: return try threadCreate(&c, &k)
         case .threadStart: if !sched.start(thread.Thread.named(c.object(0)), &k) { throw .busy }
         case .threadExit: return threadExit(&c, &k)
@@ -390,6 +547,17 @@ func perform(_ c: inout Call, _ op: abi.Op, _ k: inout Key) throws(Status) -> Do
         case .schedInfo: return schedInfo(&c, &k)
         case .schedBind: try thread.Thread.named(c.object(0)).bind(context.Context.named(c.object(1)), &k)
         case .yield: sched.giveWay()
+        case .addrWait: return try addressWait(&c, &k)
+        case .addrWake: return try addressWake(&c, &k)
+        case .signalCreate: return try signalCreate(&c, &k)
+        case .signalRaise: signal.Signal.named(c.object(0)).raise(c.a[1], &k)
+        case .signalWait: return try signalWait(&c, &k)
+        case .doorbellCreate: return try doorbellCreate(&c, &k)
+        case .doorbellRing: signal.Doorbell.named(c.object(0)).ring(&k)
+        case .waitsetCreate: return try waitsetCreate(&c, &k)
+        case .waitsetWatch: return try waitsetWatch(&c, &k)
+        case .waitsetWait: return try waitsetWait(&c, &k)
+        case .threadCancel: return try threadCancel(&c, &k)
         case .logWrite: return try logWrite(&c, &k)
         case .randomRead: return try randomRead(&c, &k)
         case .randomAdd: return try randomAdd(&c, &k)
@@ -426,6 +594,7 @@ public func enter(_ k: inout Key) {
         match try perform(&c, op, &k) {
             case .results(let out): machine.setResult(r, 0, out)
             case .again: machine.rewind(r)
+            case .blocked: ()
         }
     } catch let why { machine.setResult(r, why.rawValue, NOTHING) }
 }
@@ -452,5 +621,8 @@ public func fault(_ va: UInt64, _ access: UInt32, _ pc: UInt64, _ k: inout Key) 
     }
     // With no fault endpoint (M2) a fault ends the domain.
     t.domain().kill(.fault, abi.END_FAULT | kind.rawValue.to[UInt64]())
+    // The walk over the domain's threads may be long in coming to this one, which would
+    // only fault again until then.
+    sched.exit(0)
     Fault(thread: id, kind: kind)
 }

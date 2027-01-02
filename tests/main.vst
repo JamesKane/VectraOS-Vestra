@@ -9,8 +9,10 @@ import tests.disk
 import tests.harness
 import tests.kernel
 import tests.protocols
-import tests.threads
 import tests.ring
+import tests.threads
+import tests.waitmodels
+import tests.waits
 
 func main() -> Int32 {
     var r = harness.Runner.start()
@@ -22,6 +24,8 @@ func main() -> Int32 {
     kernel.all(&r)
     core.all(&r)
     threads.all(&r)
+    waits.all(&r)
     protocols.all(&r)
+    waitmodels.all(&r)
     r.finish()
 }

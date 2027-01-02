@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Models of what waits on sources, for the model checker (M02-1 §7): the words that are
+// not locked are the kernel's own protocols; what it does under its locks is written out.
+module tests.waitmodels
+
+import kernel.protocols
+import tests.checker
+import tests.harness
+import tests.models
+
+public func all(_ r: inout harness.Runner) {
+    r.run("model.raise", { => raises() })
+    r.run("model.address", { => addresses() })
+    r.run("model.cancel", { => cancels() })
+    r.run("model.registration", { => registrations() })
+}
+
+typealias Cell = checker.Cell
+const WORD: Int = 0
+const SOURCE: Int = 1
+const VALUE: Int = 2
+const LINKED: Int = 10
+const TAKEN: Int = 11
+
+func waitWord() -> protocols.Wait[Cell] { protocols.Wait[Cell].over(Cell.at(WORD)) }
+func isArmed() -> Bool { Cell.at(WORD).get() & 0xFF == 1 || Cell.at(WORD).get() & 0xFF == 2 }
+
+// ---- a raise against a wait and its deadline ----
+
+enum RaiseFault { case none; case testedFirst; case clearedFirst }
+derive(Eq) for RaiseFault
+
+/// The signal's bit is raised once. In the end it is set or somebody has it, and nobody
+/// waits for a bit that is set.
+struct Raise { let fault: RaiseFault; let timed: Bool }
+
+extension Raise: checker.Model {
+    func threads() -> Int { if self.timed { 3 } else { 2 } }
+    func buffers() -> Bool { true }
+    func preemptions() -> Int { 4 }
+    func setup() {}
+    func thread(_ i: Int) using Suspend {
+        let bit = Cell.at(VALUE)
+        match i {
+            case 0: {
+                let before = bit.loadRelaxed()
+                models.lock(SOURCE)
+                let now = if self.fault == .testedFirst { before } else { bit.loadRelaxed() }
+                if now != 0 {
+                    bit.storeRelaxed(0)
+                    _ = models.add(TAKEN, 1)
+                } else {
+                    Cell.at(LINKED).set(1)
+                    _ = waitWord().arm(cancellable: false)
+                }
+                models.unlock(SOURCE)
+            }
+            case 1: {
+                models.lock(SOURCE)
+                bit.storeRelaxed(1)
+                if models.note(LINKED) {
+                    if self.fault == .clearedFirst { bit.storeRelaxed(0) }
+                    if waitWord().claim(waitWord().peek(), .event) {
+                        bit.storeRelaxed(0)
+                        Cell.at(LINKED).set(0)
+                        _ = models.add(TAKEN, 1)
+                    }
+                }
+                models.unlock(SOURCE)
+            }
+            case _: if waitWord().claim(waitWord().peek(), .timeout) {
+                models.lock(SOURCE)
+                Cell.at(LINKED).set(0)
+                models.unlock(SOURCE)
+            }
+        }
+    }
+    func done() {
+        checker.require(Cell.at(VALUE).get() + Cell.at(TAKEN).get() == 1, "a bit is lost, or taken twice")
+        checker.require(!(isArmed() && Cell.at(VALUE).get() != 0), "a lost wakeup")
+    }
+}
+
+func raises() {
+    models.passes(Raise(fault: .none, timed: false), "wait against raise")
+    models.passes(Raise(fault: .none, timed: true), "wait against raise and deadline")
+    models.fails(Raise(fault: .testedFirst, timed: false), "a test before the lock is caught")
+    models.fails(Raise(fault: .clearedFirst, timed: true), "bits cleared before the claim are caught")
+}
+
+// ---- a word of memory ----
+
+/// The program stores to the word and then wakes, with no lock about the store.
+struct Address { let early: Bool }
+
+extension Address: checker.Model {
+    func threads() -> Int { 2 }
+    func buffers() -> Bool { true }
+    func preemptions() -> Int { 4 }
+    func setup() {}
+    func thread(_ i: Int) using Suspend {
+        if i == 0 {
+            let before = Cell.at(VALUE).loadRelaxed()
+            models.lock(SOURCE)
+            if (if self.early { before } else { Cell.at(VALUE).loadAcquire() }) == 0 {
+                Cell.at(LINKED).set(1)
+                _ = waitWord().arm(cancellable: false)
+            }
+            models.unlock(SOURCE)
+        } else {
+            Cell.at(VALUE).storeRelaxed(1)
+            models.lock(SOURCE)
+            if models.note(LINKED) { _ = waitWord().claim(waitWord().peek(), .event) }
+            models.unlock(SOURCE)
+        }
+    }
+    func done() { checker.require(!isArmed(), "a lost wakeup") }
+}
+
+func addresses() {
+    models.passes(Address(early: false), "address wait against wake")
+    models.fails(Address(early: true), "a word read before the lock is caught")
+}
+
+// ---- the cancel mark ----
+
+const MARK: Int = 3
+const READY: Int = 12
+const CANCELED: Int = 13
+const WAITS: Int = 2
+
+enum CancelFault { case none; case kept; case notLooked }
+derive(Eq) for CancelFault
+
+/// A thread waits twice. An event ends its first wait, or a cancel does. One cancel ends one
+/// wait, sooner or later, or is still pending.
+struct Cancel { let fault: CancelFault }
+
+extension Cancel {
+    func mark() -> protocols.CancelMark[Cell] { protocols.CancelMark[Cell].over(Cell.at(MARK)) }
+    /// The winner's part.
+    func end() using Suspend {
+        if self.fault != .kept { _ = self.mark().take() }
+        _ = models.add(CANCELED, 1)
+        _ = Cell.at(READY).addAcqRel(1)
+    }
+}
+
+extension Cancel: checker.Model {
+    func threads() -> Int { 3 }
+    func buffers() -> Bool { true }
+    func preemptions() -> Int { 3 }
+    func setup() {}
+    func thread(_ i: Int) using Suspend {
+        match i {
+            case 0: for n in 1..<WAITS + 1 {
+                if self.mark().take() {
+                    _ = models.add(CANCELED, 1)
+                    _ = Cell.at(READY).addAcqRel(1)
+                    continue
+                }
+                let armed = waitWord().arm(cancellable: true)
+                if self.fault != .notLooked && self.mark().isSet() {
+                    if waitWord().claim(armed, .canceled) { self.end() }
+                }
+                // The last wait has no event: it goes on for as long as nobody cancels.
+                if n == WAITS { return }
+                while Cell.at(READY).loadAcquire() < n.to[UInt64]() { checker.yield() }
+            }
+            case 1: if self.mark().set(waitWord()) { self.end() }
+            case _: while Cell.at(READY).loadAcquire() == 0 {
+                if waitWord().claim(waitWord().peek(), .event) { _ = Cell.at(READY).addAcqRel(1) } else { checker.yield() }
+            }
+        }
+    }
+    func done() {
+        checker.require(Cell.at(CANCELED).get() + Cell.at(MARK).get() == 1, "one cancel, one wait")
+        checker.require(!(isArmed() && Cell.at(MARK).get() != 0), "a wait that should have been canceled")
+    }
+}
+
+func cancels() {
+    models.passes(Cancel(fault: .none), "two waits against a cancel and an event")
+    models.fails(Cancel(fault: .kept), "a mark that ends a wait and stays is caught")
+    models.fails(Cancel(fault: .notLooked), "a mark that is not looked at after arming is caught")
+}
+
+// ---- a registration, its source and its set ----
+
+const SET: Int = 2
+const PINS: Int = 3
+const SERIAL: Int = 10
+const GONE: Int = 11
+const ON_SOURCE: Int = 12
+const RECORDS_FREED: Int = 13
+const SLOT_FREED: Int = 14
+
+enum RegistrationFault { case none; case onePin; case noSerial }
+derive(Eq) for RegistrationFault
+
+/// Two callers remove a registration, one of them the set's destructor, while its source
+/// ends. The record goes once, and the source's slot after everybody is done with it.
+struct Registered { let fault: RegistrationFault }
+
+extension Registered {
+    func unpin() using Suspend { if Cell.at(PINS).addAcqRel(UInt64.max) == 1 { _ = models.add(SLOT_FREED, 1) } }
+    /// The source's lock is in its slot.
+    func lockSource() using Suspend {
+        models.lock(SOURCE)
+        checker.require(!models.note(SLOT_FREED), "the source's slot is somebody else's")
+    }
+
+    func remove() using Suspend {
+        models.lock(SET)
+        if Cell.at(SERIAL).get() == 0 {
+            models.unlock(SET)
+            return
+        }
+        if models.note(GONE) {
+            Cell.at(SERIAL).set(0)
+            models.unlock(SET)
+            _ = models.add(RECORDS_FREED, 1)
+            return
+        }
+        if self.fault != .onePin { _ = Cell.at(PINS).addRelaxed(1) }
+        models.unlock(SET)
+        self.lockSource()
+        models.lock(SET)
+        let mine = Cell.at(SERIAL).get() != 0 || self.fault == .noSerial
+        let linked = mine && !models.note(GONE) && models.note(ON_SOURCE)
+        if mine {
+            Cell.at(SERIAL).set(0)
+            Cell.at(ON_SOURCE).set(0)
+        }
+        models.unlock(SET)
+        models.unlock(SOURCE)
+        if mine { _ = models.add(RECORDS_FREED, 1) }
+        if linked { self.unpin() }
+        if self.fault != .onePin { self.unpin() }
+    }
+
+    func endSource() using Suspend {
+        self.lockSource()
+        let linked = models.note(ON_SOURCE)
+        if linked {
+            models.lock(SET)
+            Cell.at(GONE).set(1)
+            Cell.at(ON_SOURCE).set(0)
+            models.unlock(SET)
+        }
+        models.unlock(SOURCE)
+        if linked { self.unpin() }
+        self.unpin() // the destructor's own
+    }
+}
+
+extension Registered: checker.Model {
+    func threads() -> Int { 3 }
+    func buffers() -> Bool { false }
+    func preemptions() -> Int { 3 }
+    func setup() {
+        Cell.at(PINS).set(2)
+        Cell.at(SERIAL).set(1)
+        Cell.at(ON_SOURCE).set(1)
+    }
+    func thread(_ i: Int) using Suspend { if i == 2 { self.endSource() } else { self.remove() } }
+    func done() {
+        checker.require(Cell.at(RECORDS_FREED).get() == 1, "the record goes once")
+        checker.require(Cell.at(SLOT_FREED).get() == 1 && Cell.at(PINS).get() == 0, "the slot goes once")
+    }
+}
+
+func registrations() {
+    models.passes(Registered(fault: .none), "two removals against the source's end")
+    models.fails(Registered(fault: .onePin), "a source that is not pinned again is caught")
+    models.fails(Registered(fault: .noSerial), "a record that is not looked at again is caught")
+}

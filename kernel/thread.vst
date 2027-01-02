@@ -6,6 +6,7 @@ forbid RawMemory, Mmio, Asm, Extern
 
 import base.abi
 import base.atomics
+import kernel.address
 import kernel.context
 import kernel.domain
 import kernel.field
@@ -17,6 +18,8 @@ import kernel.pool
 import kernel.protocols
 import kernel.sched
 import kernel.space
+import kernel.wait
+import kernel.waitset
 
 typealias Status = abi.Status
 typealias F32 = field.F32
@@ -37,6 +40,9 @@ public struct Pending {
     public let value: F64
     /// Has the resize begun?
     public let begun: Flag
+    /// Of a wake by address: `address.Walk`. Its offset is in `value`.
+    public let limit: F64
+    public let woken: F64
 }
 
 public struct Body {
@@ -64,6 +70,12 @@ public struct Body {
     public let heapRight: F32
     public let heapRank: F32
     public let wakeAt: F64
+    /// How late it may be. The heap's order.
+    public let latest: F64
+    // ---- a wait ----
+    public let wait: wait.Body
+    /// The wait sets that want to know of its end.
+    public let watched: lock.Lock[waitset.Watched, lock.SOURCE]
     // ---- the domain's list, under its lock ----
     public let siblingNext: F32
     public let siblingPrev: F32
@@ -92,12 +104,14 @@ extension Body: pool.Blank {
             onCore: protocols.OnCore.over(Atomic(0)), kill: protocols.KillMark.over(Atomic(0)), priority: Atomic(0),
             queued: Atomic(0), core: F32.of(0), queuedPriority: F32.of(0), next: F32.of(0), prev: F32.of(0),
             inHeap: Flag.of(false), heapCore: F32.of(0), heapUp: F32.of(0), heapLeft: F32.of(0),
-            heapRight: F32.of(0), heapRank: F32.of(0), wakeAt: F64.of(0), siblingNext: F32.of(0),
+            heapRight: F32.of(0), heapRank: F32.of(0), wakeAt: F64.of(0), latest: F64.of(0),
+            wait: wait.noBody(), watched: lock.Lock.of(waitset.noWatched()), siblingNext: F32.of(0),
             siblingPrev: F32.of(0), walked: Flag.of(false), domain: F32.of(0), joined: Flag.of(false), context: Atomic(0), id: F64.of(0),
             cpu: protocols.CpuTime.over(word: Atomic(0), seen: Atomic(0)), exitCode: F64.of(0), tls: F64.of(0),
             exiting: Flag.of(false), starters: F32.of(0),
             pending: Pending(
-                number: F32.of(0), args: [F64.of(0); 6], memory: F32.of(0), value: F64.of(0), begun: Flag.of(false)
+                number: F32.of(0), args: [F64.of(0); 6], memory: F32.of(0), value: F64.of(0), begun: Flag.of(false),
+                limit: F64.of(0), woken: F64.of(0)
             ), registers: machine.noRegisters(), vectors: machine.noVectors()
         )
     }
@@ -183,6 +197,7 @@ public struct Thread {
         t[0].tls.set(tls)
         t[0].exiting.set(false)
         t[0].starters.set(0)
+        wait.reset(self)
         self.clearPending()
     }
 
@@ -277,8 +292,15 @@ public struct Thread {
             case .running: sched.kick(self)
             // If its core has not left it yet, that core ends it.
             case .throttled: if sched.takeFromHeap(self, &k) && t[0].onCore.makeReady() { self.finish(&k) }
-            case .blocked | .exited: ()
+            case .blocked: if t[0].kill.claim(t[0].wait.word) { wait.end(self, .killed, &k) }
+            case .exited: ()
         }
+    }
+
+    /// Ends the wait that it is in, or the next one, unless that is over sooner.
+    public func cancel(_ k: inout lock.Held[0]) {
+        let w = Span.of(self.at()[0].wait)
+        if w[0].cancel.set(w[0].word) { wait.end(self, .canceled, &k) }
     }
 
     /// The end of a thread that no core holds any more.
@@ -286,6 +308,12 @@ public struct Thread {
         let t = self.at()
         self.set(.exited)
         self.releasePending(&k)
+        // After the state. Not here: a thread that this wakes may have been killed, and would
+        // end in turn.
+        if !t[0].watched.hold(&k, { w, _ => w.isNone() }) {
+            _ = self.name().pinAlive().keep()
+            self.name().queueWalk()
+        }
         let word = Span.of(t[0].context)
         let bound = self.withContext(&k, { c, s, _ =>
             word[0].storeStrong(0)
@@ -299,8 +327,17 @@ public struct Thread {
         self.name().drop() // its ref on itself
     }
 
+    /// Tells the sets that watch it that it has ended.
+    public func tell(_ k: inout lock.Held[0]) -> object.Step {
+        var woken = wait.Woken.none()
+        self.at()[0].watched.hold(&k, { w, k => waitset.changed(w, waitset.happened(true), &woken, &k) })
+        woken.finish(&k)
+        return .destroyed
+    }
+
     /// The destructor.
-    public func destroy() -> object.Step {
+    public func destroy(_ k: inout lock.Held[0]) -> object.Step {
+        waitset.endSource(self.name(), &k)
         // One that could not be made has no hold on a domain.
         if self.at()[0].joined.get() { self.domain().name().drop() }
         return .destroyed
@@ -323,6 +360,8 @@ public struct Thread {
         p[0].memory.set(0)
         p[0].value.set(0)
         p[0].begun.set(false)
+        p[0].limit.set(0)
+        p[0].woken.set(0)
     }
 
     public func releasePending(_ k: inout lock.Held[0]) {
@@ -331,6 +370,7 @@ public struct Thread {
         if held != 0 {
             let m = memory.Memory(index: held - 1)
             if p[0].begun.get() { space.abandonResize(m, &k) }
+            address.abandon(self, m.index, p[0].value.get(), &k)
             m.name().drop()
         }
         self.clearPending()

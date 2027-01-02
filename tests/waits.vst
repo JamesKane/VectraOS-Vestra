@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Waiting, through the system calls, on the host's machine (M02-1 §7). The main thread has
+// priority 5; those that wait have more, and so run as soon as they are ready.
+module tests.waits
+
+import base.abi
+import kernel.calls
+import kernel.domain
+import kernel.frames
+import kernel.lock
+import kernel.machine
+import kernel.object
+import kernel.random
+import kernel.sched
+import kernel.signal
+import kernel.thread
+import kernel.waitset
+import std.endian
+import tests.core
+import tests.harness
+import tests.kernel
+import tests.threads
+
+public func all(_ r: inout harness.Runner) {
+    r.run("waits.signal", { => signals() })
+    r.run("waits.deadline", { => deadlines() })
+    r.run("waits.ended", { => endings() })
+    r.run("waits.signal-walk", { => walks() })
+    r.run("waits.doorbell", { => doorbells() })
+    r.run("waits.set", { => sets() })
+    r.run("waits.set-limits", { => setLimits() })
+    r.run("waits.set-ends", { => setEnds() })
+    r.run("waits.address", { => addresses() })
+    r.run("waits.address-walk", { => addressWalks() })
+    r.run("waits.seed", { => seeds() })
+    r.run("waits.random", { => randomly() })
+}
+
+typealias Key = kernel.Key
+typealias Thread = thread.Thread
+const MS: UInt64 = 1_000_000
+const PAGE: UInt64 = abi.PAGE64
+const MAIN: UInt32 = 5
+const WAITER: UInt32 = 9
+
+func check(_ ok: Bool, _ what: StrConst) { harness.check(ok, what) }
+func current() -> Thread { sched.current()! }
+func registers(_ t: Thread, _ i: Int) -> UInt64 { t.at()[0].registers.r[i].load(order: .relaxed) }
+func status(_ t: Thread) -> UInt64 { registers(t, 7) }
+func result(_ t: Thread) -> UInt64 { registers(t, 8) }
+func code(_ s: abi.Status) -> UInt64 { s.rawValue.to[UInt64]() }
+
+/// The current thread makes a call, and may wait in it.
+func begin(_ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) {
+    let t = current()
+    let s = Span.of(t.at()[0].registers)
+    s[0].r[0].store(op.rawValue.to[UInt64](), order: .relaxed)
+    for i in 0..<6 { s[0].r[1 + i].store(a[i], order: .relaxed) }
+    s[0].r[7].store(999, order: .relaxed)
+    calls.enter(&k)
+}
+
+/// A new thread that waits in a call, on core 0. The main thread runs again after it.
+func waiter(_ d: domain.Domain, _ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) -> Thread {
+    let main = current()
+    let t = threads.spawn(d, WAITER, 0, 0, &k)
+    _ = sched.start(t, &k)
+    check(threads.on(0, &k) == t.index, "the waiter runs")
+    begin(op, a, &k)
+    check(t.state() == .blocked, "it waits")
+    check(threads.on(0, &k) == main.index, "the main thread goes on")
+    t
+}
+
+/// It has been woken, with this status, and leaves.
+func woke(_ t: Thread, _ want: UInt64, _ what: StrConst, _ k: inout Key) -> UInt64 {
+    check(threads.on(0, &k) == t.index && status(t) == want, what)
+    let r = result(t)
+    threads.quit(0, 0)
+    _ = threads.on(0, &k)
+    r
+}
+/// The same for a call that runs again when its thread is woken.
+func wokeAgain(_ t: Thread, _ want: UInt64, _ what: StrConst, _ k: inout Key) -> UInt64 {
+    check(threads.on(0, &k) == t.index, "woken")
+    calls.enter(&k)
+    woke(t, want, what, &k)
+}
+
+func make(_ op: abi.Op, _ k: inout Key) -> UInt64 { threads.ok(op, [0; 6], &k)[0] }
+func close(_ h: UInt64, _ k: inout Key) { _ = threads.ok(.close, [h, 0, 0, 0, 0, 0], &k) }
+func raise(_ s: UInt64, _ bits: UInt64, _ k: inout Key) { _ = threads.ok(.signalRaise, [s, bits, 0, 0, 0, 0], &k) }
+func handleOf(_ d: domain.Domain, _ t: Thread, _ k: inout Key) -> UInt64 {
+    try! d.handles().install(t.name().hold()!, abi.rights.INSPECT | abi.rights.MANAGE, &k)
+}
+
+/// Memory of the domain's, mapped and there.
+func pages(_ me: UInt64, _ n: UInt64, _ k: inout Key) -> (UInt64, UInt64) {
+    let m = threads.ok(.memCreate, [0, 0, n, abi.MEM_EAGER.to[UInt64](), 0, 0], &k)[0]
+    (m, threads.ok(.map, [me, m, 0, n * PAGE, 0, 3], &k)[0])
+}
+func store(_ d: domain.Domain, _ va: UInt64, _ v: UInt32, _ k: inout Key) {
+    var b: [4]UInt8 = [0; 4]
+    for i in 0..<4 { b[i] = (v >> (i * 8)).toWrapping[UInt8]() }
+    try! d.space().copyOut(va, b.span(), &k)
+}
+
+func signals() {
+    var k = kernel.boot()
+    let (d, _) = threads.running(&k)
+    let s = make(.signalCreate, &k)
+    threads.refuses(.signalWait, [s, 0, 1, 0, 0, 0], .invalid, "no bits", &k)
+    threads.refuses(.signalWait, [s, 1, abi.POLL, 0, 0, 0], .wouldBlock, "a poll", &k)
+    raise(s, 6, &k)
+    threads.refuses(.signalWait, [s, 1, abi.POLL, 0, 0, 0], .wouldBlock, "other bits", &k)
+    check(threads.ok(.signalWait, [s, 3, abi.POLL, 0, 0, 0], &k)[0] == 2, "one of them")
+    check(threads.ok(.signalWait, [s, UInt64.max, 0, 0, 0, 0], &k)[0] == 4, "what was left")
+    let weak = threads.ok(.duplicate, [s, abi.rights.INSPECT.to[UInt64](), 0, 0, 0, 0], &k)[0]
+    threads.refuses(.signalWait, [weak, 1, 1, 0, 0, 0], .noRights, "WAIT", &k)
+    threads.refuses(.signalRaise, [weak, 1, 0, 0, 0, 0], .noRights, "RAISE", &k)
+
+    // Each bit goes to the first who wants it.
+    let a = waiter(d, .signalWait, [s, 3, 0, 0, 0, 0], &k)
+    let b = waiter(d, .signalWait, [s, 6, 0, 0, 0, 0], &k)
+    let c = waiter(d, .signalWait, [s, 2, 0, 0, 0, 0], &k)
+    raise(s, 8, &k)
+    check(a.state() == .blocked && b.state() == .blocked, "nobody wants that")
+    raise(s, 6, &k)
+    check(woke(a, 0, "the first", &k) == 2, "its bits")
+    check(woke(b, 0, "the second", &k) == 4, "what the first left")
+    check(c.state() == .blocked, "nothing for the third")
+    raise(s, 2, &k)
+    check(woke(c, 0, "then the third", &k) == 2, "its bit")
+    check(threads.ok(.signalWait, [s, UInt64.max, 1, 0, 0, 0], &k)[0] == 8, "nobody took that")
+}
+
+func deadlines() {
+    var k = kernel.boot()
+    let (d, _) = threads.running(&k)
+    threads.pass(10 * MS)
+    let s = make(.signalCreate, &k)
+    threads.refuses(.signalWait, [s, 1, 10 * MS, 0, 0, 0], .timedOut, "it has passed", &k)
+    let now = machine.now()
+    let a = waiter(d, .signalWait, [s, 1, now + MS, 5 * MS, 0, 0], &k)
+    let b = waiter(d, .signalWait, [s, 1, now + 2 * MS, MS / 2, 0, 0], &k)
+    let c = waiter(d, .signalWait, [s, 1, now + 4 * MS, UInt64.max, 0, 0], &k)
+    check(sched.heapOf(0, &k) == b.index + 1, "the one that may be the least late is first")
+    threads.pass(5 * MS / 2)
+    sched.timer(&k)
+    // One interrupt serves every deadline that has passed.
+    _ = woke(b, code(.timedOut), "at its latest", &k)
+    _ = woke(a, code(.timedOut), "with it", &k)
+    check(c.state() == .blocked, "not yet")
+    raise(s, 1, &k)
+    check(woke(c, 0, "an event before the deadline", &k) == 1, "its bit")
+    check(sched.heapOf(0, &k) == 0, "no deadline is left")
+    threads.pass(10 * MS)
+    sched.timer(&k)
+
+    // Many at once: 32 to an interrupt, and the next one is due at once.
+    let at = machine.now() + MS
+    for _ in 0..<80 { _ = waiter(d, .signalWait, [s, 1, at, 0, 0, 0], &k) }
+    threads.pass(MS)
+    for left in [48, 16] {
+        sched.timer(&k)
+        check(threads.heapSize(0, &k) == left, "a batch")
+    }
+    sched.timer(&k)
+    check(sched.heapOf(0, &k) == 0, "all")
+}
+
+/// Cancel, kill, and the end of what is waited for.
+func endings() {
+    var k = kernel.boot()
+    let (d, _) = threads.running(&k)
+    core.drain(&k)
+    let used = d.account().used()
+    let s = make(.signalCreate, &k)
+    let me = handleOf(d, current(), &k)
+    threads.refuses(.threadCancel, [me, 2, 0, 0, 0, 0], .invalid, "no such flag", &k)
+    // A mark made before: a poll leaves it, one wait takes it, and marks do not count up.
+    _ = threads.ok(.threadCancel, [me, 0, 0, 0, 0, 0], &k)
+    _ = threads.ok(.threadCancel, [me, 0, 0, 0, 0, 0], &k)
+    threads.refuses(.signalWait, [s, 1, abi.POLL, 0, 0, 0], .wouldBlock, "a poll", &k)
+    threads.refuses(.signalWait, [s, 1, 0, 0, 0, 0], .canceled, "once", &k)
+    _ = threads.ok(.threadCancel, [me, 0, 0, 0, 0, 0], &k)
+    _ = threads.ok(.threadCancel, [me, 1, 0, 0, 0, 0], &k)
+    let now = machine.now()
+    threads.refuses(.signalWait, [s, 1, now, 0, 0, 0], if now == 0 { .canceled } else { .timedOut }, "none", &k)
+    close(me, &k)
+
+    let a = waiter(d, .signalWait, [s, 1, 0, 0, 0, 0], &k)
+    a.cancel(&k)
+    a.cancel(&k)
+    check(threads.on(0, &k) == a.index && status(a) == code(.canceled), "canceled")
+    begin(.signalWait, [s, 1, 0, 0, 0, 0], &k)
+    check(status(a) == code(.canceled), "the second cancel came after that wait: it is for the next")
+    begin(.signalWait, [s, 1, 0, 0, 0, 0], &k)
+    check(a.state() == .blocked, "and is used up")
+    _ = threads.on(0, &k)
+    a.cancel(&k)
+    _ = threads.on(0, &k)
+    check(status(a) == code(.canceled), "canceled again")
+    begin(.signalWait, [s, 1, 0, 0, 0, 0], &k)
+    check(a.state() == .blocked, "one cancel ends one wait")
+    _ = threads.on(0, &k)
+    a.kill(&k)
+    check(a.state() == .exited, "killed as it waits")
+
+    // Woken, canceled and killed before its core has left it.
+    for i in 0..<3 {
+        let t = threads.spawn(d, WAITER, 0, 0, &k)
+        _ = sched.start(t, &k)
+        _ = threads.on(0, &k)
+        begin(.signalWait, [s, 1, 0, 0, 0, 0], &k)
+        machine.become(1)
+        match i {
+            case 0: signal.Signal(index: 0).raise(1, &k)
+            case 1: t.cancel(&k)
+            case _: t.kill(&k)
+        }
+        check(t.state() == .blocked, "its core still has it")
+        let next = threads.on(0, &k)
+        check(if i == 2 { t.state() == .exited } else { next == t.index }, "then it goes on")
+        if i != 2 {
+            threads.quit(0, 0)
+            _ = threads.on(0, &k)
+        }
+    }
+    // A killer that has marked it and not yet won its wait: its core leaves it to that one.
+    let m = threads.spawn(d, WAITER, 0, 0, &k)
+    _ = sched.start(m, &k)
+    _ = threads.on(0, &k)
+    begin(.signalWait, [s, 1, 0, 0, 0, 0], &k)
+    _ = m.at()[0].kill.set(then: m.at()[0].state)
+    _ = threads.on(0, &k)
+    check(m.state() == .blocked && m.at()[0].wait.linked.get(), "still on the signal's list")
+    m.kill(&k)
+    check(m.state() == .exited && !m.at()[0].wait.linked.get(), "until it is killed")
+    raise(s, 1, &k)
+    check(threads.ok(.signalWait, [s, 1, 1, 0, 0, 0], &k)[0] == 1, "the bit is still there")
+
+    // The last handle goes under those who wait, in steps.
+    for _ in 0..<70 { _ = waiter(d, .signalWait, [s, 1, 0, 0, 0, 0], &k) }
+    close(s, &k)
+    for _ in 0..<70 {
+        let t = Thread(index: threads.on(0, &k)!)
+        check(status(t) == code(.revoked), "the signal has ended")
+        threads.quit(0, 0)
+    }
+    _ = threads.on(0, &k)
+    core.drain(&k)
+    check(d.account().used() > used, "the threads are still held")
+    check(signal.POOL.has(0) && object.Name(kind: .signal, index: 0).isDead(), "the signal is not")
+}
+
+/// More waiters than one raise looks at.
+func walks() {
+    var k = kernel.boot()
+    let (d, _) = threads.running(&k)
+    let s = make(.signalCreate, &k)
+    let n = signal.Signal(index: 0)
+    for _ in 0..<100 { _ = waiter(d, .signalWait, [s, 2, 0, 0, 0, 0], &k) }
+    let last = waiter(d, .signalWait, [s, 1, 0, 0, 0, 0], &k)
+    n.raise(1, &k)
+    check(last.state() == .blocked, "not in the first step")
+    core.drain(&k)
+    check(woke(last, 0, "found by the walk", &k) == 1, "its bit")
+    // A raise while the walk is on its way reaches those that it has passed.
+    let late = waiter(d, .signalWait, [s, 4, 0, 0, 0, 0], &k)
+    n.raise(4, &k)
+    _ = object.work(steps: 1, reclaims: 0, &k)
+    n.raise(2, &k)
+    core.drain(&k)
+    check(threads.on(0, &k) != late.index && result(current()) == 2, "the first of the many")
+    threads.quit(0, 0)
+    check(woke(late, 0, "the last", &k) == 4, "its bit")
+    // The waiter at which the walk has stopped leaves; and a raise wanted only by one that
+    // the walk has passed.
+    var at = signal.Signal(index: 0).first(&k)
+    let passed = waiter(d, .signalWait, [s, 32, 0, 0, 0, 0], &k)
+    for _ in 0..<40 { _ = waiter(d, .signalWait, [s, 2, 0, 0, 0, 0], &k) }
+    let end = waiter(d, .signalWait, [s, 16, 0, 0, 0, 0], &k)
+    n.raise(16, &k)
+    for _ in 0..<32 { at = Thread(index: at.at()[0].wait.next.get() - 1) }
+    // On another core, which does not do this one's queued work, it goes on to wait elsewhere.
+    let elsewhere = make(.signalCreate, &k)
+    machine.become(1)
+    at.cancel(&k)
+    check(threads.on(1, &k) == at.index, "it goes on there")
+    begin(.signalWait, [elsewhere, 1, 0, 0, 0, 0], &k)
+    _ = threads.on(1, &k)
+    machine.become(0)
+    core.drain(&k)
+    check(!end.at()[0].wait.linked.get(), "the walk went on past the one that left")
+    n.raise(64, &k) // nobody wants it: the walk goes to the end
+    for _ in 0..<3 { _ = object.work(steps: 1, reclaims: 0, &k) }
+    n.raise(32, &k)
+    check(passed.at()[0].wait.linked.get(), "behind the walk")
+    core.drain(&k)
+    check(!passed.at()[0].wait.linked.get(), "one more pass finds it")
+    for _ in 0..<2 {
+        _ = threads.on(0, &k)
+        threads.quit(0, 0)
+    }
+    _ = threads.on(0, &k)
+    // The signal ends while a walk is queued: both are on the queue, and neither is lost.
+    n.raise(8, &k)
+    close(s, &k)
+    core.drain(&k)
+    var ended = 0
+    while let i = threads.on(0, &k) {
+        if Thread(index: i).at()[0].priority.load(order: .relaxed) != WAITER.to[UInt64]() { break }
+        check(status(Thread(index: i)) == code(.revoked), "ended")
+        ended += 1
+        threads.quit(0, 0)
+    }
+    check(ended == 138 && n.name().isDead(), "all of them")
+    core.drain(&k)
+    check(n.name().pin(generation: n.name().generation()) == nil, "the slot is free")
+}
+
+func doorbells() {
+    var k = kernel.boot()
+    let (d, _) = threads.running(&k)
+    let s = make(.signalCreate, &k)
+    threads.refuses(.doorbellCreate, [s, 0, 1, 0, 0, 0], .invalid, "nothing to ring", &k)
+    threads.refuses(.doorbellCreate, [s, 3, 1, 0, 0, 0], .invalid, "bits that say two things", &k)
+    let b = threads.ok(.doorbellCreate, [s, 1, 2, 0, 0, 0], &k)[0]
+    let t = waiter(d, .signalWait, [s, 1, 0, 0, 0, 0], &k)
+    _ = threads.ok(.doorbellRing, [b, 0, 0, 0, 0, 0], &k)
+    check(woke(t, 0, "rung", &k) == 1, "the ring bit")
+    let g = waiter(d, .signalWait, [s, 2, 0, 0, 0, 0], &k)
+    close(b, &k)
+    core.drain(&k)
+    check(woke(g, 0, "gone", &k) == 2, "the gone bit")
+    // A doorbell keeps its signal, and its owner's end closes it.
+    let made = threads.ok(.domainCreate, [0, 4, 64, 0, 0, 0], &k)[0]
+    let all = (abi.rights.GRANT | abi.rights.DOORBELL_RING).to[UInt64]()
+    let other = threads.ok(.doorbellCreate, [s, 4, 8, 0, 0, 0], &k)[0]
+    _ = threads.ok(.duplicate, [other, all, made, 0, 0, 0], &k)
+    close(other, &k)
+    core.drain(&k)
+    threads.refuses(.signalWait, [s, 12, 1, 0, 0, 0], .wouldBlock, "the other domain has it", &k)
+    _ = threads.ok(.domainKill, [made, 1, 0, 0, 0, 0], &k)
+    core.drain(&k)
+    check(threads.ok(.signalWait, [s, 12, 1, 0, 0, 0], &k)[0] == 8, "its owner has gone")
+    close(s, &k)
+    core.drain(&k)
+    check(object.Name(kind: .signal, index: 0).isDead(), "nothing keeps it now")
+}
+
+/// What a wait set has written: cookie, bits and kind.
+func event(_ d: domain.Domain, _ out: UInt64, _ i: UInt64, _ k: inout Key) -> [3]UInt64 {
+    var b: [24]UInt8 = [0; 24]
+    try! d.space().copyIn(b.mutSpan(), from: out + i * 32, &k)
+    var r: [3]UInt64 = [0; 3]
+    for j in 0..<3 { r[j] = endian.readU64LE(b.span(), at: j * 8)! }
+    r
+}
+func watch(_ set: UInt64, _ h: UInt64, _ mask: UInt64, _ cookie: UInt64, _ k: inout Key) {
+    _ = threads.ok(.waitsetWatch, [set, h, mask, cookie, 0, 0], &k)
+}
+
+func sets() {
+    var k = kernel.boot()
+    let (d, me) = threads.running(&k)
+    let (m, out) = pages(me, 1, &k)
+    let set = make(.waitsetCreate, &k)
+    let (a, b) = (make(.signalCreate, &k), make(.signalCreate, &k))
+    threads.refuses(.waitsetWatch, [set, 0, 1, 0, 0, 0], .invalid, "nothing to watch", &k)
+    threads.refuses(.waitsetWatch, [set, m, 1, 0, 0, 0], .badHandle, "memory is no source", &k)
+    threads.refuses(.waitsetWatch, [set, a, 1, 0, 5, 0], .invalid, "a threshold is a counter's", &k)
+    let weak = threads.ok(.duplicate, [a, abi.rights.SIGNAL_RAISE.to[UInt64](), 0, 0, 0, 0], &k)[0]
+    threads.refuses(.waitsetWatch, [set, weak, 1, 0, 0, 0], .noRights, "WAIT", &k)
+    threads.refuses(.waitsetWait, [set, out, 0, 1, 0, 0], .invalid, "no room", &k)
+    threads.refuses(.waitsetWait, [set, out, 9, 1, 0, 0], .invalid, "too much", &k)
+    threads.refuses(.waitsetWait, [set, out + 4, 1, 1, 0, 0], .invalid, "not aligned", &k)
+    threads.refuses(.waitsetWait, [set, out + PAGE - 32, 2, 1, 0, 0], .invalid, "past the end, though empty", &k)
+    watch(set, a, 3, 10, &k)
+    watch(set, b, 1, 11, &k)
+    threads.refuses(.waitsetWait, [set, out, 8, 1, 0, 0], .wouldBlock, "nothing yet", &k)
+
+    // Woken, the thread collects by itself. Levels stay until the bits are taken.
+    let t = waiter(d, .waitsetWait, [set, out, 8, 0, 0, 0], &k)
+    raise(a, 4, &k)
+    check(t.state() == .blocked, "not a bit that is watched")
+    threads.refuses(.waitsetWait, [set, out, 8, 0, 0, 0], .busy, "one thread waits", &k)
+    threads.refuses(.waitsetWait, [set, out, 8, 1, 0, 0], .wouldBlock, "but a poll does not", &k)
+    raise(a, 2, &k)
+    check(wokeAgain(t, 0, "an event", &k) == 1, "one")
+    let signalKind = abi.Kind.signal.rawValue.to[UInt64]()
+    check(event(d, out, 0, &k) == [10, 2, signalKind], "whose, which bits, of what")
+    check(threads.ok(.waitsetWait, [set, out, 8, 0, 0, 0], &k)[0] == 1, "still so")
+    _ = threads.ok(.signalWait, [a, 2, 1, 0, 0, 0], &k)
+    threads.refuses(.waitsetWait, [set, out, 8, 1, 0, 0], .wouldBlock, "taken", &k)
+
+    // In turns, when there is more than fits.
+    raise(a, 1, &k)
+    raise(b, 1, &k)
+    var seen: [4]UInt64 = [0; 4]
+    for i in 0..<4 {
+        _ = threads.ok(.waitsetWait, [set, out, 1, 0, 0, 0], &k)
+        seen[i] = event(d, out, 0, &k)[0]
+    }
+    check(seen[0] != seen[1] && seen[0] == seen[2] && seen[1] == seen[3], "in turns")
+    // Watched again: replaced, and its level looked at anew.
+    watch(set, a, 4, 20, &k)
+    watch(set, b, 0, 0, &k)
+    check(threads.ok(.waitsetWait, [set, out, 8, 1, 0, 0], &k)[0] == 1, "b is not watched")
+    check(event(d, out, 0, &k) == [20, 4, signalKind], "a's other bit, which was there already")
+    _ = threads.ok(.waitsetWatch, [set, 0, 0, 20, 0, 0], &k)
+    threads.refuses(.waitsetWait, [set, out, 8, 1, 0, 0], .wouldBlock, "removed by its cookie", &k)
+    _ = threads.ok(.waitsetWatch, [set, 0, 0, 20, 0, 0], &k)
+
+    // A source that ends is reported once.
+    watch(set, b, 2, 30, &k)
+    let g = waiter(d, .waitsetWait, [set, out, 8, 0, 0, 0], &k)
+    close(b, &k)
+    core.drain(&k)
+    check(wokeAgain(g, 0, "the end of b", &k) == 1, "one")
+    check(event(d, out, 0, &k) == [30, 0, signalKind | abi.EVENT_GONE], "gone")
+    threads.refuses(.waitsetWait, [set, out, 8, 1, 0, 0], .wouldBlock, "once", &k)
+
+    // A report that cannot be written uses nothing up.
+    watch(set, a, 1, 40, &k)
+    _ = threads.ok(.protect, [me, out, PAGE, 1, 0, 0], &k)
+    threads.refuses(.waitsetWait, [set, out, 8, 1, 0, 0], .invalid, "read-only", &k)
+    _ = threads.ok(.protect, [me, out, PAGE, 3, 0, 0], &k)
+    check(threads.ok(.waitsetWait, [set, out, 8, 1, 0, 0], &k)[0] == 1, "it is still there")
+
+    // Threads and domains.
+    let other = threads.spawn(d, 3, 0, 0, &k)
+    let h = handleOf(d, other, &k)
+    watch(set, h, 1, 50, &k)
+    let child = threads.ok(.domainCreate, [0, 4, 64, 0, 0, 0], &k)[0]
+    watch(set, child, 1, 51, &k)
+    watch(set, a, 0, 0, &k)
+    threads.refuses(.waitsetWait, [set, out, 8, 1, 0, 0], .wouldBlock, "both live", &k)
+    let w = waiter(d, .waitsetWait, [set, out, 8, 0, 0, 0], &k)
+    other.kill(&k)
+    core.drain(&k)
+    check(wokeAgain(w, 0, "a thread's end", &k) == 1 && event(d, out, 0, &k)[0] == 50, "its cookie")
+    _ = threads.ok(.domainKill, [child, 0, 0, 0, 0, 0], &k)
+    core.drain(&k)
+    check(threads.ok(.waitsetWait, [set, out, 8, 1, 0, 0], &k)[0] == 2, "a domain's end too")
+    close(child, &k)
+    core.drain(&k)
+    check(threads.ok(.waitsetWait, [set, out, 8, 1, 0, 0], &k)[0] == 2, "its object's end")
+    check(event(d, out, 1, &k)[2] >> 32 == 1 || event(d, out, 0, &k)[2] >> 32 == 1, "is another event")
+}
+
+func setLimits() {
+    var k = kernel.boot()
+    let (d, _) = threads.running(&k)
+    core.drain(&k)
+    let set = make(.waitsetCreate, &k)
+    let used = d.account().used()
+    var s: [64]UInt64 = [0; 64]
+    for i in 0..<64 { s[i] = make(.signalCreate, &k) }
+    let signals = d.account().used()
+    for i in 0..<63 { watch(set, s[i], 1, i.to[UInt64]() % 2, &k) }
+    let full = d.account().used()
+    threads.refuses(.waitsetWatch, [set, s[63], 1, 0, 0, 0], .limit, "63 sources", &k)
+    watch(set, s[5], 7, 1, &k)
+    check(d.account().used() == full, "what was not needed is given back")
+    let each = threads.ok(.waitsetWatch, [set, 0, 0, 1, 0, 0], &k)
+    _ = each
+    for i in 0..<32 { watch(set, s[i], 0, 0, &k) }
+    let rest = (full - d.account().used()) / waitset.recordBytes()
+    check(rest == 31 + 16, "the odd ones by their cookie, half of the others one by one")
+    var sets: [9]UInt64 = [0; 9]
+    for i in 0..<9 { sets[i] = make(.waitsetCreate, &k) }
+    for i in 0..<8 { watch(sets[i], s[63], 1, 0, &k) }
+    threads.refuses(.waitsetWatch, [sets[8], s[63], 1, 0, 0, 0], .limit, "8 sets", &k)
+    for i in 0..<9 { close(sets[i], &k) }
+    core.drain(&k)
+    watch(set, s[63], 1, 0, &k)
+    close(set, &k)
+    for i in 0..<64 { close(s[i], &k) }
+    core.drain(&k)
+    check(signals > used && d.account().used() < used, "all is given back")
+}
+
+/// A set that ends under its waiter, and a source that is watched by a set that ends.
+func setEnds() {
+    var k = kernel.boot()
+    let (d, me) = threads.running(&k)
+    let (_, out) = pages(me, 1, &k)
+    let set = make(.waitsetCreate, &k)
+    let s = make(.signalCreate, &k)
+    watch(set, s, 1, 1, &k)
+    let t = waiter(d, .waitsetWait, [set, out, 8, 0, 0, 0], &k)
+    close(set, &k)
+    core.drain(&k)
+    _ = woke(t, code(.revoked), "the set has ended", &k)
+    raise(s, 1, &k)
+    // Both end at once.
+    let next = make(.waitsetCreate, &k)
+    watch(next, s, 1, 1, &k)
+    close(s, &k)
+    close(next, &k)
+    core.drain(&k)
+    check(object.Name(kind: .signal, index: 0).isDead(), "the signal")
+    check(object.Name(kind: .waitset, index: 0).isDead(), "the set")
+    // A canceled and a late waiter leave the set to the next one.
+    let other = make(.waitsetCreate, &k)
+    let a = waiter(d, .waitsetWait, [other, out, 8, 0, 0, 0], &k)
+    a.cancel(&k)
+    _ = woke(a, code(.canceled), "canceled", &k)
+    let b = waiter(d, .waitsetWait, [other, out, 8, machine.now() + MS, 0, 0], &k)
+    threads.pass(MS)
+    sched.timer(&k)
+    _ = woke(b, code(.timedOut), "late", &k)
+    let c = waiter(d, .waitsetWait, [other, out, 8, 0, 0, 0], &k)
+    c.kill(&k)
+    check(c.state() == .exited, "killed")
+}
+
+func addresses() {
+    var k = kernel.boot()
+    let (d, me) = threads.running(&k)
+    let (m, at) = pages(me, 2, &k)
+    let same = threads.ok(.map, [me, m, PAGE, PAGE, 0, 3], &k)[0] // its second page, elsewhere
+    store(d, at + PAGE + 8, 7, &k)
+    threads.refuses(.addrWait, [at + 2, 0, 0, 0, 0, 0], .invalid, "not aligned", &k)
+    threads.refuses(.addrWait, [at, 1 << 32, 0, 0, 0, 0], .invalid, "not 32 bits", &k)
+    threads.refuses(.addrWait, [at, 0, 0, 0, current().at()[0].id.get(), 0], .invalid, "owned by itself", &k)
+    threads.refuses(.addrWait, [0x1000_0000, 0, 0, 0, 0, 0], .invalid, "not mapped", &k)
+    threads.refuses(.addrWait, [abi.SUPPORT_PAGE, 0, 0, 0, 0, 0], .invalid, "not writable", &k)
+    threads.refuses(.addrWait, [at + PAGE + 8, 6, 0, 0, 0, 0], .wouldBlock, "another value", &k)
+    threads.refuses(.addrWait, [at + PAGE + 8, 7, 1, 0, 0, 0], .wouldBlock, "a poll", &k)
+    threads.refuses(.addrWake, [at + 1, 1, 0, 0, 0, 0], .invalid, "not aligned", &k)
+    check(threads.ok(.addrWake, [at + 8, 1, 0, 0, 0, 0], &k)[0] == 0, "nobody")
+
+    // The same word through another mapping.
+    let a = waiter(d, .addrWait, [at + PAGE + 8, 7, 0, 0, 0, 0], &k)
+    let b = waiter(d, .addrWait, [same + 8, 7, 0, 0, 0, 0], &k)
+    let c = waiter(d, .addrWait, [at + PAGE + 8, 7, 0, 0, 0, 0], &k)
+    let other = waiter(d, .addrWait, [at + PAGE + 12, 0, 0, 0, 0, 0], &k)
+    check(threads.ok(.addrWake, [same + 8, 2, 0, 0, 0, 0], &k)[0] == 2, "two")
+    _ = woke(a, 0, "the first", &k)
+    _ = woke(b, 0, "and the second", &k)
+    check(c.state() == .blocked && other.state() == .blocked, "no more, and no other word")
+    check(threads.ok(.addrWake, [same + 8, UInt64.max, 0, 0, 0, 0], &k)[0] == 1, "the rest")
+    _ = woke(c, 0, "the third", &k)
+    other.cancel(&k)
+    _ = woke(other, code(.canceled), "canceled", &k)
+
+    // Another domain with the same memory.
+    let made = try! d.child(authorities: 0, maxPriority: 20, budget: 1 << 20, &k)
+    let e = domain.Domain.named(made.name)
+    let rights = abi.rights.MEMORY_MAP_READ | abi.rights.MEMORY_MAP_WRITE
+    let there = try! d.handles().get(m, kinds: UInt32.max, &k)
+    let ref = there.pin.name.hold()!
+    check(there.rights & rights == rights, "ours to share")
+    let va = try! e.space().map(
+        kernel.memoryOf(ref.name), offset: 1, pages: 1, hint: 0, access: 3, ceiling: 7, &k
+    )
+    let far = waiter(e, .addrWait, [va + 8, 7, 0, 0, 0, 0], &k)
+    check(threads.ok(.addrWake, [at + PAGE + 8, 1, 0, 0, 0, 0], &k)[0] == 1, "in the other domain")
+    _ = woke(far, 0, "woken there", &k)
+
+    // A thread's exit clears a word, and wakes who waits for that.
+    store(d, at + 16, 5, &k)
+    store(d, at + 20, 9, &k)
+    let joins = waiter(d, .addrWait, [at + 16, 5, 0, 0, 0, 0], &k)
+    let leaves = threads.spawn(d, WAITER, 0, 0, &k)
+    _ = sched.start(leaves, &k)
+    _ = threads.on(0, &k)
+    begin(.threadExit, [3, at + 16, 0, 0, 0, 0], &k)
+    _ = woke(joins, 0, "joined", &k)
+    check(leaves.state() == .exited && leaves.at()[0].exitCode.get() == 3, "it has left")
+    threads.refuses(.addrWait, [at + 16, 5, 0, 0, 0, 0], .wouldBlock, "cleared", &k)
+    threads.refuses(.addrWait, [at + 20, 9, 1, 0, 0, 0], .wouldBlock, "the word beside it is not", &k)
+}
+
+/// More waiters than one step passes.
+func addressWalks() {
+    var k = kernel.boot()
+    let (d, me) = threads.running(&k)
+    let (_, at) = pages(me, 1, &k)
+    for _ in 0..<200 { _ = waiter(d, .addrWait, [at, 0, 0, 0, 0, 0], &k) }
+    let main = current()
+    // A step at a time, and somebody comes meanwhile.
+    begin(.addrWake, [at, UInt64.max, 0, 0, 0, 0], &k)
+    check(main.at()[0].pending.number.get() != 0, "not done in one step")
+    let late = threads.spawn(d, WAITER, 0, 0, &k)
+    _ = sched.start(late, &k)
+    var left = 0
+    while threads.on(0, &k) != main.index {
+        if current().index == late.index { begin(.addrWait, [at, 0, 0, 0, 0, 0], &k) } else {
+            threads.quit(0, 0)
+            left += 1
+        }
+    }
+    check(left == 64 && late.state() == .blocked, "a step's worth; the late one waits")
+    while main.at()[0].pending.number.get() != 0 { calls.enter(&k) }
+    check(status(main) == 0 && result(main) == 200, "all who were there")
+    check(late.state() == .blocked, "but not who came later")
+    while threads.on(0, &k) != main.index { threads.quit(0, 0) }
+
+    // A waker that is killed half way, and one that turns to something else, leave no trace.
+    for _ in 0..<150 { _ = waiter(d, .addrWait, [at, 0, 0, 0, 0, 0], &k) }
+    let w = threads.spawn(d, WAITER, 0, 0, &k)
+    _ = sched.start(w, &k)
+    _ = threads.on(0, &k)
+    begin(.addrWake, [at, UInt64.max, 0, 0, 0, 0], &k)
+    w.kill(&k)
+    while threads.on(0, &k) != main.index { threads.quit(0, 0) }
+    check(w.state() == .exited && !w.at()[0].wait.linked.get(), "it is off the list")
+    begin(.addrWake, [at, UInt64.max, 0, 0, 0, 0], &k)
+    _ = threads.ok(.threadSelf, [0; 6], &k)
+    check(!main.at()[0].wait.linked.get(), "so is this")
+    while threads.on(0, &k) != main.index { threads.quit(0, 0) }
+    check(threads.ok(.addrWake, [at, UInt64.max, 0, 0, 0, 0], &k)[0] == 150 - 128 + 1, "the rest are found")
+}
+
+func seeds() {
+    var k = kernel.boot()
+    let (d, me) = threads.running(&k)
+    let (_, at) = pages(me, 1, &k)
+    check(!random.isReady(&k), "no seed yet")
+    let a = waiter(d, .randomRead, [at, 16, 0, 0, 0, 0], &k)
+    let b = waiter(d, .randomRead, [at, 16, 0, 0, 0, 0], &k)
+    a.cancel(&k)
+    check(a.state() == .blocked, "this cannot be canceled")
+    b.kill(&k)
+    check(b.state() == .exited, "but killed")
+    _ = threads.ok(.randomAdd, [at, 16, 0, 0, 0, 0], &k)
+    _ = wokeAgain(a, 0, "seeded", &k)
+}
+
+const WAITERS: Int = 16
+
+/// Random events on three cores, on signals, a set and words: whoever waits for what has
+/// happened is woken, nobody is on two cores, and in the end all that was used comes back.
+func randomly() {
+    var k = kernel.boot()
+    let (d, me) = threads.running(&k)
+    let main = current()
+    var r = harness.Random.seeded(23)
+    for round in 0..<60 {
+        sched.reset(3, &k)
+        machine.become(0)
+        core.drain(&k)
+        let child = try! d.child(authorities: 0, maxPriority: 200, budget: 8 << 20, &k)
+        let c = domain.Domain.named(child.name)
+        let all = abi.rights.GRANT | abi.rights.INSPECT | abi.rights.MANAGE | 7 << 8
+        let self_ = try! c.handles().install(c.name().hold()!, all, &k)
+        var t: [WAITERS]Thread = [Thread(index: 0); WAITERS]
+        for i in 0..<WAITERS {
+            t[i] = threads.spawn(c, 1 + r.below(100).to[UInt32](), 0, 0, &k)
+            _ = sched.start(t[i], &k)
+        }
+        var h: [6]UInt64 = [0; 6] // four signals and two sets
+        var at: UInt64 = 0
+        for _ in 0..<1500 {
+            machine.become(r.below(3))
+            threads.pass(r.below(200_000).to[UInt64]())
+            if r.below(4) == 0 { sched.timer(&k) }
+            if r.below(40) == 0 { t[r.below(WAITERS)].cancel(&k) }
+            if r.below(400) == 0 { t[r.below(WAITERS)].kill(&k) }
+            let runs = if let i = sched.next(&k) { i } else { continue }
+            let owner = runs.domain().index
+            if owner != c.index { continue }
+            check(runs.state() == .running, "what runs is running")
+            // A woken call runs again before its program does anything else.
+            let pc = runs.at()[0].registers.r[12].load(order: .relaxed)
+            if pc != 0 {
+                runs.at()[0].registers.r[12].store(0, order: .relaxed)
+                calls.enter(&k)
+                continue
+            }
+            if at == 0 {
+                let m = threads.ok(.memCreate, [0, 0, 1, 0, 0, 0], &k)[0]
+                at = threads.ok(.map, [self_, m, 0, PAGE, 0, 3], &k)[0]
+            }
+            let (i, j) = (r.below(4), 4 + r.below(2))
+            let until = if r.below(3) == 0 { 0 } else { machine.now() + r.below(3_000_000).to[UInt64]() + 2 }
+            let bits = r.next() % 8
+            match r.below(11) {
+                case 0: if h[i] == 0 {
+                    begin(.signalCreate, [0; 6], &k)
+                    if status(runs) == 0 { h[i] = result(runs) }
+                }
+                case 1: if h[j] == 0 {
+                    begin(.waitsetCreate, [0; 6], &k)
+                    if status(runs) == 0 { h[j] = result(runs) }
+                }
+                case 2: if r.below(4) == 0 {
+                    begin(.close, [h[i], 0, 0, 0, 0, 0], &k)
+                    h[i] = 0
+                }
+                case 3: if r.below(8) == 0 {
+                    begin(.close, [h[j], 0, 0, 0, 0, 0], &k)
+                    h[j] = 0
+                }
+                case 4 | 5: begin(.signalRaise, [h[i], bits, 0, 0, 0, 0], &k)
+                case 6: begin(.signalWait, [h[i], bits, until, 0, 0, 0], &k)
+                case 7: begin(.waitsetWatch, [h[j], h[i], bits, bits, 0, 0], &k)
+                case 8: begin(.waitsetWait, [h[j], at + 64, 1 + bits, until, 0, 0], &k)
+                case 9: begin(.addrWait, [at + bits * 4, 0, until, 0, 0, 0], &k)
+                case _: begin(.addrWake, [at + bits * 4, r.next() % 4, 0, 0, 0, 0], &k)
+            }
+        }
+        c.kill(.killed, round.to[UInt64]())
+        for i in 0..<400 {
+            machine.become(i % 3)
+            threads.pass(MS)
+            sched.timer(&k)
+            _ = sched.next(&k)
+        }
+        check(c.isDead(), "the domain has been reaped")
+        for i in 0..<WAITERS {
+            check(t[i].state() == .exited && !t[i].at()[0].wait.linked.get(), "every thread has ended")
+            t[i].name().drop()
+        }
+        for i in 0..<60 {
+            machine.become(i % 3)
+            threads.pass(MS)
+            _ = sched.next(&k)
+        }
+        check(c.account().used() == 0, "all that it used has come back")
+        for i in 0..<3 { check(sched.heapOf(i, &k) == 0, "no deadline is left") }
+        if main.state() == .exited { check(false, "the main thread stays") }
+    }
+    _ = me
+    machine.become(0)
+}

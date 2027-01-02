@@ -16,7 +16,7 @@ randomness.
         struct lock run_lock;                        // rank 70
         struct list ready[256];  uint64_t ready_bits[4];
         struct lock deadline_lock;                   // rank 75
-        struct timer *timers;                        // a treap by latest (M02-1 §2.3)
+        struct timer *timers;                        // a heap by latest (M02-1 §2.3)
         struct job_queue notify, reclaim;            // M01-2 §4.3
         // one kernel stack with a guard page
     };
@@ -109,10 +109,13 @@ The lock and the pinned object are recorded separately: an address wait locks a
 bucket and pins the memory, a pager wait locks the memory for a request record,
 `random_read` pins nothing.
 
-The cancel mark is consumed only by its thread: `exchange(cancel, 0)` when it
-takes a `CANCELED` outcome, whether it claimed itself in `block` or resumes with
-that reason. A canceller never clears it (the `flags` form of `thread_cancel`
-excepted, on the thread itself).
+The cancel mark goes with the wait that it ends: whoever wins a wait as canceled,
+the canceller or the thread itself in `block`, takes it (`exchange(cancel, 0)`)
+before the thread can go on, and a thread that finds it before it arms takes it
+then. A canceller that wins nothing leaves it (the `flags` form of `thread_cancel`
+excepted). In C only the thread takes it, once it runs; here the winner writes
+the whole outcome, and the thread has nothing left to do. Model-checked, with a
+mark that stays as the mutation.
 
 A wait is armed only after it is on every queue, under the source lock, so
 whoever claims it finds it complete. A claim that fails means the wait is over;

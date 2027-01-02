@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Wait sets (M02-1 §4.6): one thread waits for many sources. A registration is on two lists,
+// its source's and its set's, and is linked and unlinked with both locked, the source
+// first. `level` is the source's condition as the set sees it, kept up to date by the
+// source, so that a wait reads the set only.
+module kernel.waitset
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.account
+import kernel.domain
+import kernel.field
+import kernel.lock
+import kernel.object
+import kernel.pool
+import kernel.signal
+import kernel.space
+import kernel.thread
+import kernel.wait
+import std.endian
+
+typealias Status = abi.Status
+typealias F32 = field.F32
+typealias F64 = field.F64
+typealias KSource = lock.Held[lock.SOURCE]
+
+struct Registration {
+    /// 0 for a record that is not in use. Never used twice, so it says whether a record that
+    /// was let go of is still the same registration.
+    let serial: F64
+    // Under both locks.
+    let set: F32
+    let sourceNext: F32
+    let sourcePrev: F32
+    // Under the set's.
+    /// The source: a name's code. Pinned until it is gone.
+    let source: F32
+    let next: F32
+    let prev: F32
+    let mask: F64
+    let cookie: F64
+    let threshold: F64
+    let level: F64
+    /// The source has ended: no pin, and not on its list.
+    let gone: field.Flag
+}
+extension Registration: pool.Blank {
+    public static func blank() -> Registration {
+        Registration(
+            serial: F64.of(0), set: F32.of(0), sourceNext: F32.of(0), sourcePrev: F32.of(0), source: F32.of(0),
+            next: F32.of(0), prev: F32.of(0), mask: F64.of(0), cookie: F64.of(0), threshold: F64.of(0),
+            level: F64.of(0), gone: field.Flag.of(false)
+        )
+    }
+}
+public static RECORDS: pool.Pool[Registration] = pool.Pool[Registration].of()
+static NEXT_SERIAL: F64 = F64.of(1)
+
+/// What one registration is charged at.
+public func recordBytes() -> UInt64 { pool.Pool[Registration].bytes() }
+
+func at(_ link: UInt32) -> Span[Registration] { RECORDS.at(link - 1) }
+
+// ---- the side of the source, under its lock ----
+
+/// The sets that watch a source.
+public struct Watched {
+    var first: UInt32
+    var count: UInt32
+
+    inout func add(_ r: UInt32) {
+        at(r)[0].sourcePrev.set(0)
+        at(r)[0].sourceNext.set(self.first)
+        if self.first != 0 { at(self.first)[0].sourcePrev.set(r) }
+        self.first = r
+        self.count += 1
+    }
+    inout func remove(_ r: UInt32) {
+        let (next, prev) = (at(r)[0].sourceNext.get(), at(r)[0].sourcePrev.get())
+        if prev != 0 { at(prev)[0].sourceNext.set(next) } else { self.first = next }
+        if next != 0 { at(next)[0].sourcePrev.set(prev) }
+        self.count -= 1
+    }
+    public func isNone() -> Bool { self.first == 0 }
+}
+public comptime func noWatched() -> Watched { Watched(first: 0, count: 0) }
+
+/// The state of a source, of which each registration sees a part. Most sources have one
+/// bit, for "it has happened".
+public enum Level {
+    case bits(UInt64)
+
+    func seen(by r: Span[Registration]) -> UInt64 { match self { case .bits(let b): b & r[0].mask.get() } }
+}
+public func happened(_ yes: Bool) -> Level { return .bits(if yes { 1 } else { 0 }) }
+
+/// The source's state has changed: tells the sets, and wakes who waits on them.
+public func changed(_ w: Watched, _ now: Level, _ woken: inout wait.Woken, _ k: inout KSource) {
+    var i = w.first
+    while i != 0 {
+        let r = at(i)
+        let level = now.seen(by: r)
+        // A set ends only when it has no registrations.
+        WaitSet(index: r[0].set.get()).at()[0].state.hold(&k, { s, _ =>
+            r[0].level.set(level)
+            if level != 0 { s.wake(&woken) }
+        })
+        i = r[0].sourceNext.get()
+    }
+}
+
+/// The source has ended. The caller gives up as many pins on it as this says, with no lock
+/// held.
+public func ended(_ w: inout Watched, _ woken: inout wait.Woken, _ k: inout KSource) -> UInt32 {
+    let pins = w.count
+    while w.first != 0 {
+        let i = w.first
+        let r = at(i)
+        WaitSet(index: r[0].set.get()).at()[0].state.hold(&k, { s, _ =>
+            r[0].gone.set(true)
+            r[0].level.set(0)
+            w.remove(i)
+            s.wake(&woken)
+        })
+    }
+    pins
+}
+
+/// The same for the destructor of a source that has nothing else to do.
+public func endSource(_ n: object.Name, _ k: inout lock.Held[0]) {
+    var woken = wait.Woken.none()
+    let pins = withSource(n, &k, { w, _, k => ended(&w, &woken, &k) })
+    woken.finish(&k)
+    for _ in 0..<pins { n.unpin() }
+}
+
+/// Runs `body` on who watches `n`, with its lock held. The caller has it pinned.
+func withSource[Out: Escapable](
+    _ n: object.Name, _ k: inout lock.Held[0],
+    _ body: sink nonescaping linear (inout Watched, Level, inout KSource) -> Out
+) -> Out {
+    match n.kind {
+        case .signal: signal.Signal.named(n).at()[0].state.hold(&k, { s, k =>
+            let now = s.level()
+            body(&s.watched, now, &k)
+        })
+        case .thread: {
+            let t = thread.Thread.named(n)
+            t.at()[0].watched.hold(&k, { w, k => body(&w, happened(t.state() == .exited), &k) })
+        }
+        case .domain: {
+            let d = domain.Domain.named(n)
+            d.at()[0].watched.hold(&k, { w, k => body(&w, happened(d.isDead()), &k) })
+        }
+        case _: panic("waitset: a source of another kind")
+    }
+}
+
+/// The kinds that can be watched so far.
+public func canWatch(_ kind: abi.Kind) -> Bool { kind == .signal || kind == .thread || kind == .domain }
+
+// ---- the set ----
+
+public struct State {
+    var first: UInt32
+    var last: UInt32
+    var count: UInt32
+    var waiters: wait.Queue
+
+    inout func add(_ r: UInt32) {
+        at(r)[0].next.set(0)
+        at(r)[0].prev.set(self.last)
+        if self.last != 0 { at(self.last)[0].next.set(r) } else { self.first = r }
+        self.last = r
+        self.count += 1
+    }
+    inout func remove(_ r: UInt32) {
+        let (next, prev) = (at(r)[0].next.get(), at(r)[0].prev.get())
+        if prev != 0 { at(prev)[0].next.set(next) } else { self.first = next }
+        if next != 0 { at(next)[0].prev.set(prev) } else { self.last = prev }
+        self.count -= 1
+    }
+
+    /// Whoever waits looks at the set again.
+    inout func wake(_ woken: inout wait.Woken) {
+        var i = self.waiters.first
+        while i != 0 {
+            let t = wait.at(i)
+            i = wait.after(t)
+            _ = wait.wake(t, &self.waiters, .again, &woken)
+        }
+    }
+
+    func find(_ source: object.Name) -> UInt32 {
+        var i = self.first
+        while i != 0 {
+            // While it is not gone it pins its source, whose slot is then nobody else's.
+            if !at(i)[0].gone.get() && at(i)[0].source.get() == source.code() { return i }
+            i = at(i)[0].next.get()
+        }
+        0
+    }
+    func findCookie(_ cookie: UInt64) -> UInt32 {
+        var i = self.first
+        while i != 0 && at(i)[0].cookie.get() != cookie { i = at(i)[0].next.get() }
+        i
+    }
+}
+comptime func noState() -> State { State(first: 0, last: 0, count: 0, waiters: wait.noQueue()) }
+
+public struct Body {
+    public let head: object.Header
+    public let state: lock.Lock[State, lock.WAITSET]
+}
+extension Body: pool.Blank {
+    public static func blank() -> Body { Body(head: object.noHeader(), state: lock.Lock.of(noState())) }
+}
+public static POOL: pool.Pool[Body] = pool.Pool[Body].of()
+
+/// What a registration asks for.
+public struct Terms {
+    public let mask: UInt64
+    public let cookie: UInt64
+    public let threshold: UInt64
+}
+
+/// What to remove.
+public enum Which { case source(object.Name); case cookie(UInt64); case any }
+
+/// A registration that was found with the set's lock held, which has then been released.
+enum Found {
+    case none
+    /// It was gone, and is off the set.
+    case gone(UInt32)
+    /// It is still there. Its source has a second pin.
+    case live(UInt32, UInt64, object.Name)
+}
+
+enum Made { case replaced; case added; case refused(Status) }
+
+public struct WaitSet {
+    public let index: UInt32
+
+    public static func named(_ n: object.Name) -> WaitSet {
+        if n.kind != .waitset { panic("waitset: another kind") }
+        WaitSet(index: n.index)
+    }
+    public func name() -> object.Name { object.Name(kind: .waitset, index: self.index) }
+    public func at() -> Span[Body] { POOL.at(self.index) }
+
+    public static func create(_ payer: account.Account, _ k: inout lock.Held[0]) throws(Status) -> object.Hold {
+        let made = try object.create(.waitset, payer, &k)
+        WaitSet.named(made.name).at()[0].state.hold(&k, { s, _ => s = noState() })
+        made
+    }
+
+    func newRecord(_ k: inout lock.Held[0]) throws(Status) -> UInt32 {
+        let payer = self.name().payer()
+        let bytes = recordBytes()
+        try payer.charge(bytes, &k)
+        if let index = RECORDS.take(&k) { return index + 1 }
+        payer.uncharge(bytes, &k)
+        throw .noMemory
+    }
+    func freeRecord(_ r: UInt32, _ k: inout lock.Held[0]) {
+        RECORDS.give(back: r - 1, &k)
+        self.name().payer().uncharge(recordBytes(), &k)
+    }
+
+    /// Watches a source, which the caller has pinned, or changes how it is watched.
+    public func watch(_ source: object.Name, _ terms: Terms, _ k: inout lock.Held[0]) throws(Status) {
+        // Before the locks. It may not be needed: then it is no matter that there is none.
+        var short = Status.noMemory
+        let new = do { try self.newRecord(&k) } catch let why {
+            short = why
+            0
+        }
+        var woken = wait.Woken.none()
+        let made: Made = withSource(source, &k, { w, now, k =>
+            self.at()[0].state.hold(&k, { s, _ =>
+                if source.isDead() || self.name().isDead() { return .refused(.revoked) }
+                var r = s.find(source)
+                let added = r == 0
+                if added {
+                    if s.count >= abi.SOURCES_PER_SET || w.count >= abi.SETS_PER_SOURCE { return .refused(.limit) }
+                    if new == 0 { return .refused(short) }
+                    r = new
+                    at(r)[0].serial.set(NEXT_SERIAL.add(1))
+                    at(r)[0].set.set(self.index)
+                    at(r)[0].source.set(source.pinAlive().keep().code())
+                    at(r)[0].gone.set(false)
+                    w.add(r)
+                    s.add(r)
+                }
+                at(r)[0].mask.set(terms.mask)
+                at(r)[0].cookie.set(terms.cookie)
+                at(r)[0].threshold.set(terms.threshold)
+                let level = now.seen(by: at(r))
+                at(r)[0].level.set(level)
+                if level != 0 { s.wake(&woken) }
+                if added { .added } else { .replaced }
+            })
+        })
+        woken.finish(&k)
+        match made {
+            case .added: ()
+            case .replaced: if new != 0 { self.freeRecord(new, &k) }
+            case .refused(let why): {
+                if new != 0 { self.freeRecord(new, &k) }
+                throw why
+            }
+        }
+    }
+
+    /// Removes one registration. `false` if there is no such one.
+    public func unwatch(_ which: Which, _ k: inout lock.Held[0]) -> Bool {
+        let found: Found = self.at()[0].state.hold(&k, { s, _ =>
+            let r = match which {
+                case .source(let n): s.find(n)
+                case .cookie(let c): s.findCookie(c)
+                case .any: s.first
+            }
+            if r == 0 { return .none }
+            if at(r)[0].gone.get() {
+                at(r)[0].serial.set(0)
+                s.remove(r)
+                return .gone(r)
+            }
+            // The registration's pin says that the slot is still the source's, ended or not.
+            let n = object.Name.decode(at(r)[0].source.get())!
+            _ = n.pinAlive().keep()
+            return .live(r, at(r)[0].serial.get(), n)
+        })
+        match found {
+            case .none: return false
+            case .gone(let r): self.freeRecord(r, &k)
+            case .live(let r, let serial, let n): {
+                let (mine, linked) = withSource(n, &k, { w, _, k =>
+                    self.at()[0].state.hold(&k, { s, _ =>
+                        // Another caller may have been faster.
+                        if at(r)[0].serial.get() != serial { return (false, false) }
+                        let linked = !at(r)[0].gone.get()
+                        if linked { w.remove(r) }
+                        at(r)[0].serial.set(0)
+                        s.remove(r)
+                        (true, linked)
+                    })
+                })
+                if mine { self.freeRecord(r, &k) }
+                if linked { n.unpin() }
+                n.unpin()
+            }
+        }
+        true
+    }
+
+    /// Writes up to `max` events to `out`, or waits for the first. Taking turns: what has
+    /// been reported goes to the back.
+    public func wait(
+        _ t: thread.Thread, _ space: space.Space, _ out: UInt64, _ max: UInt64, _ until: wait.Until,
+        _ k: inout lock.Held[0]
+    ) throws(Status) -> wait.Outcome {
+        if max == 0 || max > abi.EVENTS_MAX.to[UInt64]() || out % 8 != 0 { throw .invalid }
+        try space.prepareOut(out, max.to[Int]() * 32, &k)
+        var bytes: [abi.EVENTS_MAX * 32]UInt8 = [0; abi.EVENTS_MAX * 32]
+        var from: [abi.EVENTS_MAX](UInt32, UInt64) = [(0, 0); abi.EVENTS_MAX]
+        var n = 0
+        let waits: Result[wait.Outcome, Status] = self.at()[0].state.hold(&k, { s, k =>
+            if self.name().isDead() { return .err(.revoked) }
+            var i = s.first
+            while i != 0 && n < max.to[Int]() {
+                let r = at(i)
+                let gone = r[0].gone.get()
+                if gone || r[0].level.get() != 0 {
+                    var view = bytes.mutSpan()
+                    let kind = object.Name.decode(r[0].source.get())!.kind.rawValue.to[UInt64]()
+                    _ = endian.writeU64LE(&view, at: n * 32, r[0].cookie.get())
+                    _ = endian.writeU64LE(&view, at: n * 32 + 8, r[0].level.get())
+                    _ = endian.writeU64LE(&view, at: n * 32 + 16, if gone { kind | abi.EVENT_GONE } else { kind })
+                    from[n] = (i, r[0].serial.get())
+                    n += 1
+                }
+                i = r[0].next.get()
+            }
+            if n != 0 { return .ok(.got([n.to[UInt64](), 0, 0, 0])) }
+            if until.deadline != abi.POLL && s.waiters.isAwaited() { return .err(.busy) }
+            do { try wait.check(t, until) } catch let why { return .err(why) }
+            s.waiters.add(t)
+            return .ok(.blocked(wait.arm(t, on: self.name(), until, cancellable: true, &k)))
+        })
+        if n != 0 {
+            // Nothing has been used up if this fails.
+            do { try space.copyOut(out, bytes.span().slice(from: 0, to: n * 32)!, &k) } catch let why {
+                match sink waits { case .ok(let o): drop(o); case .err(_): () }
+                throw why
+            }
+            self.reported(from, n, &k)
+        }
+        match sink waits {
+            case .ok(let outcome): outcome
+            case .err(let why): throw why
+        }
+    }
+
+    /// The report is out: those that are gone are forgotten, the others go to the back.
+    func reported(_ from: [abi.EVENTS_MAX](UInt32, UInt64), _ n: Int, _ k: inout lock.Held[0]) {
+        for i in 0..<n {
+            let (r, serial) = from[i]
+            let forgotten = self.at()[0].state.hold(&k, { s, _ =>
+                if at(r)[0].serial.get() != serial { return false }
+                s.remove(r)
+                if !at(r)[0].gone.get() {
+                    s.add(r)
+                    return false
+                }
+                at(r)[0].serial.set(0)
+                true
+            })
+            if forgotten { self.freeRecord(r, &k) }
+        }
+    }
+
+    /// For the winner of a wait on it.
+    public func forget(_ t: thread.Thread, _ k: inout lock.Held[0]) {
+        self.at()[0].state.hold(&k, { s, _ => s.waiters.remove(t) })
+    }
+
+    /// The destructor: one registration a step, and then whoever waits.
+    public func destroy(_ k: inout lock.Held[0]) -> object.Step {
+        if self.unwatch(.any, &k) { return .again }
+        var woken = wait.Woken.none()
+        let done = self.at()[0].state.hold(&k, { s, _ =>
+            s.waiters.cursor = s.waiters.first
+            s.waiters.revoke(&woken)
+        })
+        woken.finish(&k)
+        if done { .destroyed } else { .again }
+    }
+}
+
+/// Of an outcome that holds no wait.
+func drop(_ o: sink wait.Outcome) {
+    match sink o {
+        case .got(_): ()
+        case .blocked(let armed): armed.abandoned()
+    }
+}

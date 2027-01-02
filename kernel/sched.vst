@@ -15,6 +15,7 @@ import kernel.machine
 import kernel.object
 import kernel.thread
 import kernel.trace
+import kernel.wait
 
 typealias F64 = field.F64
 typealias Flag = field.Flag
@@ -51,7 +52,7 @@ struct Core {
     /// Of the current thread, or 0.
     let running: Word
     let busy: Word
-    /// The thread with the first deadline, plus one. The heap is a leftist one.
+    /// The thread that must be woken first, plus one. The heap is a leftist one, by `latest`.
     let heap: lock.Lock[UInt32, lock.DEADLINE]
 
     // The core's own.
@@ -290,12 +291,34 @@ func settle(_ h: UInt32) -> Bool {
 func meld(_ a: UInt32, _ b: UInt32) -> UInt32 {
     if a == 0 { return b }
     if b == 0 { return a }
-    let (first, second) = if heapAt(b)[0].wakeAt.get() < heapAt(a)[0].wakeAt.get() { (b, a) } else { (a, b) }
+    let (first, second) = if heapAt(b)[0].latest.get() < heapAt(a)[0].latest.get() { (b, a) } else { (a, b) }
     let right = meld(heapAt(first)[0].heapRight.get(), second)
     heapAt(first)[0].heapRight.set(right)
     heapAt(right)[0].heapUp.set(first)
     _ = settle(first)
     first
+}
+
+/// Puts a thread into this core's heap.
+func heapAdd[const H: Int](_ t: Thread, _ at: UInt64, _ latest: UInt64, _ k: inout lock.Held[H]) where H < lock.DEADLINE {
+    let b = t.at()
+    let where_ = machine.core()
+    CORES[where_].heap.hold(&k, { root, _ =>
+        b[0].wakeAt.set(at)
+        b[0].latest.set(latest)
+        b[0].heapCore.set(where_.to[UInt32]())
+        b[0].heapLeft.set(0)
+        b[0].heapRight.set(0)
+        b[0].heapRank.set(1)
+        b[0].inHeap.set(true)
+        root = meld(root, t.index + 1)
+        heapAt(root)[0].heapUp.set(0)
+    })
+}
+
+/// The current thread is about to wait, for no longer than `until`.
+public func expect[const H: Int](_ t: Thread, _ until: wait.Until, _ k: inout lock.Held[H]) where H < lock.DEADLINE {
+    heapAdd(t, until.deadline, until.latest(), &k)
 }
 
 /// Takes a thread out from wherever it is: its children take its place, and ranks are put
@@ -335,20 +358,10 @@ public func takeFromHeap(_ t: Thread, _ k: inout lock.Held[0]) -> Bool {
 /// the thread is found in the heap.
 public func throttle(_ t: Thread, _ k: inout lock.Held[0]) -> Bool {
     let b = t.at()
-    let where_ = machine.core()
     let waits = t.withContext(&k, { _, s, k =>
         let wake = if let at = s.owes() { at } else { return false }
         t.set(.throttled)
-        CORES[where_].heap.hold(&k, { root, _ =>
-            b[0].wakeAt.set(wake)
-            b[0].heapCore.set(where_.to[UInt32]())
-            b[0].heapLeft.set(0)
-            b[0].heapRight.set(0)
-            b[0].heapRank.set(1)
-            b[0].inHeap.set(true)
-            root = meld(root, t.index + 1)
-            heapAt(root)[0].heapUp.set(0)
-        })
+        heapAdd(t, wake, wake, &k)
         true
     }) ?? false
     // After the state: a kill that found it in no heap is seen here. This core holds the
@@ -357,18 +370,36 @@ public func throttle(_ t: Thread, _ k: inout lock.Held[0]) -> Bool {
     waits
 }
 
+/// What the timer found.
+enum Due {
+    case nothing
+    case refill(Thread)
+    case timeout(Thread)
+    /// Its wait has been won by another.
+    case late
+}
+
 /// The timer fired.
 public func timer(_ k: inout lock.Held[0]) {
     let c = here()
     let now = machine.now()
     for _ in 0..<WAKE_BATCH {
-        let due: Thread? = c[0].heap.hold(&k, { root, _ =>
-            if root == 0 || heapAt(root)[0].wakeAt.get() > now { return nil }
+        let due: Due = c[0].heap.hold(&k, { root, _ =>
+            if root == 0 || heapAt(root)[0].wakeAt.get() > now { return .nothing }
             let t = Thread(index: root - 1)
             heapRemove(&root, t)
-            t
+            if t.state() != .blocked { return .refill(t) }
+            // Under this lock, by which the winner of the wait has to come: so the word is
+            // that of the wait that this deadline was for.
+            let word = Span.of(t.at()[0].wait.word)
+            if word[0].claim(word[0].peek(), .timeout) { .timeout(t) } else { .late }
         })
-        if let t = due { makeReady(t, &k) } else { return }
+        match due {
+            case .nothing: return
+            case .refill(let t): makeReady(t, &k)
+            case .timeout(let t): wait.end(t, .timeout, &k)
+            case .late: ()
+        }
     }
 }
 
@@ -394,6 +425,8 @@ struct Leaving {
     /// It was outranked, and keeps its turn.
     let front: Bool
     let throttled: Bool
+    /// It waits, or did when it came here.
+    let blocked: Bool
 }
 
 /// Lets go of the current thread, after this core's last write to it.
@@ -407,11 +440,12 @@ func release(_ t: Thread, _ now: UInt64, _ why: Leaving, _ k: inout lock.Held[0]
     // Once it is elsewhere, another core may end its domain: its space first (M01-3 §4.5).
     machine.leaveSpace()
     machine.saveVectors(Span.of(b[0].vectors))
-    let ends = b[0].exiting.get() || b[0].kill.isSet()
-    let waits = why.throttled && !ends && throttle(t, &k)
+    // A blocked thread is its waker's: a killer is one too.
+    let ends = !why.blocked && (b[0].exiting.get() || b[0].kill.isSet())
+    let waits = why.blocked || why.throttled && !ends && throttle(t, &k)
     let wanted = b[0].onCore.leave()
     if ends { t.finish(&k) } else if !waits || wanted {
-        // Preempted or yielding; or not throttled any more, now or before we left it.
+        // Preempted or yielding; or not waiting any more, now or before we left it.
         t.set(.ready)
         enqueue(t, where_, front: why.front, &k)
     }
@@ -481,7 +515,7 @@ func arm(_ now: UInt64, _ left: UInt64, _ k: inout lock.Held[0]) {
     // An absolute time: a thread that keeps calling in does not put it off.
     if c[0].hasWork.get() { at = at.min(c[0].workDue.get().max(now)) }
     if c[0].tick.get() != 0 { at = at.min(now + c[0].tick.get()) }
-    let first = c[0].heap.hold(&k, { root, _ => if root == 0 { NEVER } else { heapAt(root)[0].wakeAt.get() } })
+    let first = c[0].heap.hold(&k, { root, _ => if root == 0 { NEVER } else { heapAt(root)[0].latest.get() } })
     machine.setTimer(at.min(first))
 }
 
@@ -514,12 +548,13 @@ public func next(_ k: inout lock.Held[0]) -> Thread? {
             if let p = l.top() { p.to[UInt64]() > mine } else { false }
         })
         let ends = b[0].exiting.get() || b[0].kill.isSet()
-        if !ends && !spent && !throttled && !outranked {
+        let blocked = t.state() == .blocked
+        if !blocked && !ends && !spent && !throttled && !outranked {
             c[0].running.storeStrong(mine)
             arm(now, credit.left, &k)
             return t
         }
-        release(t, now, Leaving(front: outranked && !spent, throttled: throttled), &k)
+        release(t, now, Leaving(front: outranked && !spent, throttled: throttled, blocked: blocked), &k)
     }
 
     // Idle before it looks: whoever queues a thread that it misses sees that, and kicks.

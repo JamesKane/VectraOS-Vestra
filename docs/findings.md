@@ -75,3 +75,11 @@ Raw notes for the retrospective. Compiler: see `.toolchain/PIN`.
 30. No `const` inside a function: "expected newline or ';'". Nothing says that a `const` belongs to a module.
 31. `addr(x)` of a local is refused with "cannot find `static` declaration `x`". Clear once known: an address for
     `asm` has to come from a static, or be made in the assembly.
+32. Two import forms that one tries are refused: `import a.b.{c}` and `import a.b as c`, both with "expected newline
+    or ';'". What several modules share needs a module of its own.
+33. `with` cannot name a parameter, as it opens a capability block. Six messages for one such line, and the third
+    is the one that says why.
+34. An unoptimized `match` over many cases keeps every case's values in one frame: `run` in `user/userboot.vst` has
+    1.1 KiB, and overflowed stacks of 1 KiB without a word. The release build fits.
+35. Good: linear types carried the waits. A wait that was won and not yet finished is a value (`wait.Armed`,
+    `wait.Woken`) that every path must use up, or it does not compile.

@@ -210,6 +210,9 @@ need no lock: **notify** (the part others are waiting on: waking with
 `REVOKED`, doorbell gone bits, counter `gone`, cancelling a call, answering a
 dropped token, resuming a stopped thread) and **reclaim** (memory, tables,
 entries). Up to 8 notify steps run at each kernel exit; one reclaim step at each tick.
+Only memories, domains and leases are reclaim work. Every other destructor takes
+constant time, and on that queue ten thousand ended threads would hold up the
+domain behind them for ten seconds, as this tree found.
 An idle core drains both. A core with either queue non-empty keeps its timer
 running. A step that
 does not finish leaves its job at the head with its progress in the object.

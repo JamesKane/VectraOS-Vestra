@@ -622,6 +622,64 @@ public struct Space {
         }
     }
 
+    /// Fails as `copyOut` would, before there is anything to write.
+    public func prepareOut(_ va: UInt64, _ n: Int, _ k: inout K0) throws(Status) {
+        if !self.isRange(va, n) { throw .invalid }
+        var done = 0
+        while done < n {
+            let to = va + done.to[UInt64]()
+            let part = (abi.PAGE - (to % abi.PAGE64).to[Int]()).min(n - done)
+            try self.chunk(to, part, abi.WRITE, &k, { _ => () })
+            done += part
+        }
+    }
+
+    // ---- words that threads wait on ----
+
+    /// Where a writable 32-bit word is. With `fill` its page is there afterwards.
+    public func word(_ va: UInt64, fill: Bool, _ k: inout K0) throws(Status) -> Word {
+        if va % 4 != 0 || !self.isRange(va, 4) { throw .invalid }
+        try self.body()[0].state.holdOrThrow(&k, { s, k =>
+            let (m, page) = try wordPage(s, va)
+            try m.at()[0].state.holdOrThrow(&k, { ms, k =>
+                if page >= ms.pages { throw .invalid }
+                if fill { _ = try m.page(&ms, page, &k) }
+            })
+            // The mapping holds it.
+            Word(memory: m.name().pinAlive(), offset: page * abi.PAGE64 + va % abi.PAGE64)
+        })
+    }
+
+    /// The word at `va`; none if that is no longer the word at `offset` of `memory`, or its
+    /// page is absent.
+    public func read(
+        _ va: UInt64, _ memory: object.Name, _ offset: UInt64, _ k: inout lock.Held[lock.ADDRESS]
+    ) -> UInt32? {
+        self.body()[0].state.hold(&k, { s, k =>
+            let (m, page) = do { try wordPage(s, va) } catch { return nil }
+            if m.index != memory.index || page * abi.PAGE64 + va % abi.PAGE64 != offset { return nil }
+            m.at()[0].state.hold(&k, { ms, _ =>
+                let pa = if let found = m.present(&ms, page) { found } else { return nil }
+                let pair = frames.MEMORY.words(pa)[(va % abi.PAGE64 / 8).to[Int]()].load(order: .acquire)
+                (pair >> (va % 8 * 8) & 0xFFFF_FFFF).to[UInt32]()
+            })
+        })
+    }
+
+    /// Sets a word to 0 in one access, and says where it is.
+    public func clearWord(_ va: UInt64, _ k: inout K0) throws(Status) -> Word {
+        let word = try self.word(va, fill: true, &k)
+        try self.body()[0].state.holdOrThrow(&k, { s, k =>
+            let (m, page) = try wordPage(s, va)
+            try m.at()[0].state.holdOrThrow(&k, { ms, _ =>
+                let pa = if let found = m.present(&ms, page) { found } else { throw .invalid }
+                let other: UInt64 = 0xFFFF_FFFF << (32 - va % 8 * 8)
+                _ = frames.MEMORY.words(pa)[(va % abi.PAGE64 / 8).to[Int]()].fetchAnd(other, order: .release)
+            })
+        })
+        word
+    }
+
     // ---- the end ----
 
     /// Closes the space and removes a step of mappings. `true` when it is empty.
@@ -645,6 +703,21 @@ public struct Space {
             k.atLeaf({ k => t.destroy(&k) })
         }
     }
+}
+
+/// A word of memory that threads may wait on.
+public unique struct Word {
+    public let memory: object.Pin
+    public let offset: UInt64
+}
+
+/// The memory that is mapped writable at `va`, and which of its pages that is.
+func wordPage(_ s: State, _ va: UInt64) throws(Status) -> (memory.Memory, UInt64) {
+    let r = s.holding(va)
+    if r == 0 || at(r)[0].access.get() & abi.WRITE == 0 { throw .invalid }
+    let m = memoryOf(r)
+    if m.has(abi.MEM_UNCACHED | abi.MEM_CONTIGUOUS) { throw .invalid }
+    (m, at(r)[0].offset.get() + (va - at(r)[0].start.get()) / abi.PAGE64)
 }
 
 /// What is left of [.., end) after a step that came to `stop`.

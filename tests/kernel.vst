@@ -5,6 +5,7 @@ module tests.kernel
 import base.abi
 import base.handoff
 import kernel.account
+import kernel.address
 import kernel.context
 import kernel.domain
 import kernel.frames
@@ -12,9 +13,12 @@ import kernel.lock
 import kernel.machine
 import kernel.memory
 import kernel.object
+import kernel.random
 import kernel.sched
+import kernel.signal
 import kernel.space
 import kernel.thread
+import kernel.waitset
 import tests.harness
 
 public func all(_ r: inout harness.Runner) {
@@ -35,6 +39,12 @@ public func boot() -> Key {
     thread.POOL.forget(&k)
     context.POOL.forget(&k)
     space.RECORDS.forget(&k)
+    signal.POOL.forget(&k)
+    signal.BELLS.forget(&k)
+    waitset.POOL.forget(&k)
+    waitset.RECORDS.forget(&k)
+    address.reset(&k)
+    random.reset(&k)
     object.reset()
     sched.reset(1, &k)
     let ranges: [2]handoff.MemoryRange = [
@@ -44,6 +54,8 @@ public func boot() -> Key {
     harness.check(frames.MEMORY.start(ranges.span(), &k), "the frames start")
     k
 }
+
+public func memoryOf(_ n: object.Name) -> memory.Memory { memory.Memory.named(n) }
 
 func frameLists() {
     var k = boot()

@@ -17,21 +17,26 @@ import kernel.machine
 import kernel.memory
 import kernel.pool
 import kernel.protocols
+import kernel.signal
 import kernel.thread
+import kernel.waitset
 
 /// The common part of every object.
 public struct Header {
     public let life: protocols.Life[Atomic[UInt64]]
     let payer: field.F32
-    /// The next on a queue: a name's code.
+    /// The next on a queue, when the object's own job is on one: a job's code.
     let next: field.F32
+    /// The same for its walk: a raise or a notice that goes on in steps. Both may be queued
+    /// at once.
+    let walkNext: field.F32
 }
 
 public comptime func noHeader() -> Header {
     Header(
         // Generation 1, and dead: nobody has had this slot.
         life: protocols.Life.over(state: Atomic(1 << 32 | 1 << 31), refs: Atomic(0)), payer: field.F32.of(0),
-        next: field.F32.of(0)
+        next: field.F32.of(0), walkNext: field.F32.of(0)
     )
 }
 
@@ -40,9 +45,10 @@ public struct Name {
     public let kind: abi.Kind
     public let index: UInt32
 
-    func code() -> UInt32 { self.kind.rawValue.to[UInt32]() << 26 | self.index }
-    static func decode(_ code: UInt32) -> Name? {
-        if let kind = abi.Kind.from(raw: (code >> 26).to[UInt16]()) {
+    public func code() -> UInt32 { self.kind.rawValue.to[UInt32]() << 26 | self.index }
+    /// None for 0, which is no name's.
+    public static func decode(_ code: UInt32) -> Name? {
+        if let kind = abi.Kind.from(raw: (code >> 26 & 31).to[UInt16]()) {
             Name(kind: kind, index: code & 0x3FF_FFFF)
         } else { nil }
     }
@@ -53,6 +59,9 @@ public struct Name {
             case .domain: Span.of(domain.POOL.at(self.index)[0].head)
             case .thread: Span.of(thread.POOL.at(self.index)[0].head)
             case .sched: Span.of(context.POOL.at(self.index)[0].head)
+            case .signal: Span.of(signal.POOL.at(self.index)[0].head)
+            case .doorbell: Span.of(signal.BELLS.at(self.index)[0].head)
+            case .waitset: Span.of(waitset.POOL.at(self.index)[0].head)
             case _: panic("object: a kind without a pool")
         }
     }
@@ -63,6 +72,9 @@ public struct Name {
             case .domain: pool.Pool[domain.Body].bytes()
             case .thread: pool.Pool[thread.Body].bytes()
             case .sched: pool.Pool[context.Body].bytes()
+            case .signal: pool.Pool[signal.Body].bytes()
+            case .doorbell: pool.Pool[signal.Bell].bytes()
+            case .waitset: pool.Pool[waitset.Body].bytes()
             case _: 0
         }
     }
@@ -73,6 +85,9 @@ public struct Name {
             case .domain: domain.POOL.has(self.index)
             case .thread: thread.POOL.has(self.index)
             case .sched: context.POOL.has(self.index)
+            case .signal: signal.POOL.has(self.index)
+            case .doorbell: signal.BELLS.has(self.index)
+            case .waitset: waitset.POOL.has(self.index)
             case _: false
         }
     }
@@ -105,18 +120,30 @@ public struct Name {
     }
 
     /// Ends it: it answers `.revoked`, and its destructor runs, once.
-    public func end() { if self.header()[0].life.end() { self.queue(.reclaim) } }
+    public func end() {
+        // Only what may take long is left to the reclaim queue: that runs a step in a
+        // millisecond, and whatever is behind ten thousand threads there waits for seconds.
+        let queue: Queue = match self.kind {
+            case .memory | .domain: .reclaim
+            case _: .notify
+        }
+        if self.header()[0].life.end() { self.queue(queue) }
+    }
 
     /// Gives up a pin that was kept by name (`Pin.keep`).
-    public func unpin() { if self.header()[0].life.unpin() { here()[0].dead.push(self) } }
+    public func unpin() { if self.header()[0].life.unpin() { here()[0].dead.push(self.code()) } }
 
     /// Puts the object's job on this core's queue.
     public func queue(_ queue: Queue) {
         match queue {
-            case .notify: here()[0].notify.append(self)
-            case .reclaim: here()[0].reclaim.append(self)
+            case .notify: here()[0].notify.append(self.code())
+            case .reclaim: here()[0].reclaim.append(self.code())
         }
     }
+
+    /// Puts its walk on the notify queue, with a pin that the caller took. Only whoever has
+    /// noted under the object's lock that it walks may do so.
+    public func queueWalk() { here()[0].notify.append(self.code() | WALK) }
 }
 derive(Eq) for Name
 
@@ -160,29 +187,44 @@ public enum Step {
     case parked
 }
 
+/// A job's code is its object's, and for the walk also this bit.
+const WALK: UInt32 = 1 << 31
+
+func nextOf(_ job: UInt32) -> UInt32 {
+    let n = Name.decode(job)!
+    let h = n.header()
+    if job & WALK != 0 { h[0].walkNext.get() } else { h[0].next.get() }
+}
+func setNext(_ job: UInt32, _ next: UInt32) {
+    let n = Name.decode(job)!
+    let h = n.header()
+    if job & WALK != 0 { h[0].walkNext.set(next) } else { h[0].next.set(next) }
+}
+
+/// Of codes.
 struct List {
     let head: field.F32
     let tail: field.F32
 
-    func push(_ n: Name) {
+    func push(_ job: UInt32) {
         let first = self.head.get()
-        n.header()[0].next.set(first)
-        if first == 0 { self.tail.set(n.code()) }
-        self.head.set(n.code())
+        setNext(job, first)
+        if first == 0 { self.tail.set(job) }
+        self.head.set(job)
     }
-    func append(_ n: Name) {
-        n.header()[0].next.set(0)
-        if let last = Name.decode(self.tail.get()) {
-            last.header()[0].next.set(n.code())
-        } else { self.head.set(n.code()) }
-        self.tail.set(n.code())
+    func append(_ job: UInt32) {
+        setNext(job, 0)
+        let last = self.tail.get()
+        if last != 0 { setNext(last, job) } else { self.head.set(job) }
+        self.tail.set(job)
     }
-    func pop() -> Name? {
-        let n = if let found = Name.decode(self.head.get()) { found } else { return nil }
-        let next = n.header()[0].next.get()
+    func pop() -> UInt32? {
+        let job = self.head.get()
+        if job == 0 { return nil }
+        let next = nextOf(job)
         self.head.set(next)
         if next == 0 { self.tail.set(0) }
-        n
+        job
     }
     func forget() {
         self.head.set(0)
@@ -215,6 +257,9 @@ public func create[const H: Int](_ kind: abi.Kind, _ payer: account.Account, _ k
         case .domain: domain.POOL.take(&k)
         case .thread: thread.POOL.take(&k)
         case .sched: context.POOL.take(&k)
+        case .signal: signal.POOL.take(&k)
+        case .doorbell: signal.BELLS.take(&k)
+        case .waitset: waitset.POOL.take(&k)
         case _: nil
     }
     if let index = taken {
@@ -237,6 +282,9 @@ func free(_ n: Name, _ k: inout lock.Held[0]) {
             case .domain: domain.POOL.give(back: n.index, &k)
             case .thread: thread.POOL.give(back: n.index, &k)
             case .sched: context.POOL.give(back: n.index, &k)
+            case .signal: signal.POOL.give(back: n.index, &k)
+            case .doorbell: signal.BELLS.give(back: n.index, &k)
+            case .waitset: waitset.POOL.give(back: n.index, &k)
             case _: ()
         }
     }
@@ -248,8 +296,32 @@ func step(_ n: Name, _ k: inout lock.Held[0]) -> Step {
         // An ended memory is destroyed; a live one has a resize that was abandoned.
         case .memory: memory.Memory.named(n).step(&k)
         case .domain: domain.Domain.named(n).step(&k)
-        case .thread: thread.Thread.named(n).destroy()
+        case .thread: thread.Thread.named(n).destroy(&k)
+        case .signal: signal.Signal.named(n).destroy(&k)
+        case .doorbell: signal.Doorbell.named(n).destroy(&k)
+        case .waitset: waitset.WaitSet.named(n).destroy(&k)
         case _: .destroyed
+    }
+}
+
+/// One step of a walk. `.destroyed` when it has finished: its pin goes.
+func walk(_ n: Name, _ k: inout lock.Held[0]) -> Step {
+    match n.kind {
+        case .signal: signal.Signal.named(n).walk(&k)
+        case .thread: thread.Thread.named(n).tell(&k)
+        case _: panic("object: a kind that does not walk")
+    }
+}
+
+/// One step of a job from `list`.
+func run(_ list: List, _ job: UInt32, _ k: inout lock.Held[0]) {
+    let n = Name.decode(job)!
+    // It is off the queue meanwhile: a step may let another party queue it.
+    match if job & WALK != 0 { walk(n, &k) } else { step(n, &k) } {
+        case .again: list.push(job)
+        case .reclaim: n.queue(.reclaim)
+        case .destroyed: n.unpin()
+        case .parked: ()
     }
 }
 
@@ -258,25 +330,12 @@ func step(_ n: Name, _ k: inout lock.Held[0]) -> Step {
 public func work(steps: Int, reclaims: Int, _ k: inout lock.Held[0]) -> Bool {
     let c = here()
     for _ in 0..<steps {
-        let n = if let job = c[0].notify.pop() { job } else { break }
-        // It is off the queue meanwhile: a step may let another party queue it.
-        match step(n, &k) {
-            case .again: c[0].notify.push(n)
-            case .reclaim: n.queue(.reclaim)
-            case .destroyed: n.unpin()
-            case .parked: ()
-        }
+        if let job = c[0].notify.pop() { run(c[0].notify, job, &k) } else { break }
     }
     for _ in 0..<reclaims {
-        let n = if let job = c[0].reclaim.pop() { job } else { break }
-        match step(n, &k) {
-            case .again: c[0].reclaim.push(n)
-            case .reclaim: n.queue(.reclaim)
-            case .destroyed: n.unpin()
-            case .parked: ()
-        }
+        if let job = c[0].reclaim.pop() { run(c[0].reclaim, job, &k) } else { break }
     }
-    while let n = c[0].dead.pop() { free(n, &k) }
+    while let job = c[0].dead.pop() { free(Name.decode(job)!, &k) }
     !c[0].notify.isEmpty() || !c[0].reclaim.isEmpty()
 }
 

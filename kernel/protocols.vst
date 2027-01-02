@@ -90,7 +90,7 @@ const PINS: UInt64 = DEAD - 1
 
 // ---- blocking and waking (M01-4 §4.2) ----
 
-/// Why a wait ended. The operations that block come with M2 and are built on this.
+/// Why a wait ended.
 public enum Wake: UInt8 {
     case event = 3
     case timeout = 4
@@ -120,6 +120,8 @@ public struct Wait[W: atomics.Word] {
     }
 
     public func peek() using W.Env -> UInt64 { self.word.loadStrong() }
+
+    public func isArmed() using W.Env -> Bool { mayWake(self.word.loadStrong(), .event) }
 
     public func reason() using W.Env -> Wake? {
         Wake.from(raw: (self.word.loadAcquire() & 0xFF).toWrapping[UInt8]())
@@ -197,6 +199,28 @@ public struct KillMark[W: atomics.Word] {
     public func isSet() using W.Env -> Bool { self.word.loadStrong() != 0 }
 
     public func clear() using W.Env { self.word.storeStrong(0) }
+
+    /// The killer of a thread that waits: whether it has won the wait.
+    public func claim(_ wait: Wait[W]) using W.Env -> Bool { wait.claimMarked(self.word, .killed) }
+}
+
+/// A cancel that is pending on a thread. It is used up by the one wait that it ends, and
+/// marks do not count up.
+public struct CancelMark[W: atomics.Word] {
+    private let word: W
+
+    public comptime static func over(_ word: sink W) -> CancelMark[W] { CancelMark[W](word: word) }
+
+    /// The canceller: `true` if it has won a wait, which it then ends.
+    public func set(_ wait: Wait[W]) using W.Env -> Bool {
+        self.word.storeStrong(1)
+        wait.claimMarked(self.word, .canceled)
+    }
+    /// The blocking thread, after it has armed its wait.
+    public func isSet() using W.Env -> Bool { self.word.loadStrong() != 0 }
+    /// For whoever won a wait with it, before the thread goes on; and for the thread
+    /// itself. A mark that is set from here on is for a later wait.
+    public func take() using W.Env -> Bool { self.word.exchangeAcqRel(0) != 0 }
 }
 
 // ---- a domain's state ----

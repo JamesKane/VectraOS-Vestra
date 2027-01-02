@@ -11,8 +11,8 @@ VectraOS is written twice, in parallel: in C23 (`../VectraOS`) and here in Vestr
 | M | C tree | Here |
 |---|---|---|
 | 0 Toolchain | done | done, but for the shared library ([M00](milestones/M00-toolchain.md#result)) |
-| 1 Boot and kernel core | done, and mended since | done as of C's `d455063` ([retrospective](RETROSPECTIVE.md)); caught up with `9d3644f`, see below |
-| 2 Kernel IPC and objects | done | not started |
+| 1 Boot and kernel core | done, and mended since | done as of C's `d455063` ([retrospective](RETROSPECTIVE.md)); caught up with `9d3644f` but for three board fixes, see below |
+| 2 Kernel IPC and objects | done | under way: steps 1 and 2 of [its order](milestones/M02-ipc-objects.md#order), see below |
 | 3 System layer | done | not started; waits for [shared libraries](compiler/libraries.md) in the compiler, and VQ4 |
 | 4 Drivers and isolation | done | not started |
 | 5 Remote loop | done | not started |
@@ -21,8 +21,8 @@ VectraOS is written twice, in parallel: in C23 (`../VectraOS`) and here in Vestr
 
 ## Catch-up on M1
 
-What changed in C's M1 after `d455063`, found in its log, and what came of it here. All of it is dealt with but for
-what is under M3 and M4.
+What changed in C's M1 after `d455063`, found in its log, and what came of it here. The rows marked **open**
+are for a board, and owed before the first session on one.
 
 | C commit | What | Here |
 |---|---|---|
@@ -41,6 +41,10 @@ what is under M3 and M4.
 | `9ce8b53`, `04668e2` | a manifest may be shorter than its file; files of fixed size | done, with a scenario. The `VXNF` envelope comes with M5 |
 | `f2d378b` | the slot record has a raw partition of its own (decision 56) | done; a scenario checks that counting a try writes one sector |
 | `f2d378b` | a panic in the boot stage returns to the loader | was missing, added, with a scenario |
+| `a160d26` | a frame buffer that lies in RAM was handed to the kernel as free | **open** |
+| `9b47286` | what the Sky1's firmware leaves: state of EL2 that can trap EL1, GICv4's wider redistributors, a GIC-700 erratum, the PMU; a scenario with firmware at EL2 | **open** |
+| `e0efcfe` | the other cores are turned off before a reset or a power off | **open** |
+| `685f338` | seven bugs reported by the C++ port | were never here, or fixed in M1: see the [retrospective](RETROSPECTIVE.md#bugs-found-in-the-c-code) |
 | `9d3644f` | the object pool's count of frames | was never here; the [retrospective](RETROSPECTIVE.md#bugs-found-in-the-c-code) lists it |
 | M3, M4 | operations and limits added to [M01-1](milestones/lld/M01-1-kernel-abi.md) since: `heartbeat`, streams, leases | with their milestones |
 
@@ -51,9 +55,34 @@ one: the 21 s of platform §4.5 come with that operation.
 
 Fixed in both already: the other bugs in the [retrospective](RETROSPECTIVE.md#bugs-found-in-the-c-code).
 
+## M2 so far
+
+| Step | Here |
+|---|---|
+| 1 `Sys` and the test list | the operations of step 2 in `base/sys.vst`; the test list is the one program `userboot`. Test programs of their own come with the steps that need them |
+| 2 Signal, Doorbell, address wait, Wait_Set | done, with `thread_cancel`, deadlines with leeway, `random_read` before the seed, and the wake at a thread's exit |
+| 3 to 7 | not started |
+
+What step 2 rests on, in QEMU on both arches, debug and release:
+
+- Host: 12 tests through the system calls, among them random events on three cores that must leave no thread, deadline
+  or byte behind; 4 models with 7 mutations (raise, address wait, cancel, registration).
+- **Broken on purpose**: 16 changes to the kernel's code in a copy. The first tests missed 6 of them. Two of those need a
+  race that one host thread cannot make, and are mutations of the models instead; for the other four the tests were sharpened.
+- `userboot`: `wait.signal`, `wait.address`, `wait.set`, `wait.ends`, `wait.ping-pong`, and `kernel.many-waiters`
+  with 10,000 threads asleep on one word, on one signal, and in a domain that is killed. C has the last name; the
+  `wait.*` lines are this tree's until it has C's program `tests/m2/wait`.
+- Counted masked time with all that: 2.4 ms on arm64, 2.6 ms on amd64.
+
+Found on the way, and fixed: ended threads and contexts were on the slow reclaim queue (M01-2 §4.3), and a thread
+whose fault ended its domain faulted again until the domain's walk came to it.
+
+Not there yet: `addr_wait` takes an `owner` and lends it nothing, as donation comes with calls; a wait set takes
+signals, threads and domains only.
+
 ## Order of work
 
-1. M2, in the order of [its page](milestones/M02-ipc-objects.md), from [M02-1](milestones/lld/M02-1-ipc-waiting.md).
+1. The rest of M2, in the order of [its page](milestones/M02-ipc-objects.md), from [M02-1](milestones/lld/M02-1-ipc-waiting.md).
 2. M3, once the compiler builds [shared libraries](compiler/libraries.md) and VQ4 is settled. Its interfaces
    are tried with `comptime` first (V6), which needs no libraries and can start before.
 

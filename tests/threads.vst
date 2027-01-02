@@ -47,24 +47,24 @@ const MIB: UInt64 = 1 << 20
 const PAGE: UInt64 = abi.PAGE64
 const ENTRY: UInt64 = abi.USER_LOW
 
-func pass(_ ns: UInt64) { _ = machine.NOW.fetchAdd(ns, order: .relaxed) }
+public func pass(_ ns: UInt64) { _ = machine.NOW.fetchAdd(ns, order: .relaxed) }
 func timerOf(_ core: Int) -> UInt64 { machine.TIMER[core].load(order: .relaxed) }
 
 /// A created thread with a context of its own. Its ref is kept by name.
-func spawn(_ d: domain.Domain, _ priority: UInt32, _ budget: UInt64, _ period: UInt64, _ k: inout Key) -> Thread {
+public func spawn(_ d: domain.Domain, _ priority: UInt32, _ budget: UInt64, _ period: UInt64, _ k: inout Key) -> Thread {
     let t = context.Terms(priority: priority, quantum: 2 * MS, budget: budget, period: period)
     let c = try! context.Context.create(d.account(), fixed: false, t, &k)
     let made = try! Thread.create(d, context.Context.named(c.name), entry: ENTRY, sp: ENTRY + MIB, arg: 0, tls: 0, &k)
     Thread.named(made.keep())
 }
-func contextOf(_ t: Thread, _ k: inout Key) -> context.Context { t.withContext(&k, { c, _, _ => c })! }
+public func contextOf(_ t: Thread, _ k: inout Key) -> context.Context { t.withContext(&k, { c, _, _ => c })! }
 
 /// What a core runs when it leaves the kernel.
-func on(_ core: Int, _ k: inout Key) -> UInt32? {
+public func on(_ core: Int, _ k: inout Key) -> UInt32? {
     machine.become(core)
     if let t = sched.next(&k) { t.index } else { nil }
 }
-func quit(_ core: Int, _ code: UInt64) {
+public func quit(_ core: Int, _ code: UInt64) {
     machine.become(core)
     sched.exit(code)
 }
@@ -188,7 +188,7 @@ const N: Int = 3000
 
 /// Checks a heap's order, links and ranks, on which the kernel's use of its stack depends.
 /// Goes round the tree by its links. Gives how many threads it holds.
-func heapSize(_ core: Int, _ k: inout Key) -> Int {
+public func heapSize(_ core: Int, _ k: inout Key) -> Int {
     var at = sched.heapOf(core, &k)
     var from: UInt32 = 0
     var n = 0
@@ -361,14 +361,14 @@ func binds() {
 
 // ---- through the system calls ----
 
-struct Got {
-    let status: UInt32
-    let r: [4]UInt64
-    let rewinds: UInt64
+public struct Got {
+    public let status: UInt32
+    public let r: [4]UInt64
+    public let rewinds: UInt64
 }
 
 /// A call of the current thread, to its end.
-func call(_ number: UInt64, _ a: [6]UInt64, _ k: inout Key) -> Got {
+public func call(_ number: UInt64, _ a: [6]UInt64, _ k: inout Key) -> Got {
     let runs = sched.current()!
     let s = Span.of(runs.at()[0].registers)
     s[0].r[0].store(number, order: .relaxed)
@@ -388,22 +388,22 @@ func call(_ number: UInt64, _ a: [6]UInt64, _ k: inout Key) -> Got {
     Got(status: s[0].r[7].load(order: .relaxed).to[UInt32](), r: out, rewinds: s[0].r[12].load(order: .relaxed))
 }
 
-func ask(_ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) -> Got { call(op.rawValue.to[UInt64](), a, &k) }
+public func ask(_ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) -> Got { call(op.rawValue.to[UInt64](), a, &k) }
 
 /// The results of a call that must succeed.
-func ok(_ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) -> [4]UInt64 {
+public func ok(_ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) -> [4]UInt64 {
     let g = ask(op, a, &k)
     harness.check(g.status == 0, "a call that must succeed")
     g.r
 }
 
-func refuses(_ op: abi.Op, _ a: [6]UInt64, _ why: abi.Status, _ what: StrConst, _ k: inout Key) {
+public func refuses(_ op: abi.Op, _ a: [6]UInt64, _ why: abi.Status, _ what: StrConst, _ k: inout Key) {
     let g = ask(op, a, &k)
     harness.check(g.status == why.rawValue && g.r == [0; 4], what)
 }
 
 /// The first domain with a thread that runs, and a handle to itself.
-func running(_ k: inout Key) -> (domain.Domain, UInt64) {
+public func running(_ k: inout Key) -> (domain.Domain, UInt64) {
     let d = core.first(&k)
     _ = sched.start(spawn(d, 5, 0, 0, &k), &k)
     _ = on(0, &k)
@@ -419,7 +419,7 @@ func systemCalls() {
     harness.check(call(0, [0; 6], &k).status == abi.Status.invalid.rawValue, "no number")
     harness.check(call(1000, [0; 6], &k).status == abi.Status.invalid.rawValue, "past the last")
     harness.check(call(1 << 32 | 1, [0; 6], &k).status == abi.Status.invalid.rawValue, "a number is 64 bits")
-    refuses(.endpointCreate, [0; 6], .unsupported, "M2", &k)
+    refuses(.endpointCreate, [0; 6], .unsupported, "the next part of M2", &k)
 
     // Handles: the order of the checks.
     refuses(.info, [12345, 0, 0, 0, 0, 0], .badHandle, "no handle", &k)

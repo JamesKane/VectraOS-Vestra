@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Signals, which are 64 bits that threads raise and take, and doorbells, which raise bits
+// of one when they are rung and when they go (M02-1 §4.5).
+module kernel.signal
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.account
+import kernel.field
+import kernel.lock
+import kernel.object
+import kernel.pool
+import kernel.thread
+import kernel.wait
+import kernel.waitset
+
+typealias Status = abi.Status
+
+public struct State {
+    var bits: UInt64
+    var waiters: wait.Queue
+    /// The rest of a raise goes on in the signal's walk, from the waiters' cursor.
+    var walking: Bool
+    /// More was raised meanwhile: the walk makes one more pass, after this one.
+    var again: Bool
+    /// The destructor has begun.
+    var ending: Bool
+    public var watched: waitset.Watched
+
+    /// Gives the bits to those who wait for them, `wait.STEP` waiters from the cursor on.
+    /// `true` at the end of the pass.
+    inout func pass(_ woken: inout wait.Woken) -> Bool {
+        for _ in 0..<wait.STEP {
+            if self.waiters.cursor == 0 || self.bits == 0 { break }
+            let t = wait.at(self.waiters.cursor)
+            self.waiters.cursor = wait.after(t)
+            let got = self.bits & t.at()[0].wait.key.get()
+            // Bits are taken only by one whose wait has been won.
+            if got != 0 && wait.wake(t, &self.waiters, .results([got, 0, 0, 0]), &woken) { self.bits &= ~got }
+        }
+        if self.bits == 0 { self.waiters.cursor = 0 }
+        self.waiters.cursor == 0
+    }
+
+    public func level() -> waitset.Level { return .bits(self.bits) }
+}
+comptime func noState() -> State {
+    State(
+        bits: 0, waiters: wait.noQueue(), walking: false, again: false, ending: false, watched: waitset.noWatched()
+    )
+}
+
+public struct Body {
+    public let head: object.Header
+    public let state: lock.Lock[State, lock.SOURCE]
+}
+extension Body: pool.Blank {
+    public static func blank() -> Body { Body(head: object.noHeader(), state: lock.Lock.of(noState())) }
+}
+public static POOL: pool.Pool[Body] = pool.Pool[Body].of()
+
+public struct Signal {
+    public let index: UInt32
+
+    public static func named(_ n: object.Name) -> Signal {
+        if n.kind != .signal { panic("signal: another kind") }
+        Signal(index: n.index)
+    }
+    public func name() -> object.Name { object.Name(kind: .signal, index: self.index) }
+    public func at() -> Span[Body] { POOL.at(self.index) }
+
+    public static func create(_ payer: account.Account, _ k: inout lock.Held[0]) throws(Status) -> object.Hold {
+        let made = try object.create(.signal, payer, &k)
+        Signal.named(made.name).at()[0].state.hold(&k, { s, _ => s = noState() })
+        made
+    }
+
+    public func raise(_ bits: UInt64, _ k: inout lock.Held[0]) {
+        var woken = wait.Woken.none()
+        let walks = self.at()[0].state.hold(&k, { s, k =>
+            s.bits |= bits
+            var walks = false
+            if s.walking { s.again = true } else {
+                s.waiters.cursor = s.waiters.first
+                walks = !s.pass(&woken)
+                s.walking = walks
+            }
+            let now = s.level()
+            waitset.changed(s.watched, now, &woken, &k)
+            walks
+        })
+        if walks {
+            _ = self.name().pinAlive().keep()
+            self.name().queueWalk()
+        }
+        woken.finish(&k)
+    }
+
+    /// One step of a raise that had more waiters than one step may look at.
+    public func walk(_ k: inout lock.Held[0]) -> object.Step {
+        var woken = wait.Woken.none()
+        let done = self.at()[0].state.hold(&k, { s, k =>
+            // Of a signal that has ended the waiters are the destructor's.
+            if self.name().isDead() { return true }
+            var done = s.pass(&woken)
+            if done && s.again {
+                s.again = false
+                s.waiters.cursor = s.waiters.first
+                done = s.waiters.cursor == 0
+            }
+            s.walking = !done
+            let now = s.level()
+            waitset.changed(s.watched, now, &woken, &k)
+            done
+        })
+        woken.finish(&k)
+        if done { .destroyed } else { .again }
+    }
+
+    /// Takes the bits of `mask` that are set, or waits for the first.
+    public func wait(
+        _ t: thread.Thread, _ mask: UInt64, _ until: wait.Until, _ k: inout lock.Held[0]
+    ) throws(Status) -> wait.Outcome {
+        var woken = wait.Woken.none()
+        let done: Result[wait.Outcome, Status] = self.at()[0].state.hold(&k, { s, k =>
+            if self.name().isDead() { return .err(.revoked) }
+            let got = s.bits & mask
+            if got != 0 {
+                s.bits &= ~got
+                let now = s.level()
+                waitset.changed(s.watched, now, &woken, &k)
+                return .ok(.got([got, 0, 0, 0]))
+            }
+            do { try wait.check(t, until) } catch let why { return .err(why) }
+            t.at()[0].wait.key.set(mask)
+            s.waiters.add(t)
+            return .ok(.blocked(wait.arm(t, on: self.name(), until, cancellable: true, &k)))
+        })
+        woken.finish(&k)
+        match sink done {
+            case .ok(let outcome): outcome
+            case .err(let why): throw why
+        }
+    }
+
+    /// The first who waits for it, which there must be (tests).
+    public func first(_ k: inout lock.Held[0]) -> thread.Thread {
+        self.at()[0].state.hold(&k, { s, _ => wait.at(s.waiters.first) })
+    }
+
+    /// For the winner of a wait on it.
+    public func forget(_ t: thread.Thread, _ k: inout lock.Held[0]) {
+        self.at()[0].state.hold(&k, { s, _ => s.waiters.remove(t) })
+    }
+
+    /// The destructor.
+    public func destroy(_ k: inout lock.Held[0]) -> object.Step {
+        var woken = wait.Woken.none()
+        let (done, pins) = self.at()[0].state.hold(&k, { s, k =>
+            if !s.ending {
+                s.ending = true
+                s.waiters.cursor = s.waiters.first
+            }
+            if !s.waiters.revoke(&woken) { return (false, 0.to[UInt32]()) }
+            (true, waitset.ended(&s.watched, &woken, &k))
+        })
+        woken.finish(&k)
+        for _ in 0..<pins { self.name().unpin() }
+        if done { .destroyed } else { .again }
+    }
+}
+
+// ---- doorbells ----
+
+public struct Bell {
+    public let head: object.Header
+    /// Held.
+    let signal: field.F32
+    let ring: field.F64
+    let gone: field.F64
+}
+extension Bell: pool.Blank {
+    public static func blank() -> Bell {
+        Bell(head: object.noHeader(), signal: field.F32.of(0), ring: field.F64.of(0), gone: field.F64.of(0))
+    }
+}
+public static BELLS: pool.Pool[Bell] = pool.Pool[Bell].of()
+
+public struct Doorbell {
+    public let index: UInt32
+
+    public static func named(_ n: object.Name) -> Doorbell {
+        if n.kind != .doorbell { panic("doorbell: another kind") }
+        Doorbell(index: n.index)
+    }
+    func at() -> Span[Bell] { BELLS.at(self.index) }
+    func signal() -> Signal { Signal(index: self.at()[0].signal.get()) }
+
+    public static func create(
+        _ payer: account.Account, _ s: Signal, ring: UInt64, _ k: inout lock.Held[0]
+    ) throws(Status) -> object.Hold {
+        let ref = if let found = s.name().hold() { found } else { throw .revoked }
+        let made = try object.create(.doorbell, payer, &k)
+        let bell = Doorbell.named(made.name)
+        let d = bell.at()
+        d[0].signal.set(ref.keep().index)
+        d[0].ring.set(ring)
+        d[0].gone.set(0)
+        made
+    }
+
+    /// From now on its end raises `bits`.
+    public func announce(_ bits: UInt64) { self.at()[0].gone.set(bits) }
+
+    public func ring(_ k: inout lock.Held[0]) { self.signal().raise(self.at()[0].ring.get(), &k) }
+
+    /// The destructor.
+    public func destroy(_ k: inout lock.Held[0]) -> object.Step {
+        let gone = self.at()[0].gone.get()
+        if gone != 0 { self.signal().raise(gone, &k) }
+        self.signal().name().drop()
+        return .destroyed
+    }
+}

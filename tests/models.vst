@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// What the models have in common: whether one holds, a lock, and notes beside the words.
+module tests.models
+
+import tests.checker
+import tests.harness
+
+typealias Cell = checker.Cell
+
+public func passes[M: checker.Model & Trivial](_ m: M, _ what: StrConst) {
+    let o = checker.explore(m)
+    harness.check(o.failure == nil, what)
+    harness.check(o.executions > 10, "a model with more than one order")
+    if let f = o.failure { harness.check(false, f) }
+}
+
+public func fails[M: checker.Model & Trivial](_ m: M, _ what: StrConst) {
+    harness.check(checker.explore(m).failure != nil, what)
+}
+
+/// Something that is counted beside the protocol, and is no step of it.
+public func add(_ word: Int, _ n: Int) -> UInt64 {
+    let c = Cell.at(word)
+    c.set(c.get() &+ n.toWrapping[UInt64]())
+    c.get()
+}
+public func note(_ word: Int) -> Bool { Cell.at(word).get() != 0 }
+
+public func lock(_ word: Int) using Suspend {
+    while Cell.at(word).exchangeAcqRel(1) != 0 { checker.yield() }
+}
+/// Strong, so that the checker cannot hold it in a buffer while another thread spins.
+public func unlock(_ word: Int) using Suspend { Cell.at(word).storeStrong(0) }

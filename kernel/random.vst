@@ -5,6 +5,8 @@ module kernel.random
 forbid RawMemory, Mmio, Asm, Extern
 
 import kernel.lock
+import kernel.thread
+import kernel.wait
 
 struct State {
     var key: [8]UInt32
@@ -17,6 +19,9 @@ struct State {
     }
 }
 static STATE: lock.Lock[State, lock.LEAF] = lock.Lock.of(State(key: [0; 8], ready: false))
+
+/// Threads that want to read before there is a seed.
+static WAITERS: lock.Lock[wait.Queue, lock.SOURCE] = lock.Lock.of(wait.noQueue())
 
 func rotate(_ v: UInt32, _ n: Int) -> UInt32 {
     let rest = 32 - n
@@ -68,7 +73,45 @@ public func add(_ bytes: Span[UInt8], real: Bool, _ k: inout lock.Held[0]) {
     })
 }
 
-public func isReady(_ k: inout lock.Held[0]) -> Bool { STATE.hold(&k, { s, _ => s.ready }) }
+public func isReady[const H: Int](_ k: inout lock.Held[H]) -> Bool where H < lock.LEAF {
+    STATE.hold(&k, { s, _ => s.ready })
+}
+
+/// The current thread waits for the seed, unless it is there. This wait cannot be canceled.
+public func awaitSeed(_ t: thread.Thread, _ k: inout lock.Held[0]) -> wait.Outcome {
+    WAITERS.hold(&k, { q, k =>
+        if isReady(&k) { return .got([0; 4]) }
+        q.add(t)
+        return .blocked(wait.arm(t, on: nil, wait.ALWAYS, cancellable: false, &k))
+    })
+}
+
+/// Wakes a step of those who wait, once there is a seed. `true` when there are no more.
+public func wakeStep(_ k: inout lock.Held[0]) -> Bool {
+    if !isReady(&k) { return true }
+    var woken = wait.Woken.none()
+    let done = WAITERS.hold(&k, { q, _ =>
+        q.cursor = q.first
+        for _ in 0..<wait.STEP {
+            if q.cursor == 0 { break }
+            let t = wait.at(q.cursor)
+            q.cursor = wait.after(t)
+            _ = wait.wake(t, &q, .again, &woken)
+        }
+        q.cursor == 0
+    })
+    woken.finish(&k)
+    done
+}
+
+/// For the winner of such a wait.
+public func forget(_ t: thread.Thread, _ k: inout lock.Held[0]) { WAITERS.hold(&k, { q, _ => q.remove(t) }) }
+
+/// As before the seed (tests).
+public func reset(_ k: inout lock.Held[0]) {
+    STATE.hold(&k, { s, _ => s = State(key: [0; 8], ready: false) })
+    WAITERS.hold(&k, { q, _ => q = wait.noQueue() })
+}
 
 public func read(_ out: sink MutSpan[UInt8], _ k: inout lock.Held[0]) {
     STATE.hold(&k, { s, _ =>

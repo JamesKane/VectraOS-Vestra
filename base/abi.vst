@@ -212,6 +212,21 @@ comptime func optionalEither(_ k: Kind, _ r: UInt32, _ k2: Kind, _ r2: UInt32) -
         otherRights: f.otherRights
     )
 }
+/// What a wait set can watch, or 0. Each kind needs a right of its own: `watchRights`.
+comptime func sources() -> Form {
+    var bits: UInt32 = 0
+    for k in [Kind.signal, .counter, .endpoint, .domain, .thread, .line, .pending] { bits |= 1 << k.rawValue.to[UInt32]() }
+    Form(handle: true, optional: true, kinds: bits, first: 0, firstRights: 0, otherRights: 0)
+}
+public func watchRights(_ kind: Kind) -> UInt32 {
+    match kind {
+        case .signal: rights.SIGNAL_WAIT
+        case .counter: rights.COUNTER_WAIT
+        case .endpoint: rights.ENDPOINT_REPLY
+        case .line: rights.MANAGE
+        case _: rights.INSPECT
+    }
+}
 comptime func optional(_ k: Kind, _ r: UInt32) -> Form { optionalEither(k, r, k, r) }
 
 comptime func forms() -> [OPS][3]Form {
@@ -247,7 +262,7 @@ comptime func forms() -> [OPS][3]Form {
     t[40] = [one(.counter, rights.COUNTER_SIGNAL), NO_HANDLE, NO_HANDLE] // counterSignal
     t[41] = [one(.counter, rights.COUNTER_WAIT), NO_HANDLE, NO_HANDLE] // counterWait
     t[42] = [one(.counter, rights.COUNTER_WAIT), NO_HANDLE, NO_HANDLE] // counterPage
-    t[44] = [one(.waitset, rights.MANAGE), anyKind(0), NO_HANDLE] // waitsetWatch
+    t[44] = [one(.waitset, rights.MANAGE), sources(), NO_HANDLE] // waitsetWatch, which checks the source's rights
     t[45] = [one(.waitset, rights.WAITSET_WAIT), NO_HANDLE, NO_HANDLE] // waitsetWait
     t[47] = [one(.endpoint, rights.ENDPOINT_REPLY), NO_HANDLE, NO_HANDLE] // badgeCreate
     t[48] = [either(.endpoint, rights.ENDPOINT_CALL, .badge, rights.BADGE_CALL), NO_HANDLE, NO_HANDLE] // call
@@ -311,6 +326,21 @@ public const MEM_UNCACHED: UInt32 = 32
 public const READ: UInt32 = 1
 public const WRITE: UInt32 = 2
 public const EXEC: UInt32 = 4
+
+// A deadline is in nanoseconds on the counter's clock, or one of these two.
+public const FOREVER: UInt64 = 0
+public const POLL: UInt64 = 1
+
+/// What a wait set reports.
+@repr(C) public struct Event {
+    public var cookie: UInt64
+    public var bits: UInt64
+    /// A `Kind`, and `EVENT_GONE`.
+    public var kind: UInt64
+    public var reserved: UInt64
+}
+/// The source has ended, and is not watched any more.
+public const EVENT_GONE: UInt64 = 1 << 32
 
 public const TIMESHARE: UInt32 = 1
 public const FIXED: UInt32 = 2
@@ -403,7 +433,10 @@ public const DOMAIN_DEPTH_MAX: UInt32 = 32
 public const MAPPINGS_MAX: UInt32 = 8192
 public const CORES_MAX: Int = 256
 public const PRIORITIES: Int = 256
+public const EVENTS_MAX: Int = 8
+public const SOURCES_PER_SET: UInt32 = 63
+public const SETS_PER_SOURCE: UInt32 = 8
 
 comptime {
-    assert(Type.of(BootFacts).size == 40 && Type.of(Start).size == 56, "layouts")
+    assert(Type.of(BootFacts).size == 40 && Type.of(Start).size == 56 && Type.of(Event).size == 32, "layouts")
 }

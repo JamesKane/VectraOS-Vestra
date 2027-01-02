@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Waiting (M01-4 §4.2, M02-1 §4.5): how the current thread blocks on a source, and what
+// whoever ends its wait has to do. The one who wins the wait's word owns the thread until
+// it is ready again: it takes it off its source and the deadlines, and writes the outcome
+// into its registers.
+module kernel.wait
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.address
+import kernel.field
+import kernel.lock
+import kernel.machine
+import kernel.object
+import kernel.protocols
+import kernel.random
+import kernel.sched
+import kernel.signal
+import kernel.thread
+import kernel.waitset
+
+typealias Status = abi.Status
+typealias F32 = field.F32
+typealias F64 = field.F64
+typealias Flag = field.Flag
+typealias Word = Atomic[UInt64]
+typealias Thread = thread.Thread
+
+/// Waiters that one step looks at.
+public const STEP: Int = 32
+
+/// A thread's part of a wait.
+public struct Body {
+    public let word: protocols.Wait[Word]
+    public let cancel: protocols.CancelMark[Word]
+    // ---- on its source's list, under the source's lock; links are indices plus one ----
+    public let linked: Flag
+    public let next: F32
+    public let prev: F32
+    /// It is not a waiter but the place that a waker has come to (`kernel.address`).
+    public let cursor: Flag
+    /// The bits that it waits for, or its address as an offset in its memory.
+    public let key: F64
+    public let arrival: F64
+    // ---- of the wait's winner ----
+    /// What it waits on, pinned: a name's code, or 0.
+    let source: F32
+    let timed: Flag
+}
+public comptime func noBody() -> Body {
+    Body(
+        word: protocols.Wait.over(Atomic(0)), cancel: protocols.CancelMark.over(Atomic(0)), linked: Flag.of(false),
+        next: F32.of(0), prev: F32.of(0), cursor: Flag.of(false), key: F64.of(0), arrival: F64.of(0),
+        source: F32.of(0), timed: Flag.of(false)
+    )
+}
+
+func of(_ t: Thread) -> Span[Body] { Span.of(t.at()[0].wait) }
+
+/// A source's waiters in the order in which they came, under its lock.
+public struct Queue {
+    public var first: UInt32
+    public var last: UInt32
+    /// Where a walk in steps goes on. It moves on when that waiter leaves.
+    public var cursor: UInt32
+
+    /// Puts a thread before another, or at the end for 0.
+    public inout func insert(_ t: Thread, before: UInt32) {
+        let prev = if before == 0 { self.last } else { of(at(before))[0].prev.get() }
+        let w = of(t)
+        w[0].next.set(before)
+        w[0].prev.set(prev)
+        w[0].linked.set(true)
+        let me = t.index + 1
+        if prev != 0 { of(at(prev))[0].next.set(me) } else { self.first = me }
+        if before != 0 { of(at(before))[0].prev.set(me) } else { self.last = me }
+    }
+    public inout func add(_ t: Thread) { self.insert(t, before: 0) }
+
+    public inout func remove(_ t: Thread) {
+        let w = of(t)
+        let (next, prev) = (w[0].next.get(), w[0].prev.get())
+        if prev != 0 { of(at(prev))[0].next.set(next) } else { self.first = next }
+        if next != 0 { of(at(next))[0].prev.set(prev) } else { self.last = prev }
+        if self.cursor == t.index + 1 { self.cursor = next }
+        w[0].linked.set(false)
+    }
+
+    /// Ends the waits on a source that has ended, `STEP` of them from `cursor` on. `true`
+    /// when there are no more. One that it cannot win takes itself off.
+    public inout func revoke(_ woken: inout Woken) -> Bool {
+        for _ in 0..<STEP {
+            if self.cursor == 0 { return true }
+            let t = at(self.cursor)
+            self.cursor = after(t)
+            _ = wake(t, &self, .revoked, &woken)
+        }
+        self.cursor == 0
+    }
+
+    /// Whether somebody's wait has not been won yet.
+    public func isAwaited() -> Bool {
+        var i = self.first
+        while i != 0 {
+            if of(at(i))[0].word.isArmed() { return true }
+            i = after(at(i))
+        }
+        false
+    }
+}
+public comptime func noQueue() -> Queue { Queue(first: 0, last: 0, cursor: 0) }
+
+/// The thread that a link names, and the link after it.
+public func at(_ link: UInt32) -> Thread { Thread(index: link - 1) }
+public func after(_ t: Thread) -> UInt32 { of(t)[0].next.get() }
+
+// ---- blocking ----
+
+/// When a wait gives up (M01-1 §2): no later than `leeway` after its deadline.
+public struct Until {
+    public let deadline: UInt64
+    public let leeway: UInt64
+
+    public func latest() -> UInt64 {
+        if self.leeway > UInt64.max - self.deadline { UInt64.max } else { self.deadline + self.leeway }
+    }
+}
+public const ALWAYS: Until = Until(deadline: abi.FOREVER, leeway: 0)
+
+/// What an operation that may wait came to.
+public linear enum Outcome {
+    case got([4]UInt64)
+    case blocked(Armed)
+}
+
+/// Why the current thread does not wait, though what it waits for has not happened. Uses
+/// up a pending cancel. Asked under the source's lock, just before `arm`.
+public func check(_ t: Thread, _ until: Until) throws(Status) {
+    if until.deadline == abi.POLL { throw .wouldBlock }
+    if until.deadline != abi.FOREVER && until.deadline <= machine.now() { throw .timedOut }
+    if of(t)[0].cancel.take() { throw .canceled }
+}
+
+/// A wait that may have been won already. Once the source's lock is released, `settle`
+/// must look for a mark that came before it.
+public linear struct Armed {
+    let thread: Thread
+    let word: UInt64
+    let cancellable: Bool
+
+    /// For a path on which there cannot be one.
+    public sink func abandoned() -> Never { panic("wait: a wait is dropped") }
+
+    public sink func settle(_ k: inout lock.Held[0]) {
+        let Armed(thread: t, word: word, cancellable: cancellable) = self
+        let w = of(t)
+        if t.at()[0].kill.isSet() {
+            if w[0].word.claim(word, .killed) { end(t, .killed, &k) }
+        } else if cancellable && w[0].cancel.isSet() {
+            if w[0].word.claim(word, .canceled) { end(t, .canceled, &k) }
+        }
+    }
+}
+
+/// The memory of a wait on a word.
+public func source(_ t: Thread) -> UInt32 {
+    if let n = object.Name.decode(of(t)[0].source.get()) { n.index } else { UInt32.max }
+}
+
+/// The current thread, which is on its source's list, waits. The source's lock is held, and
+/// the source has not ended. Nothing may be written to the thread's registers after this,
+/// but by whoever wins the wait.
+public func arm[const H: Int](
+    _ t: Thread, on source: object.Name?, _ until: Until, cancellable: Bool, _ k: inout lock.Held[H]
+) -> Armed where H < lock.DEADLINE {
+    let w = of(t)
+    w[0].source.set(if let n = source { n.pinAlive().keep().code() } else { 0 })
+    let timed = until.deadline != abi.FOREVER
+    w[0].timed.set(timed)
+    t.set(.blocked)
+    if timed { sched.expect(t, until, &k) }
+    Armed(thread: t, word: w[0].word.arm(cancellable: cancellable), cancellable: cancellable)
+}
+
+// ---- waking ----
+
+/// What an event gives the thread.
+public enum Answer {
+    case results([4]UInt64)
+    /// The call runs again, and finds what there is.
+    case again
+    /// The source has ended.
+    case revoked
+}
+
+/// Threads whose waits have been won under a source's lock. They are made ready once it has
+/// been released; none can be forgotten.
+public linear struct Woken {
+    var first: UInt32
+    var last: UInt32
+
+    public static func none() -> Woken { Woken(first: 0, last: 0) }
+
+    /// Their links are free, as they are on no source's list any more.
+    inout func add(_ t: Thread) {
+        of(t)[0].next.set(0)
+        if self.last != 0 { of(at(self.last))[0].next.set(t.index + 1) } else { self.first = t.index + 1 }
+        self.last = t.index + 1
+    }
+
+    public sink func finish(_ k: inout lock.Held[0]) {
+        let Woken(first: first, last: _) = self
+        var i = first
+        while i != 0 {
+            let t = at(i)
+            i = after(t)
+            resume(t, &k)
+        }
+    }
+}
+
+/// Ends the wait of a thread on `q`, whose lock is held. `false` if somebody else has: that
+/// one takes the thread off the list.
+public func wake(_ t: Thread, _ q: inout Queue, _ answer: Answer, _ woken: inout Woken) -> Bool {
+    let w = of(t)
+    let why: protocols.Wake = match answer { case .revoked: .sourceEnded; case _: .event }
+    if !w[0].word.claim(w[0].word.peek(), why) { return false }
+    q.remove(t)
+    let r = Span.of(t.at()[0].registers)
+    match answer {
+        case .results(let out): machine.setResult(r, 0, out)
+        case .again: machine.rewind(r)
+        case .revoked: machine.setResult(r, Status.revoked.rawValue, [0; 4])
+    }
+    woken.add(t)
+    true
+}
+
+/// For the winner of a wait that ends without its source: a deadline, a cancel or a kill.
+public func end(_ t: Thread, _ why: protocols.Wake, _ k: inout lock.Held[0]) {
+    let w = of(t)
+    // Only the winner takes it off, so this cannot change.
+    if w[0].linked.get() {
+        if let n = object.Name.decode(w[0].source.get()) {
+            match n.kind {
+                case .signal: signal.Signal.named(n).forget(t, &k)
+                case .waitset: waitset.WaitSet.named(n).forget(t, &k)
+                case .memory: address.forget(t, n.index, &k)
+                case _: panic("wait: a source of another kind")
+            }
+        } else { random.forget(t, &k) }
+    }
+    let r = Span.of(t.at()[0].registers)
+    match why {
+        case .timeout: machine.setResult(r, Status.timedOut.rawValue, [0; 4])
+        case .canceled: {
+            _ = w[0].cancel.take()
+            machine.setResult(r, Status.canceled.rawValue, [0; 4])
+        }
+        case _: () // killed: it does not go back to its program
+    }
+    resume(t, &k)
+}
+
+/// The rest of every wake. It ends the thread if it has been killed.
+func resume(_ t: Thread, _ k: inout lock.Held[0]) {
+    let w = of(t)
+    // Always by way of the heap's lock: the timer claims a wait under it, and must be done
+    // with this one before the thread begins another.
+    if w[0].timed.get() { _ = sched.takeFromHeap(t, &k) }
+    if let n = object.Name.decode(w[0].source.get()) { n.unpin() }
+    w[0].source.set(0)
+    sched.makeReady(t, &k)
+}
+
+/// For a new thread.
+public func reset(_ t: Thread) {
+    let w = of(t)
+    _ = w[0].cancel.take()
+    w[0].linked.set(false)
+    w[0].cursor.set(false)
+    w[0].timed.set(false)
+    w[0].source.set(0)
+}
