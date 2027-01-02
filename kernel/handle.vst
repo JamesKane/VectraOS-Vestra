@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Handle tables, one for each domain (M01-2 §2.3). A value is a 24-bit slot and the
+// slot's 40-bit generation.
+module kernel.handle
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.account
+import kernel.domain
+import kernel.frames
+import kernel.lock
+import kernel.object
+import kernel.tables
+import kernel.thread
+
+typealias Status = abi.Status
+
+const SLOT_BITS: Int = 24
+const SLOT_MASK: UInt64 = (1 << 24) - 1
+const GENERATION_MAX: UInt64 = (1 << 40) - 1
+const PER_PAGE: UInt32 = 128
+const PAGES: UInt32 = 121 // at least `HANDLES_MAX` entries
+
+// An entry is four words: generation:40 and, in bit 63, whether it is occupied; the
+// object's generation:32, index:32 (of the next free slot, plus one, if it is empty);
+// kind:32, rights:32; and a spare one.
+const OCCUPIED: UInt64 = 1 << 63
+
+struct Entry {
+    let name: object.Name
+    let generation: UInt64
+    let rights: UInt32
+}
+
+public struct State {
+    /// A frame of the addresses of frames of entries. 0 for a table that is gone.
+    var pages: UInt64
+    var capacity: UInt32
+    var free: UInt32
+    var freeSlots: UInt32
+    var used: UInt32
+    /// How far closing all has come.
+    var scan: UInt32
+    var closed: Bool
+
+    func words(_ slot: UInt32) -> (Span[Atomic[UInt64]], Int) {
+        let directory = frames.MEMORY.words(self.pages)
+        let page = directory[(slot / PER_PAGE).to[Int]()].load(order: .relaxed)
+        (frames.MEMORY.words(page), (slot % PER_PAGE).to[Int]() * 4)
+    }
+
+    /// The slot that a value names, if the value is current.
+    func current(_ value: UInt64) -> UInt32? {
+        let slot = (value & SLOT_MASK).to[UInt32]()
+        if slot >= self.capacity { return nil }
+        let (w, i) = self.words(slot)
+        if w[i].load(order: .relaxed) == OCCUPIED | value >> SLOT_BITS { slot } else { nil }
+    }
+
+    func entry(_ slot: UInt32) -> Entry {
+        let (w, i) = self.words(slot)
+        let which = w[i + 1].load(order: .relaxed)
+        let what = w[i + 2].load(order: .relaxed)
+        let kind = abi.Kind.from(raw: (what >> 32).to[UInt16]()) ?? .memory
+        Entry(
+            name: object.Name(kind: kind, index: (which & 0xFFFF_FFFF).to[UInt32]()), generation: which >> 32,
+            rights: (what & 0xFFFF_FFFF).to[UInt32]()
+        )
+    }
+
+    inout func vacate(_ slot: UInt32) {
+        let (w, i) = self.words(slot)
+        let generation = w[i].load(order: .relaxed) & ~OCCUPIED
+        // A slot whose generations are used up is not used again.
+        let usable = generation != GENERATION_MAX
+        w[i].store(if usable { generation + 1 } else { 0 }, order: .relaxed)
+        w[i + 1].store(self.free.to[UInt64](), order: .relaxed)
+        self.used -= 1
+        if !usable { return }
+        self.free = slot + 1
+        self.freeSlots += 1
+    }
+}
+comptime func noState() -> State {
+    State(pages: 0, capacity: 0, free: 0, freeSlots: 0, used: 0, scan: 0, closed: true)
+}
+
+/// What the table of a domain is made of; part of the domain's record.
+public struct Body { let state: lock.Lock[State, lock.LEAF] }
+public comptime func noBody() -> Body { Body(state: lock.Lock.of(noState())) }
+
+func counted(_ n: object.Name, _ owner: domain.Domain, _ rights: UInt32, _ added: Bool, _ k: inout lock.Held[0]) {
+    match n.kind {
+        case .domain: domain.Domain.named(n).counted(owner, rights, added)
+        case .thread: thread.Thread.named(n).counted(rights, added, &k)
+        case _: ()
+    }
+}
+
+/// An object that a lookup found. The pin goes with it.
+public unique struct Found {
+    public let pin: object.Pin
+    public let rights: UInt32
+}
+
+/// A domain's handle table.
+public struct Table {
+    public let owner: domain.Domain
+
+    func state() -> Span[lock.Lock[State, lock.LEAF]] { Span.of(self.owner.at()[0].handles.state) }
+
+    public func start(_ k: inout lock.Held[0]) throws(Status) {
+        let pages = try k.atLeafOrThrow({ k => try tables.chargedFrame(self.owner.account(), &k) })
+        self.state()[0].hold(&k, { s, _ =>
+            s = noState()
+            s.pages = pages
+            s.closed = false
+        })
+    }
+
+    /// One more frame of entries.
+    func grow(_ k: inout lock.Held[0]) throws(Status) {
+        let payer = self.owner.account()
+        let page = try k.atLeafOrThrow({ k => try tables.chargedFrame(payer, &k) })
+        let refused: Status? = self.state()[0].hold(&k, { s, _ =>
+            if s.closed { return .revoked }
+            if s.capacity >= PAGES * PER_PAGE { return .limit }
+            frames.MEMORY.words(s.pages)[(s.capacity / PER_PAGE).to[Int]()].store(page, order: .relaxed)
+            let w = frames.MEMORY.words(page)
+            for j in 0..<PER_PAGE {
+                let i = PER_PAGE - 1 - j
+                let at = i.to[Int]() * 4
+                w[at].store(1, order: .relaxed)
+                w[at + 1].store(s.free.to[UInt64](), order: .relaxed)
+                s.free = s.capacity + i + 1
+            }
+            s.capacity += PER_PAGE
+            s.freeSlots += PER_PAGE
+            nil
+        })
+        if let why = refused {
+            k.atLeaf({ k => tables.giveCharged(back: page, payer, &k) })
+            throw why
+        }
+    }
+
+    /// A handle to an object, which takes over the ref. Without room, the ref goes.
+    public func install(_ hold: sink object.Hold, _ rights: UInt32, _ k: inout lock.Held[0]) throws(Status) -> UInt64 {
+        let n = hold.name
+        // Counted before the handle can be closed by another thread.
+        counted(n, self.owner, rights, true, &k)
+        let generation = n.generation()
+        while true {
+            let put: Result[UInt64?, Status] = self.state()[0].hold(&k, { s, _ =>
+                if s.closed { return .err(.revoked) }
+                if s.used.to[Int]() >= abi.HANDLES_MAX { return .err(.limit) }
+                if s.free == 0 { return .ok(nil) }
+                let slot = s.free - 1
+                let (w, i) = s.words(slot)
+                let free = (w[i + 1].load(order: .relaxed) & 0xFFFF_FFFF).to[UInt32]()
+                let mine = w[i].load(order: .relaxed)
+                w[i].store(mine | OCCUPIED, order: .relaxed)
+                w[i + 1].store(generation << 32 | n.index.to[UInt64](), order: .relaxed)
+                w[i + 2].store(n.kind.rawValue.to[UInt64]() << 32 | rights.to[UInt64](), order: .relaxed)
+                s.free = free
+                s.freeSlots -= 1
+                s.used += 1
+                return .ok(mine << SLOT_BITS | slot.to[UInt64]())
+            })
+            match put {
+                case .ok(let value): if let v = value {
+                    _ = hold.keep()
+                    return v
+                }
+                case .err(let why): {
+                    counted(n, self.owner, rights, false, &k)
+                    throw why
+                }
+            }
+            do { try self.grow(&k) } catch let why {
+                counted(n, self.owner, rights, false, &k)
+                throw why
+            }
+        }
+    }
+
+    /// `kinds` has a bit for each kind that will do. `.badHandle` for a value that is not
+    /// current or of another kind; `.revoked` for an object that has ended.
+    public func get(_ value: UInt64, kinds: UInt32, _ k: inout lock.Held[0]) throws(Status) -> Found {
+        try self.state()[0].holdOrThrow(&k, { s, _ =>
+            let slot = if let found = s.current(value) { found } else { throw .badHandle }
+            let e = s.entry(slot)
+            // Live before kind (M01-1 §3.3).
+            if let pin = e.name.pin(generation: e.generation) {
+                if kinds & e.name.kind.bit() == 0 { throw .badHandle }
+                return Found(pin: pin, rights: e.rights)
+            }
+            throw .revoked
+        })
+    }
+
+    public func close(_ value: UInt64, _ k: inout lock.Held[0]) throws(Status) {
+        let e = try self.state()[0].holdOrThrow(&k, { s, _ =>
+            let slot = if let found = s.current(value) { found } else { throw .badHandle }
+            let e = s.entry(slot)
+            s.vacate(slot)
+            e
+        })
+        self.forget(e, &k)
+    }
+
+    /// An entry that is out of the table: its ref, which kept the object's slot, goes.
+    func forget(_ e: Entry, _ k: inout lock.Held[0]) {
+        counted(e.name, self.owner, e.rights, false, &k)
+        e.name.drop()
+    }
+
+    /// Lowers an entry's rights to a part of what it has.
+    public func attenuate(_ value: UInt64, _ rights: UInt32, _ k: inout lock.Held[0]) throws(Status) {
+        // The ref keeps the object while its counts are put right.
+        let (n, before) = try self.state()[0].holdOrThrow(&k, { s, _ =>
+            let slot = if let found = s.current(value) { found } else { throw .badHandle }
+            let e = s.entry(slot)
+            if rights & ~e.rights != 0 { throw .invalid }
+            let ref = if let found = e.name.hold() { found } else { throw .revoked }
+            let (w, i) = s.words(slot)
+            w[i + 2].store(e.name.kind.rawValue.to[UInt64]() << 32 | rights.to[UInt64](), order: .relaxed)
+            (ref.keep(), e.rights)
+        })
+        // The new rights are counted before the old ones are given up.
+        counted(n, self.owner, rights, true, &k)
+        counted(n, self.owner, before, false, &k)
+        n.drop()
+    }
+
+    /// Closes the table, and up to `steps` entries. `true` when none is left.
+    public func closeAll(steps: Int, _ k: inout lock.Held[0]) -> Bool {
+        for _ in 0..<steps {
+            let found: Entry? = self.state()[0].hold(&k, { s, _ =>
+                s.closed = true
+                while s.scan < s.capacity {
+                    let slot = s.scan
+                    s.scan += 1
+                    let (w, i) = s.words(slot)
+                    if w[i].load(order: .relaxed) & OCCUPIED != 0 {
+                        let e = s.entry(slot)
+                        w[i].store(0, order: .relaxed)
+                        s.used -= 1
+                        return e
+                    }
+                }
+                nil
+            })
+            if let e = found { self.forget(e, &k) } else { return true }
+        }
+        false
+    }
+
+    /// Once all is closed, or the domain was never made.
+    public func destroy(_ k: inout lock.Held[0]) {
+        let (pages, count) = self.state()[0].hold(&k, { s, _ =>
+            let all = (s.pages, s.capacity / PER_PAGE)
+            s = noState()
+            all
+        })
+        if pages == 0 { return }
+        let payer = self.owner.account()
+        k.atLeaf({ k =>
+            for i in 0..<count.to[Int]() {
+                let page = frames.MEMORY.words(pages)[i].load(order: .relaxed)
+                tables.giveCharged(back: page, payer, &k)
+            }
+            tables.giveCharged(back: pages, payer, &k)
+        })
+    }
+}

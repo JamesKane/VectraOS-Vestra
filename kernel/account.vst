@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Budgets in bytes, a tree that follows the domains (M01-2 §2.4). A child's limit is
+// charged to its parent when it is made, so what a subtree can take is bounded by its
+// root.
+module kernel.account
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.lock
+import kernel.pool
+
+typealias Status = abi.Status
+
+/// All fields are under `TREE`.
+public struct Record {
+    let parent: Atomic[UInt32] // plus one
+    let limit: Atomic[UInt64]
+    let used: Atomic[UInt64]
+    let children: Atomic[UInt32]
+    let depth: Atomic[UInt32]
+    let dead: Atomic[Bool]
+}
+extension Record: pool.Blank {
+    public static func blank() -> Record {
+        Record(
+            parent: Atomic(0), limit: Atomic(0), used: Atomic(0), children: Atomic(0), depth: Atomic(0),
+            dead: Atomic(false)
+        )
+    }
+}
+
+public static RECORDS: pool.Pool[Record] = pool.Pool[Record].of()
+/// Guards the tree, and holds the number of records alive.
+static TREE: lock.Lock[Int, lock.LEAF] = lock.Lock.of(0)
+
+func get(_ a: Atomic[UInt64]) -> UInt64 { a.load(order: .relaxed) }
+
+/// An account. It lives until nothing is charged to it and its domain has gone.
+public struct Account {
+    public let index: UInt32
+
+    func at() -> Span[Record] { RECORDS.at(self.index) }
+
+    /// The first account, with no parent.
+    public static func root(limit: UInt64, _ k: inout lock.Held[0]) throws(Status) -> Account {
+        let index = if let found = RECORDS.take(&k) { found } else { throw .noMemory }
+        let a = Account(index: index)
+        TREE.hold(&k, { count, _ =>
+            a.set(parent: 0, limit: limit, depth: 0)
+            count += 1
+        })
+        a
+    }
+
+    func set(parent: UInt32, limit: UInt64, depth: UInt32) {
+        let r = self.at()
+        r[0].parent.store(parent, order: .relaxed)
+        r[0].limit.store(limit, order: .relaxed)
+        r[0].used.store(0, order: .relaxed)
+        r[0].children.store(0, order: .relaxed)
+        r[0].depth.store(depth, order: .relaxed)
+        r[0].dead.store(false, order: .relaxed)
+    }
+
+    /// `.budget` past the parent's limit, `.limit` past the nesting limit.
+    public func child[const H: Int](limit: UInt64, _ k: inout lock.Held[H]) throws(Status) -> Account
+        where H < lock.LEAF
+    {
+        let p = self.at()
+        let depth = p[0].depth.load(order: .relaxed) + 1
+        if depth >= abi.DOMAIN_DEPTH_MAX { throw .limit }
+        let index = if let found = RECORDS.take(&k) { found } else { throw .noMemory }
+        let a = Account(index: index)
+        let made = TREE.hold(&k, { count, _ =>
+            if !self.raise(limit) { return false }
+            _ = p[0].children.fetchAdd(1, order: .relaxed)
+            a.set(parent: self.index + 1, limit: limit, depth: depth)
+            count += 1
+            true
+        })
+        if !made {
+            RECORDS.give(back: index, &k)
+            throw .budget
+        }
+        a
+    }
+
+    /// Under the lock.
+    func raise(_ bytes: UInt64) -> Bool {
+        let r = self.at()
+        let used = get(r[0].used)
+        if r[0].dead.load(order: .relaxed) || bytes > get(r[0].limit) - used { return false }
+        r[0].used.store(used + bytes, order: .relaxed)
+        true
+    }
+
+    public func charge[const H: Int](_ bytes: UInt64, _ k: inout lock.Held[H]) throws(Status) where H < lock.LEAF {
+        if !TREE.hold(&k, { _, _ => self.raise(bytes) }) { throw .budget }
+    }
+
+    public func uncharge[const H: Int](_ bytes: UInt64, _ k: inout lock.Held[H]) where H < lock.LEAF {
+        k.atLeaf({ k => self.settle(bytes, ending: false, &k) })
+    }
+
+    /// Its domain has been reaped: the unused part goes back up. The record goes when
+    /// nothing is charged to it and it has no children.
+    public func end[const H: Int](_ k: inout lock.Held[H]) where H < lock.LEAF {
+        k.atLeaf({ k => self.settle(0, ending: true, &k) })
+    }
+
+    func settle(_ bytes: UInt64, ending: Bool, _ k: inout lock.Held[lock.UNDER_LEAF]) {
+        // At most one for each level, freed when the lock is released.
+        var gone: [abi.DOMAIN_DEPTH_MAX.to[Int]()]UInt32 = [0; abi.DOMAIN_DEPTH_MAX.to[Int]()]
+        var n = 0
+        TREE.hold(&k, { count, _ =>
+            if ending {
+                let r = self.at()
+                let unused = get(r[0].limit) - get(r[0].used)
+                r[0].limit.store(get(r[0].used), order: .relaxed)
+                r[0].dead.store(true, order: .relaxed)
+                lower(r[0].parent.load(order: .relaxed), unused)
+            } else { lower(self.index + 1, bytes) }
+            var at = self.index + 1
+            while at != 0 {
+                let r = RECORDS.at(at - 1)
+                let busy = get(r[0].used) != 0 || r[0].children.load(order: .relaxed) != 0
+                if busy || !r[0].dead.load(order: .relaxed) { break }
+                gone[n] = at - 1
+                n += 1
+                count -= 1
+                at = r[0].parent.load(order: .relaxed)
+                if at != 0 { _ = RECORDS.at(at - 1)[0].children.fetchSub(1, order: .relaxed) }
+            }
+        })
+        for i in 0..<n { RECORDS.give(back: gone[i], &k) }
+    }
+
+    public func used() -> UInt64 { get(self.at()[0].used) }
+    public func limit() -> UInt64 { get(self.at()[0].limit) }
+}
+
+/// Under the lock: lowers what is charged to a record, and to its dead ancestors with
+/// it.
+func lower(_ record: UInt32, _ bytes: UInt64) {
+    var at = record
+    while at != 0 {
+        let r = RECORDS.at(at - 1)
+        if bytes > get(r[0].used) { panic("account: uncharged more than was charged") }
+        r[0].used.store(get(r[0].used) - bytes, order: .relaxed)
+        if !r[0].dead.load(order: .relaxed) { return }
+        r[0].limit.store(get(r[0].limit) - bytes, order: .relaxed)
+        at = r[0].parent.load(order: .relaxed)
+    }
+}
+
+/// Records alive (tests).
+public func count(_ k: inout lock.Held[0]) -> Int { TREE.hold(&k, { n, _ => n }) }
+/// Forgets every account (tests).
+public func forget(_ k: inout lock.Held[0]) {
+    RECORDS.forget(&k)
+    TREE.hold(&k, { n, _ => n = 0 })
+}

@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The kernel from its first line to its loop.
+@when(cfg.os == .freestanding)
+module kernel.main
+
+import base.abi
+import base.handoff
+import kernel.account
+import kernel.asid
+import kernel.calls
+import kernel.console
+import kernel.domain
+import kernel.entry
+import kernel.facts
+import kernel.field
+import kernel.frames
+import kernel.kmap
+import kernel.lock
+import kernel.log
+import kernel.machine
+import kernel.memory
+import kernel.object
+import kernel.panic
+import kernel.random
+import kernel.sched
+import kernel.stacks
+import kernel.thread
+import kernel.trace
+import kernel.userboot
+import std.endian
+
+typealias Key = lock.Held[0]
+typealias F64 = field.F64
+typealias Flag = field.Flag
+
+/// Kept back from the first domain for the kernel's own use.
+const RESERVE: UInt64 = 16 << 20
+
+static STARTED: F64 = F64.of(0)
+static SUPPORT: F64 = F64.of(0)
+static TRACING: Flag = Flag.of(false)
+
+// Safety: the entry code jumps here on the boot stack, once, with nothing held.
+@extern("C") public func start() -> Never {
+    machine.startCpu(0, fatal: stacks.bootFatalTop())
+    entry.startTraps()
+    machine.startConsole(facts.info())
+    STARTED.set(machine.now())
+    var k = lock.nothing()
+    // A record from another build of the boot stage is not interpreted.
+    if !facts.isOurs() { panic.because("the boot stage does not match this kernel") }
+    if !frames.MEMORY.start(facts.ranges(), &k) { panic.because("no memory to manage") }
+    if !kmap.start(&k) { panic.because("no memory for the kernel's tables") }
+    // A trial that dies must give its tries up (platform §4.2).
+    let info = facts.info()
+    let diedBefore = panic.start(resets: info[0].trial != 0 || facts.asks("panic.reset=1"))
+    if diedBefore { console.verdict("panic.record", true) }
+    if facts.asks("test.panic=early") { panic.because("test.panic: a kernel that does not boot") }
+    asid.start(machine.asids())
+    seed(&k)
+    startSupport(&k)
+    // The harness's negative control: a run that must be judged a failure.
+    if facts.asks("test.control=panic") { panic.because("the harness control") }
+    checks(&k)
+    startCores(&k)
+    TRACING.set(facts.asks("trace=1") && startTrace(&k))
+    if machine.hasWatchdog() { sched.keepTicking(500_000_000) }
+    startFirst(diedBefore, &k)
+    // Once, with the other cores running: they have to be stopped.
+    if !diedBefore && facts.asks("test.panic=once") { panic.because("test.panic: provoked") }
+    entry.startRunning()
+}
+
+func seed(_ k: inout Key) {
+    let info = facts.info()
+    let given = info[0].entropyBytes.to[Int]().min(32)
+    if given != 0 { random.add(info[0].entropy.span().slice(from: 0, to: given)!, real: true, &k) }
+    var got = 0
+    while got < 4 {
+        if let w = machine.randomWord() { mix(w, real: got == 3, &k) } else { break }
+        got += 1
+    }
+    mix(machine.now(), real: false, &k)
+}
+func mix(_ word: UInt64, real: Bool, _ k: inout Key) {
+    var bytes: [8]UInt8 = [0; 8]
+    var out = bytes.mutSpan()
+    _ = endian.writeU64LE(&out, at: 0, word)
+    random.add(bytes.span(), real: real, &k)
+}
+
+/// The page that every program can read (kernel §3.9), as large as the cores need.
+func support() -> Span[Atomic[UInt64]] { frames.MEMORY.words(SUPPORT.get()) }
+
+func startSupport(_ k: inout Key) {
+    let info = facts.info()
+    let words = abi.support.CORE + info[0].cpus.to[Int]() * abi.support.CORE_WORDS
+    let pages = (words * 8 + abi.PAGE - 1) / abi.PAGE
+    let pa = if let found = frames.MEMORY.alloc(2, &k) { found } else { panic.because("no support page") }
+    SUPPORT.set(pa)
+    let s = support()
+    s[abi.support.ABI_STAMP].store(abi.STAMP, order: .relaxed)
+    s[abi.support.COUNTER_HZ].store(info[0].counterHz, order: .relaxed)
+    s[abi.support.COUNTER_KIND].store(machine.COUNTER_KIND, order: .relaxed)
+    s[abi.support.UTC_SECONDS].store(info[0].utcSeconds, order: .relaxed)
+    s[abi.support.UTC_COUNTER].store(info[0].counterAtUtc, order: .relaxed)
+    s[abi.support.FRAMES_TOTAL].store(frames.MEMORY.totalCount(), order: .relaxed)
+    domain.setSupport(pa, pages: pages.to[UInt32]())
+    sched.setReport(pa + abi.support.CORE.to[UInt64]() * 8)
+}
+
+// ---- checks: a line for each, for the harness (platform §4.6) ----
+
+func drain(_ k: inout Key) { while object.work(steps: 8, reclaims: 1, &k) {} }
+
+/// A child domain with memory mapped, written and read, then killed and reaped.
+func life(_ parent: domain.Domain, _ k: inout Key) throws(abi.Status) -> Bool {
+    let made = try parent.child(authorities: 0, maxPriority: 10, budget: 8 << 20, &k)
+    let c = domain.Domain.named(made.name)
+    var same = false
+    do {
+        let held = try memory.Memory.create(c.account(), pages: 64, flags: 0, most: 0, &k)
+        let m = memory.Memory.named(held.name)
+        let rw = abi.READ | abi.WRITE
+        let va = try c.space().map(m, offset: 0, pages: 64, hint: 0, access: rw, ceiling: rw, &k)
+        let text = b"through the direct map"
+        var back: [22]UInt8 = [0; 22]
+        try c.space().copyOut(va + 4090, text.span(), &k)
+        try c.space().copyIn(back.mutSpan(), from: va + 4090, &k)
+        same = back == text
+        _ = try c.handles().install(held, abi.rights.MEMORY_MAP_READ, &k)
+    } catch {}
+    c.kill(.killed, 0)
+    drain(&k)
+    same && c.isDead()
+}
+
+/// Every frame that a domain used comes back.
+func reapReturnsAll(_ k: inout Key) throws(abi.Status) -> Bool {
+    let held = try domain.Domain.first(budget: 32 << 20, &k)
+    let d = domain.Domain.named(held.name)
+    if !(try life(d, &k)) { return false } // grows the pools
+    drain(&k)
+    let (free, used) = (frames.MEMORY.freeCount(), d.account().used())
+    for _ in 0..<8 {
+        if !(try life(d, &k)) { return false }
+        drain(&k)
+    }
+    let all = frames.MEMORY.freeCount() == free && d.account().used() == used
+    d.kill(.killed, 0)
+    drain(&k)
+    all
+}
+
+func checks(_ k: inout Key) {
+    let info = facts.info()
+    let ranges = facts.ranges()
+    var free: UInt64 = 0
+    var end: UInt64 = 0
+    var sorted = true
+    var listed = false
+    for r in ranges {
+        sorted = sorted && r.base >= end
+        end = r.end()
+        if r.kind == .free { free += r.size }
+        if r.kind == .kernel && r.base == info[0].kernelRegion { listed = true }
+    }
+    var l = console.Line.of(if info[0].slot == 0 { "vectra: slot a" } else { "vectra: slot b" })
+    l.add(if info[0].trial != 0 { " (trial), " } else { ", " })
+    l.number(info[0].cpus.to[UInt64]())
+    l.add(" cpus, ")
+    l.number(free >> 20)
+    l.add(" MiB free, kernel at ")
+    l.hex(info[0].kernelRegion)
+    l.send()
+    console.verdict("boot.memory-map", sorted && listed && free != 0)
+    console.verdict("boot.clock", info[0].counterHz != 0 && info[0].utcSeconds != 0)
+    console.verdict("memory.write-xor-execute", kmap.isSound())
+    var all = false
+    do { all = try reapReturnsAll(&k) } catch {}
+    drain(&k)
+    console.verdict("objects.reap-returns-all", all)
+    // That domain is not the one whose end ends the system.
+    _ = domain.firstEnded()
+}
+
+// ---- cores ----
+
+func startCores(_ k: inout Key) {
+    if !kmap.addStacks(0, &k) { panic.because("no kernel stack") }
+    entry.startCore(0)
+    let info = facts.info()
+    for i in 1..<info[0].cpus.to[Int]().min(abi.CORES_MAX) {
+        if !kmap.addStacks(i, &k) || !entry.bootCore(i) {
+            var l = console.Line.of("vectra: a core did not start: ")
+            l.number(i.to[UInt64]())
+            l.send()
+            break
+        }
+        sched.addCore()
+    }
+    support()[abi.support.CORES].store(sched.cores().to[UInt64](), order: .relaxed)
+    if info[0].cpusLeftOut != 0 { console.say("vectra: there are more cores than it can use") }
+}
+
+/// A started core, with its interrupts on. The boot core waits for it before it starts
+/// the next.
+public func second() -> Never { entry.startRunning() }
+
+func startTrace(_ k: inout Key) -> Bool {
+    for i in 0..<sched.cores() { if !trace.start(i, &k) { return false } }
+    trace.setMask(1 << trace.Event.switched.rawValue | 1 << trace.Event.interrupt.rawValue | 1 << trace.Event.fault.rawValue)
+    true
+}
+
+func startFirst(_ diedBefore: Bool, _ k: inout Key) {
+    let budget = frames.MEMORY.freeCount() * abi.PAGE64 - RESERVE
+    do {
+        let held = try domain.Domain.first(budget: budget, &k)
+        let d = domain.Domain.named(held.name)
+        try log.start(d.account(), &k)
+        try userboot.start(d, diedBefore, &k)
+        if !diedBefore { provoke(d, &k) }
+        // `held` goes here: the domain holds itself until it ends.
+    } catch let why {
+        var l = console.Line.of("userboot cannot be started: status ")
+        l.number(why.rawValue.to[UInt64]())
+        panic.stop(l)
+    }
+}
+
+/// The kernel touches the first program's memory, which its protections forbid
+/// (F-kernel-23): the panic shows that they are on.
+func provoke(_ d: domain.Domain, _ k: inout Key) {
+    let reads = facts.asks("test.panic=user-read")
+    if !reads && !facts.asks("test.panic=user-exec") { return }
+    let at = if reads { userboot.START } else { userboot.IMAGE }
+    // Present in the tables, so that what stops the access is the protection.
+    match d.space().fault(at, if reads { abi.READ } else { abi.EXEC }, &k) {
+        case .mended: ()
+        case .failed(_): panic.because("test.panic: the page cannot be faulted in")
+    }
+    machine.enterSpace(d.space().tag(), &k)
+    // Safety: none: it must not work.
+    with RawMemory, Mmio, Extern {
+        if reads { _ = volatileLoad(Ptr[UInt8].fromAddress(at.to[UInt]())) } else {
+            Ptr[UInt8].fromAddress(at.to[UInt]()).asFunction[@extern("C") fn() using Extern -> Unit]()()
+        }
+    }
+    console.say("vectra: user memory was not protected from the kernel")
+}
+
+// ---- the loop ----
+
+static ENTERED: [abi.CORES_MAX]F64 = [F64.of(0); abi.CORES_MAX]
+/// How long a core ran with interrupts masked, from its way in to its way out or back to
+/// idle (F-kernel-12). Reported, not judged: emulation decides it.
+static MASKED: Atomic[UInt64] = Atomic(0)
+static BENCHED: Atomic[Bool] = Atomic(false)
+
+/// Every way in from user mode, before the work.
+public func entered() { ENTERED[machine.core()].set(machine.now()) }
+func leaving(_ core: Int) {
+    let since = ENTERED[core].get()
+    if since == 0 { return }
+    ENTERED[core].set(0)
+    let took = machine.now() - since
+    var most = MASKED.load(order: .relaxed)
+    while took > most {
+        let (stored, found) = MASKED.compareExchange(expected: most, desired: took, success: .relaxed, failure: .relaxed)
+        if stored { break }
+        most = found
+    }
+}
+
+/// Picks a thread and enters it, or idles, for good.
+public func run(_ k: inout Key) -> Never {
+    let core = machine.core()
+    while true {
+        machine.parkIfStopped()
+        tick(core)
+        let s = support()
+        s[abi.support.FRAMES_FREE].store(frames.MEMORY.freeCount(), order: .relaxed)
+        s[abi.support.FRAMES_TIME].store(machine.ticks(), order: .relaxed)
+        let chosen = sched.next(&k)
+        if let end = domain.firstEnded() { finish(end) }
+        if let t = chosen {
+            if !BENCHED.load(order: .relaxed) && !BENCHED.exchange(true, order: .relaxed) {
+                bench("boot.userboot", (machine.now() - STARTED.get()) / 1000, " us")
+            }
+            leaving(core)
+            entry.enter(t, &k)
+        }
+        IDLE[core].store(true, order: .relaxed)
+        leaving(core)
+        entry.idle(&k)
+        entered()
+        IDLE[core].store(false, order: .relaxed)
+    }
+}
+
+func bench(_ name: Str, _ value: UInt64, _ unit: Str) {
+    var l = console.Line.of("vx-bench: ")
+    l.add(name)
+    l.add(" ")
+    l.number(value)
+    l.add(unit)
+    l.send()
+}
+
+// The watchdog is refreshed by the boot core, at most once a second, and only while every
+// other core keeps coming back to the kernel or is idle (kernel §4.5). The supervisor's
+// heartbeat joins it in M3.
+static BEATS: [abi.CORES_MAX]Atomic[UInt64] = [Atomic(0); abi.CORES_MAX]
+static IDLE: [abi.CORES_MAX]Atomic[Bool] = [Atomic(false); abi.CORES_MAX]
+static SEEN: [abi.CORES_MAX]F64 = [F64.of(0); abi.CORES_MAX]
+static REFRESHED: F64 = F64.of(0)
+
+func tick(_ core: Int) {
+    _ = BEATS[core].fetchAdd(1, order: .relaxed)
+    if core != 0 || !machine.hasWatchdog() { return }
+    let now = machine.now()
+    if now - REFRESHED.get() < 1_000_000_000 { return }
+    for i in 1..<sched.cores() {
+        let beat = BEATS[i].load(order: .relaxed)
+        if beat == SEEN[i].get() && !IDLE[i].load(order: .relaxed) { return } // stuck: let it bite
+        SEEN[i].set(beat)
+    }
+    REFRESHED.set(now)
+    machine.refreshWatchdog()
+}
+
+/// A fault's record is looked for as it is reported: the rings keep only the last events,
+/// and later ones push it out.
+static FAULT_TRACED: Flag = Flag.of(false)
+
+/// The current thread's fault: mended, or the end of its domain.
+public func faulted(_ va: UInt64, _ access: UInt32, _ pc: UInt64, _ k: inout Key) {
+    let f = if let found = calls.fault(va, access, pc, &k) { found } else { return }
+    var l = console.Line.of("vectra: thread ")
+    l.number(f.thread)
+    l.add(" faults, kind ")
+    l.number(f.kind.rawValue.to[UInt64]())
+    l.add(" at ")
+    l.hex(va)
+    l.add(", pc ")
+    l.hex(pc)
+    l.send()
+    // This core's last events: interrupts are masked, so the fault is among them.
+    var last: [4][trace.WORDS]UInt64 = [[0; trace.WORDS]; 4]
+    var view = last.mutSpan()
+    for i in 0..<trace.last(machine.core(), &view) {
+        let isFault = last[i][1] & 0xFFFF == trace.Event.fault.rawValue.to[UInt64]()
+        if isFault && last[i][2] == va && last[i][3] == pc { FAULT_TRACED.set(true) }
+    }
+}
+
+@noinit static EVENTS: [1024][trace.WORDS]UInt64
+
+/// What a traced run must have recorded: switches and interrupts, which never stop, and
+/// the faults that it provoked.
+func traced() -> Bool {
+    var kinds: UInt64 = 0
+    for core in 0..<sched.cores() {
+        // Safety: only the one core that ends the system is here.
+        with RawMemory {
+            var all = MutSpan.raw(addr(EVENTS[0]), count: 1024)
+            for i in 0..<trace.last(core, &all) {
+                let kind = all[i][1] & 15
+                let one: UInt64 = 1
+                kinds |= one << kind
+            }
+        }
+    }
+    let want: UInt64 = 1 << trace.Event.switched.rawValue | 1 << trace.Event.interrupt.rawValue
+    kinds & want == want && FAULT_TRACED.get()
+}
+
+static FINISHED: Atomic[Bool] = Atomic(false)
+
+/// The first domain has gone: the system is over.
+func finish(_ end: domain.End) {
+    if FINISHED.exchange(true, order: .acqRel) { return }
+    bench("kernel.masked_max", MASKED.load(order: .relaxed), " ns")
+    console.verdict("userboot.exit", end.cause == abi.Cause.exit.rawValue && end.code == 0)
+    if TRACING.get() { console.verdict("trace.records", traced()) }
+    console.say("vx-check: end")
+    machine.off()
+}

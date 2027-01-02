@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Builds tools/vx if it is stale, and runs it. Everything else is in there.
+set -eu
+cd "$(dirname "$0")"
+exe=build/host/vx
+# The compiler that is pinned, or a new one if the pin has moved.
+pin=$(sed 's/.* //' .toolchain/PIN)
+[ "$(cat .toolchain/FETCHED 2>/dev/null)" = "$pin" ] || .toolchain/fetch
+if [ ! -x $exe ] || [ -n "$(find vx .toolchain/PIN tools base -newer $exe -type f -print | head -1)" ]; then
+    mkdir -p build/host
+    .toolchain/v build --package tools/vx --release -o $exe.new
+    mv $exe.new $exe
+fi
+exec $exe "$@"

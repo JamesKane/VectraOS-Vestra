@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: BSD-2-Clause
+module tests
+
+import tests.acpi
+import tests.boot
+import tests.elf
+import tests.core
+import tests.disk
+import tests.harness
+import tests.kernel
+import tests.protocols
+import tests.threads
+import tests.ring
+
+func main() -> Int32 {
+    var r = harness.Runner.start()
+    elf.all(&r)
+    boot.all(&r)
+    acpi.all(&r)
+    disk.all(&r)
+    ring.all(&r)
+    kernel.all(&r)
+    core.all(&r)
+    threads.all(&r)
+    protocols.all(&r)
+    r.finish()
+}

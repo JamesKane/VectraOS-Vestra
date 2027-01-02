@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// vx: builds, tests and boots the system (M00-1).
+module vx
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.handoff
+import std.process
+import std.text
+import vx.boot
+import vx.build
+import vx.check
+import vx.os
+
+const USAGE: StrConst = "usage: ./vx build | test | boot [--slots | --control | --counted] | check | repro\n       options: --release, --arch arm64, --arch amd64"
+
+/// Builds twice into two places and lists what differs.
+func repro(_ given: build.Config) -> Bool {
+    let places: [2]StrConst = ["build/repro-a", "build/repro-b"]
+    _ = os.Command.of([b"/bin/rm".span(), b"-rf".span(), places[0].str().bytes(), places[1].str().bytes()]).run()
+    var c = given
+    for p in places {
+        c.directory = p
+        build.all(c)
+    }
+    var (compared, differ) = (0, 0)
+    for a in [handoff.Arch.arm64, handoff.Arch.amd64] {
+        if !c.has(a) { continue }
+        for i in build.IMAGES {
+            c.directory = places[0]
+            let first = build.pathOf(c, a, i.file.str().bytes())
+            c.directory = places[1]
+            let second = build.pathOf(c, a, i.file.str().bytes())
+            compared += 1
+            if !text.equal(build.read(first.span()).bytes(), build.read(second.span()).bytes()) {
+                os.say([b"differs: ".span(), first.span()])
+                differ += 1
+            }
+        }
+    }
+    let (n, d) = (boot.decimal(compared.to[UInt64]()), boot.decimal(differ.to[UInt64]()))
+    os.say([b"vx: ".span(), n.bytes(), b" outputs compared, ".span(), d.bytes(), b" differ".span()])
+    differ == 0
+}
+
+func test(_ c: build.Config) -> Bool {
+    let program = build.tests(c)
+    var ok = os.Command.of([program.span()]).run() == 0
+    ok = check.refusals() && ok
+    for a in [handoff.Arch.arm64, handoff.Arch.amd64] { if c.has(a) { ok = check.frames(c, a) && ok } }
+    ok
+}
+
+func main() -> Int32 {
+    let args = process.CommandLine.arguments()
+    if args.count < 2 { os.die([USAGE.str().bytes()]) }
+    var c = build.Config(isRelease: false, arm64: true, amd64: true, directory: "build")
+    var what = boot.What.usual
+    var i = 2
+    while i < args.count {
+        let a = args.bytes(i)
+        let isArch = text.equal(a, b"--arch".span()) && i + 1 < args.count
+        if text.equal(a, b"--release".span()) {
+            c.isRelease = true
+        } else if text.equal(a, b"--control".span()) {
+            what = .control
+        } else if text.equal(a, b"--slots".span()) {
+            what = .slots
+        } else if text.equal(a, b"--counted".span()) {
+            what = .counted
+        } else if isArch && text.equal(args.bytes(i + 1), b"arm64".span()) {
+            c.amd64 = false
+            i += 1
+        } else if isArch && text.equal(args.bytes(i + 1), b"amd64".span()) {
+            c.arm64 = false
+            i += 1
+        } else {
+            os.die([USAGE.str().bytes()])
+        }
+        i += 1
+    }
+    os.makeDirectories(b"build/lock".span())
+    if !os.lock(b"build/lock".span()) { os.die([b"another vx is running in this tree".span()]) }
+
+    let command = args.bytes(1)
+    var ok = true
+    if text.equal(command, b"build".span()) {
+        build.all(c)
+    } else if text.equal(command, b"test".span()) {
+        ok = test(c)
+    } else if text.equal(command, b"check".span()) {
+        ok = check.sources()
+    } else if text.equal(command, b"repro".span()) {
+        ok = repro(c)
+    } else if text.equal(command, b"boot".span()) {
+        build.all(c)
+        for a in [handoff.Arch.arm64, handoff.Arch.amd64] { if c.has(a) { ok = boot.boot(c, a, what) && ok } }
+    } else {
+        os.die([USAGE.str().bytes()])
+    }
+    if ok { 0 } else { 1 }
+}

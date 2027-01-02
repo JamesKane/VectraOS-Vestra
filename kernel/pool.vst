@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Pools of records of one type, found by index without a lock. A slot never moves, and
+// its frame is never given back: what was a record of type `T` stays one. So a stale
+// index finds a wrong record at worst, never something else, and code above this needs
+// no raw memory. In return a `T` holds only what may be shared: atomics and locks.
+module kernel.pool
+forbid Mmio, Asm, Extern
+
+import base.abi
+import kernel.frames
+import kernel.lock
+import kernel.machine
+
+const FANOUT: Int = 512
+
+/// A record as it is before its first use.
+public protocol Blank { static func blank() -> Self }
+
+unique struct Slot[T: Shareable & Escapable] {
+    /// The next free slot, plus one.
+    let next: Atomic[UInt32]
+    let value: T
+}
+
+public unique struct Pool[T: Blank & Shareable & Escapable] {
+    /// A frame of the addresses of `FANOUT` frames of addresses of frames of slots.
+    let top: Atomic[UInt64]
+    let frames: Atomic[UInt32]
+    /// The first free slot, plus one.
+    let free: lock.Lock[UInt32, lock.LEAF]
+
+    public comptime static func of() -> Pool[T] {
+        Pool[T](top: Atomic(0), frames: Atomic(0), free: lock.Lock.of(0))
+    }
+
+    public static func perFrame() -> Int { abi.PAGE / Type.of(Slot[T]).size }
+    /// What one record is charged at.
+    public static func bytes() -> UInt64 { Type.of(Slot[T]).size.to[UInt64]() }
+
+    func slot(_ index: UInt32) -> Span[Slot[T]] {
+        let per = Pool[T].perFrame()
+        let frame = index.to[Int]() / per
+        if frame >= self.frames.load(order: .acquire).to[Int]() { panic("pool: no such record") }
+        // Safety: `grow` made slots of the whole frame, and linked it at both levels, before
+        // it counted it, and none of them is ever given back.
+        with RawMemory {
+            let top = machine.phys(self.top.load(order: .relaxed)).cast[Atomic[UInt64]]()
+            let middle = Span.raw(top.offset(by: frame / FANOUT), count: 1)[0].load(order: .relaxed)
+            let level = machine.phys(middle).cast[Atomic[UInt64]]()
+            let page = Span.raw(level.offset(by: frame % FANOUT), count: 1)[0].load(order: .relaxed)
+            Span.raw(machine.phys(page).cast[Slot[T]]().offset(by: index.to[Int]() % per), count: 1)
+        }
+    }
+
+    /// The record with this index, for good.
+    public func at(_ index: UInt32) -> Span[T] { Span.of(self.slot(index)[0].value) }
+
+    public func has(_ index: UInt32) -> Bool {
+        index.to[Int]() / Pool[T].perFrame() < self.frames.load(order: .acquire).to[Int]()
+    }
+
+    /// A free record, as its last user left it.
+    public func take[const H: Int](_ k: inout lock.Held[H]) -> UInt32? where H < lock.LEAF {
+        k.atLeaf({ k => self.takeOne(&k) })
+    }
+
+    func takeOne(_ k: inout lock.Held[lock.UNDER_LEAF]) -> UInt32? {
+        while true {
+            let found = self.free.hold(&k, { head, _ =>
+                let first = head
+                if first != 0 { head = self.slot(first - 1)[0].next.load(order: .relaxed) }
+                first
+            })
+            if found != 0 { return found - 1 }
+            if !self.grow(&k) { return nil }
+        }
+    }
+
+    public func give[const H: Int](back index: UInt32, _ k: inout lock.Held[H]) where H < lock.LEAF {
+        self.free.hold(&k, { head, _ =>
+            self.slot(index)[0].next.store(head, order: .relaxed)
+            head = index + 1
+        })
+    }
+
+    /// Adds a frame of free slots. Frames are taken with no leaf held, so two cores may
+    /// both add one.
+    func grow(_ k: inout lock.Held[lock.UNDER_LEAF]) -> Bool {
+        let memory = Span.of(frames.MEMORY)
+        let page = if let found = memory[0].alloc(0, &k) { found } else { return false }
+        let per = Pool[T].perFrame()
+        // Safety: the frame is ours alone until it is linked.
+        with RawMemory {
+            let slots = machine.phys(page).cast[Slot[T]]()
+            for i in 0..<per { slots.offset(by: i).initialize(Slot[T](next: Atomic(0), value: T.blank())) }
+        }
+        // Spares, for the levels above it.
+        var middle = memory[0].alloc(0, &k) ?? 0
+        var top: UInt64 = 0
+        if self.top.load(order: .relaxed) == 0 { top = memory[0].alloc(0, &k) ?? 0 }
+        let added = self.free.hold(&k, { head, _ =>
+            if self.top.load(order: .relaxed) == 0 {
+                if top == 0 { return false }
+                self.top.store(top, order: .release)
+                top = 0
+            }
+            let f = self.frames.load(order: .relaxed).to[Int]()
+            if f == FANOUT * FANOUT { return false }
+            let level = memory[0].words(self.top.load(order: .relaxed))
+            if level[f / FANOUT].load(order: .relaxed) == 0 {
+                if middle == 0 { return false }
+                level[f / FANOUT].store(middle, order: .release)
+                middle = 0
+            }
+            memory[0].words(level[f / FANOUT].load(order: .relaxed))[f % FANOUT].store(page, order: .release)
+            self.frames.store(f.to[UInt32]() + 1, order: .release)
+            for i in 0..<per {
+                let index = (f * per + per - 1 - i).to[UInt32]()
+                self.slot(index)[0].next.store(head, order: .relaxed)
+                head = index + 1
+            }
+            true
+        })
+        if !added { memory[0].give(back: page, 0, &k) }
+        if middle != 0 { memory[0].give(back: middle, 0, &k) }
+        if top != 0 { memory[0].give(back: top, 0, &k) }
+        added
+    }
+
+    /// Forgets every record, when the frames start anew (tests).
+    public func forget(_ k: inout lock.Held[0]) {
+        self.top.store(0, order: .relaxed)
+        self.frames.store(0, order: .relaxed)
+        self.free.hold(&k, { head, _ => head = 0 })
+    }
+}

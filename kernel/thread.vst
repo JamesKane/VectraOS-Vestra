@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Threads (M01-4 §2, §4). A thread holds its domain and its context, and itself until it
+// has ended.
+module kernel.thread
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import base.atomics
+import kernel.context
+import kernel.domain
+import kernel.field
+import kernel.lock
+import kernel.machine
+import kernel.memory
+import kernel.object
+import kernel.pool
+import kernel.protocols
+import kernel.sched
+import kernel.space
+
+typealias Status = abi.Status
+typealias F32 = field.F32
+typealias F64 = field.F64
+typealias Flag = field.Flag
+typealias Word = Atomic[UInt64]
+
+/// What a call that must finish before it returns keeps between its steps (M01-2 §4.3).
+/// Released when it completes, when the thread ends, or when the thread enters with any
+/// other call. Only the core that has the thread uses it.
+public struct Pending {
+    /// 0 for none.
+    public let number: F32
+    public let args: [6]F64
+    /// Held; plus one.
+    public let memory: F32
+    /// The next page of an eager fill, or the size before a resize.
+    public let value: F64
+    /// Has the resize begun?
+    public let begun: Flag
+}
+
+public struct Body {
+    public let head: object.Header
+    // ---- shared with the cores that wake, kill or queue it ----
+    /// An `abi.ThreadState`.
+    public let state: Word
+    public let onCore: protocols.OnCore[Word]
+    public let kill: protocols.KillMark[Word]
+    /// The effective one.
+    public let priority: Word
+    /// The core whose list it is on, plus one.
+    public let queued: Word
+    /// The core that it last ran on, plus one.
+    public let core: F32
+    // ---- the ready list, under that core's lock; links are indices plus one ----
+    public let queuedPriority: F32
+    public let next: F32
+    public let prev: F32
+    // ---- the deadline heap, under that core's other lock ----
+    public let inHeap: Flag
+    public let heapCore: F32
+    public let heapUp: F32
+    public let heapLeft: F32
+    public let heapRight: F32
+    public let heapRank: F32
+    public let wakeAt: F64
+    // ---- the domain's list, under its lock ----
+    public let siblingNext: F32
+    public let siblingPrev: F32
+    public let walked: Flag
+    /// Held once `joined`.
+    let domain: F32
+    let joined: Flag
+    /// Held; plus one. Changed under the context's lock.
+    let context: Word
+    public let id: F64
+    public let cpu: protocols.CpuTime[Word]
+    public let exitCode: F64
+    public let tls: F64
+    /// Set by its own core: it leaves at the next way out of the kernel.
+    public let exiting: Flag
+    /// Handles with START.
+    let starters: F32
+    public let pending: Pending
+    public let registers: machine.Registers
+    public let vectors: machine.Vectors
+}
+extension Body: pool.Blank {
+    public static func blank() -> Body {
+        Body(
+            head: object.noHeader(), state: Atomic(abi.ThreadState.exited.rawValue.to[UInt64]()),
+            onCore: protocols.OnCore.over(Atomic(0)), kill: protocols.KillMark.over(Atomic(0)), priority: Atomic(0),
+            queued: Atomic(0), core: F32.of(0), queuedPriority: F32.of(0), next: F32.of(0), prev: F32.of(0),
+            inHeap: Flag.of(false), heapCore: F32.of(0), heapUp: F32.of(0), heapLeft: F32.of(0),
+            heapRight: F32.of(0), heapRank: F32.of(0), wakeAt: F64.of(0), siblingNext: F32.of(0),
+            siblingPrev: F32.of(0), walked: Flag.of(false), domain: F32.of(0), joined: Flag.of(false), context: Atomic(0), id: F64.of(0),
+            cpu: protocols.CpuTime.over(word: Atomic(0), seen: Atomic(0)), exitCode: F64.of(0), tls: F64.of(0),
+            exiting: Flag.of(false), starters: F32.of(0),
+            pending: Pending(
+                number: F32.of(0), args: [F64.of(0); 6], memory: F32.of(0), value: F64.of(0), begun: Flag.of(false)
+            ), registers: machine.noRegisters(), vectors: machine.noVectors()
+        )
+    }
+}
+public static POOL: pool.Pool[Body] = pool.Pool[Body].of()
+static NEXT_ID: F64 = F64.of(1)
+
+public struct Thread {
+    public let index: UInt32
+
+    public static func named(_ n: object.Name) -> Thread {
+        if n.kind != .thread { panic("thread: another kind") }
+        Thread(index: n.index)
+    }
+    public func name() -> object.Name { object.Name(kind: .thread, index: self.index) }
+    public func at() -> Span[Body] { POOL.at(self.index) }
+    public func domain() -> domain.Domain { domain.Domain(index: self.at()[0].domain.get()) }
+
+    public func state() -> abi.ThreadState {
+        abi.ThreadState.from(raw: self.at()[0].state.loadStrong().to[UInt32]()) ?? .exited
+    }
+    public func set(_ s: abi.ThreadState) { self.at()[0].state.storeStrong(s.rawValue.to[UInt64]()) }
+    /// Whether it was this caller that moved it.
+    public func move(_ from: abi.ThreadState, _ to: abi.ThreadState) -> Bool {
+        let (won, _) = self.at()[0].state.replaceStrong(from.rawValue.to[UInt64](), to.rawValue.to[UInt64]())
+        won
+    }
+
+    /// A created thread of a domain, with one ref. `.busy` if the context has a thread,
+    /// `.revoked` if the domain is not live.
+    public static func create(
+        _ d: domain.Domain, _ c: context.Context, entry: UInt64, sp: UInt64, arg: UInt64, tls: UInt64,
+        _ k: inout lock.Held[0]
+    ) throws(Status) -> object.Hold {
+        let made = try object.create(.thread, d.account(), &k)
+        let it = Thread.named(made.name)
+        it.begin(d, tls)
+        let t = it.at()
+        machine.startRegisters(Span.of(t[0].registers), entry: entry, sp: sp, arg: arg)
+        machine.startVectors(Span.of(t[0].vectors))
+
+        let ref = if let found = c.name().hold() { found } else { throw .revoked }
+        let priority = try c.at()[0].state.holdOrThrow(&k, { s, _ =>
+            if s.bound != 0 { throw .busy }
+            s.bound = it.index + 1
+            s.terms.priority
+        })
+        if !d.at()[0].state.countIn() {
+            c.at()[0].state.hold(&k, { s, _ => s.bound = 0 })
+            throw .revoked
+        }
+        // It is a thread of the domain now, and can no longer fail.
+        _ = ref.keep()
+        t[0].context.storeStrong(c.index.to[UInt64]() + 1)
+        t[0].priority.storeStrong(priority.min(d.maxPriority()).to[UInt64]())
+        let home = d.name().hold()!
+        _ = home.keep()
+        t[0].joined.set(true)
+        let own = it.name().hold()!
+        _ = own.keep()
+        it.set(.created)
+        d.at()[0].threads.hold(&k, { l, _ => it.linkLast(&l) })
+        // Counted in before a kill, whose walk may be over already.
+        if d.at()[0].state.phase() != .live { it.kill(&k) }
+        made
+    }
+
+    func begin(_ d: domain.Domain, _ tls: UInt64) {
+        let t = self.at()
+        t[0].kill.clear()
+        _ = t[0].onCore.leave()
+        t[0].queued.storeStrong(0)
+        t[0].core.set(0)
+        t[0].inHeap.set(false)
+        t[0].heapCore.set(0)
+        t[0].walked.set(false)
+        t[0].joined.set(false)
+        t[0].domain.set(d.index)
+        t[0].context.storeStrong(0)
+        t[0].id.set(NEXT_ID.add(1))
+        t[0].cpu.reset()
+        t[0].exitCode.set(0)
+        t[0].tls.set(tls)
+        t[0].exiting.set(false)
+        t[0].starters.set(0)
+        self.clearPending()
+    }
+
+    // ---- the domain's list, under its lock ----
+
+    public func linkLast(_ l: inout domain.Threads) {
+        let t = self.at()
+        t[0].siblingNext.set(0)
+        t[0].siblingPrev.set(l.last)
+        if l.last != 0 { POOL.at(l.last - 1)[0].siblingNext.set(self.index + 1) } else { l.first = self.index + 1 }
+        l.last = self.index + 1
+    }
+    public func unlink(_ l: inout domain.Threads) {
+        let next = self.at()[0].siblingNext.get()
+        let prev = self.at()[0].siblingPrev.get()
+        if prev != 0 { POOL.at(prev - 1)[0].siblingNext.set(next) } else { l.first = next }
+        if next != 0 { POOL.at(next - 1)[0].siblingPrev.set(prev) } else { l.last = prev }
+    }
+
+    // ---- its context ----
+
+    /// Runs `body` on the context it is bound to, with that locked; nothing if it has
+    /// none any more.
+    public func withContext[Out: Escapable & Discardable](
+        _ k: inout lock.Held[0], _ body: nonescaping (context.Context, inout context.State) -> Out
+    ) -> Out? {
+        while true {
+            let word = self.at()[0].context.loadStrong()
+            if word == 0 { return nil }
+            let c = context.Context(index: (word - 1).to[UInt32]())
+            // A record stays a context, so this is safe even if it has changed hands; and
+            // under the lock it can no longer change.
+            let done: Out? = c.at()[0].state.hold(&k, { s, _ =>
+                if self.at()[0].context.loadStrong() != word { return nil }
+                body(c, &s)
+            })
+            if let out = sink done { return out }
+        }
+    }
+
+    public func updatePriority(_ k: inout lock.Held[0]) {
+        let most = self.domain().maxPriority()
+        if let p = self.withContext(&k, { _, s => s.terms.priority.min(most) }) {
+            self.at()[0].priority.storeStrong(p.to[UInt64]())
+            sched.requeue(self, &k)
+        }
+    }
+
+    /// Moves it to another context.
+    public func bind(_ c: context.Context, _ k: inout lock.Held[0]) throws(Status) {
+        let mine = self.index + 1
+        let ref = if let found = c.name().hold() { found } else { throw .revoked }
+        let already = try c.at()[0].state.holdOrThrow(&k, { s, _ =>
+            if s.bound == mine { return true }
+            if s.bound != 0 { throw .busy }
+            s.bound = mine
+            false
+        })
+        if already { return }
+        let word = Span.of(self.at()[0].context)
+        let old = self.withContext(&k, { old, s =>
+            word[0].storeStrong(c.index.to[UInt64]() + 1)
+            s.bound = 0
+            old
+        })
+        if let before = old {
+            _ = ref.keep()
+            before.name().drop()
+            self.updatePriority(&k)
+            self.unthrottle(&k)
+        } else {
+            // It has ended meanwhile.
+            c.at()[0].state.hold(&k, { s, _ => s.bound = 0 })
+        }
+    }
+
+    public func unthrottle(_ k: inout lock.Held[0]) { if sched.takeFromHeap(self, &k) { sched.makeReady(self, &k) } }
+
+    // ---- its end ----
+
+    /// Marks it. One that does not run ends at once; one that does, when it next enters
+    /// the kernel.
+    public func kill(_ k: inout lock.Held[0]) {
+        let t = self.at()
+        let seen = t[0].kill.set(then: t[0].state)
+        match abi.ThreadState.from(raw: seen.to[UInt32]()) ?? .exited {
+            case .created: if self.move(.created, .exited) { self.finish(&k) }
+            case .ready: if sched.takeReady(self, &k) { self.finish(&k) }
+            case .running: sched.kick(self)
+            // If its core has not left it yet, that core ends it.
+            case .throttled: if sched.takeFromHeap(self, &k) && t[0].onCore.makeReady() { self.finish(&k) }
+            case .blocked | .exited: ()
+        }
+    }
+
+    /// The end of a thread that no core holds any more.
+    public func finish(_ k: inout lock.Held[0]) {
+        let t = self.at()
+        self.set(.exited)
+        self.releasePending(&k)
+        let word = Span.of(t[0].context)
+        let bound = self.withContext(&k, { c, s =>
+            word[0].storeStrong(0)
+            s.bound = 0
+            c
+        })
+        if let c = bound { c.name().drop() }
+        let d = self.domain()
+        d.at()[0].threads.hold(&k, { l, _ => self.unlink(&l) })
+        d.left(t[0].exitCode.get())
+        self.name().drop() // its ref on itself
+    }
+
+    /// The destructor.
+    public func destroy() -> object.Step {
+        // One that could not be made has no hold on a domain.
+        if self.at()[0].joined.get() { self.domain().name().drop() }
+        return .destroyed
+    }
+
+    /// A handle to it was put into a table, or taken out. A thread that was never started
+    /// ends with the last handle that could start it.
+    public func counted(_ r: UInt32, _ added: Bool, _ k: inout lock.Held[0]) {
+        if r & abi.rights.THREAD_START == 0 { return }
+        if added { _ = self.at()[0].starters.add(1) } else if self.at()[0].starters.sub(1) == 1 {
+            if self.state() == .created { self.kill(&k) }
+        }
+    }
+
+    // ---- a call in progress ----
+
+    func clearPending() {
+        let p = Span.of(self.at()[0].pending)
+        p[0].number.set(0)
+        p[0].memory.set(0)
+        p[0].value.set(0)
+        p[0].begun.set(false)
+    }
+
+    public func releasePending(_ k: inout lock.Held[0]) {
+        let p = Span.of(self.at()[0].pending)
+        let held = p[0].memory.get()
+        if held != 0 {
+            let m = memory.Memory(index: held - 1)
+            if p[0].begun.get() { space.abandonResize(m, &k) }
+            m.name().drop()
+        }
+        self.clearPending()
+    }
+}

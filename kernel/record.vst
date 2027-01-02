@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The panic record (kernel §4.5): a header and tagged sections in a range that no boot
+// clears. The writer allocates nothing and takes no lock, and stores the magic last. It
+// is read back as untrusted bytes.
+//
+// Header: magic:32, version:16, state:16, length:32, crc:32, sequence:64, core:32,
+// arch:32, time:64, image:64, link base:64. The CRC-32C covers it from `sequence` on. A
+// section is tag:32, length:32 and its bytes, padded to 8.
+module kernel.record
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.bytes
+import std.endian
+
+const MAGIC: UInt32 = 0x5250_5856 // "VXPR"
+const VERSION: UInt16 = 1
+const FRESH: UInt16 = 1
+/// What the state becomes once the record has been shown, and where it is.
+public const SHOWN: UInt16 = 2
+public const STATE_AT: Int = 6
+const HEADER: Int = 56
+const COVERED: Int = 16
+
+public enum Tag: UInt32 {
+    case message = 1
+    case registers = 2 // pc, sp, fp
+    case backtrace = 3 // return addresses
+    case log = 4 // the log's records, oldest first
+    case trace = 5
+}
+
+/// What the header says besides how it is written.
+public struct About {
+    public var sequence: UInt64
+    public var core: UInt32
+    public var arch: UInt32
+    public var time: UInt64
+    public var image: UInt64
+    public var linkBase: UInt64
+}
+
+func crc32c(_ data: Span[UInt8]) -> UInt32 {
+    var c = UInt32.max
+    for i in 0..<data.count {
+        c ^= data[i].to[UInt32]()
+        for _ in 0..<8 { c = c >> 1 ^ (if c & 1 != 0 { 0x82F6_3B78 } else { 0 }) }
+    }
+    ~c
+}
+
+public nonescaping struct Writer {
+    var out: MutSpan[UInt8]
+    var used: Int
+
+    /// `nil` if the range cannot hold a header.
+    public static func begin(_ out: sink MutSpan[UInt8]) -> Writer? {
+        if out.count < HEADER { return nil }
+        for i in 0..<HEADER { out[i] = 0 } // no magic while writing
+        Writer(out: out, used: HEADER)
+    }
+
+    /// What does not fit is cut off.
+    public inout func text(_ tag: Tag, _ data: Span[UInt8]) {
+        if self.used + 16 > self.out.count { return }
+        let room = (self.out.count - self.used - 8) / 8 * 8
+        let n = data.count.min(room)
+        _ = endian.writeU32LE(&self.out, at: self.used, tag.rawValue)
+        _ = endian.writeU32LE(&self.out, at: self.used + 4, n.to[UInt32]())
+        let padded = (n + 7) / 8 * 8
+        for i in 0..<padded { self.out[self.used + 8 + i] = data.get(i) ?? 0 }
+        self.used += 8 + padded
+    }
+
+    public inout func words(_ tag: Tag, _ data: Span[UInt64]) {
+        if self.used + 16 > self.out.count { return }
+        let n = data.count.min((self.out.count - self.used - 8) / 8)
+        _ = endian.writeU32LE(&self.out, at: self.used, tag.rawValue)
+        _ = endian.writeU32LE(&self.out, at: self.used + 4, (n * 8).to[UInt32]())
+        for i in 0..<n { _ = endian.writeU64LE(&self.out, at: self.used + 8 + i * 8, data[i]) }
+        self.used += 8 + n * 8
+    }
+
+    func written() -> Span[UInt8] { self.out }
+
+    /// Writes the header: the magic last, when all before it is visible.
+    public inout func end(_ a: About) {
+        _ = endian.writeU16LE(&self.out, at: 4, VERSION)
+        _ = endian.writeU16LE(&self.out, at: 6, FRESH)
+        _ = endian.writeU32LE(&self.out, at: 8, self.used.to[UInt32]())
+        _ = endian.writeU64LE(&self.out, at: 16, a.sequence)
+        _ = endian.writeU32LE(&self.out, at: 24, a.core)
+        _ = endian.writeU32LE(&self.out, at: 28, a.arch)
+        _ = endian.writeU64LE(&self.out, at: 32, a.time)
+        _ = endian.writeU64LE(&self.out, at: 40, a.image)
+        _ = endian.writeU64LE(&self.out, at: 48, a.linkBase)
+        let crc = crc32c(self.written().slice(from: COVERED, to: self.used)!)
+        _ = endian.writeU32LE(&self.out, at: 12, crc)
+        atomicFence(.seqCst)
+        _ = endian.writeU32LE(&self.out, at: 0, MAGIC)
+        atomicFence(.seqCst)
+    }
+}
+
+/// Reads a record: all of it is checked.
+public nonescaping struct Reader {
+    let data: Span[UInt8]
+    var at: Int
+
+    @bounded(by: data) public static func open(_ data: Span[UInt8]) -> Reader? {
+        if data.count < HEADER { return nil }
+        if endian.readU32LE(data, at: 0) != MAGIC || endian.readU16LE(data, at: 4) != VERSION { return nil }
+        let state = endian.readU16LE(data, at: 6)!
+        let length = endian.readU32LE(data, at: 8)!.to[Int]()
+        if state != FRESH && state != SHOWN || length < HEADER || length > data.count { return nil }
+        let all = data.slice(from: 0, to: length)!
+        if crc32c(all.slice(from: COVERED, to: length)!) != endian.readU32LE(data, at: 12)! { return nil }
+        Reader(data: all, at: HEADER)
+    }
+
+    public func isFresh() -> Bool { endian.readU16LE(self.data, at: STATE_AT) == FRESH }
+    public func core() -> UInt32 { endian.readU32LE(self.data, at: 24)! }
+
+    /// The next section: its tag and its bytes.
+    @bounded(through: self) public inout func next() -> (UInt32, Span[UInt8])? {
+        if self.at + 8 > self.data.count { return nil }
+        let tag = endian.readU32LE(self.data, at: self.at)!
+        let n = endian.readU32LE(self.data, at: self.at + 4)!.to[Int]()
+        let from = self.at + 8
+        if n > self.data.count - from { return nil }
+        self.at = from + (n + 7) / 8 * 8
+        (tag, self.data.slice(from: from, to: from + n)!)
+    }
+}

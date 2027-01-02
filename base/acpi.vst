@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The one ACPI table reader (platform §3.8). It takes what is needed before user
+// space: processors, interrupt controllers, console, watchdog, power. Every table
+// is untrusted: lengths are capped and loops are bounded.
+module base.acpi
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.handoff
+import std.endian
+import std.text
+
+/// How the reader reaches physical memory: `nil` where it is not readable.
+public protocol Physical {
+    @bounded(by: self) func map(_ address: UInt64, _ length: Int) -> Span[UInt8]?
+}
+
+public enum Error {
+    case noRsdp
+    case noRoot
+    case noMadt
+}
+derive(Eq) for Error
+
+public struct Platform {
+    /// Processors that may be started: MPIDR (arm64) or APIC id (amd64).
+    public var cpu: [handoff.CPUS]UInt64
+    public var cpus: Int
+    public var cpusLeftOut: Int
+
+    // arm64
+    public var gicd: UInt64
+    public var gicr: UInt64
+    public var gicrLength: UInt64
+    public var its: UInt64
+    public var psci: Bool
+    public var psciHvc: Bool
+    public var watchdogControl: UInt64 // SBSA frames, 0 if none
+    public var watchdogRefresh: UInt64
+
+    // amd64
+    public var lapic: UInt64
+    public var ioapic: UInt64
+    public var pm1aControl: UInt16
+    public var s5Type: UInt16?
+
+    public var console: handoff.Console
+    public var ecam: [handoff.ECAMS]handoff.Ecam
+    public var ecams: Int
+    public var iort: handoff.Extent
+
+    public static func empty() -> Platform {
+        Platform(
+            cpu: [0; handoff.CPUS], cpus: 0, cpusLeftOut: 0, gicd: 0, gicr: 0, gicrLength: 0, its: 0, psci: false,
+            psciHvc: false, watchdogControl: 0, watchdogRefresh: 0, lapic: 0, ioapic: 0, pm1aControl: 0,
+            s5Type: nil, console: handoff.Console.NONE, ecam: [handoff.Ecam.NONE; handoff.ECAMS], ecams: 0,
+            iort: handoff.Extent.EMPTY
+        )
+    }
+
+    inout func addCpu(_ id: UInt64) {
+        for i in 0..<self.cpus { if self.cpu[i] == id { return } }
+        if self.cpus == handoff.CPUS {
+            self.cpusLeftOut += 1
+            return
+        }
+        self.cpu[self.cpus] = id
+        self.cpus += 1
+    }
+}
+
+const TABLE_MAX: Int = 1 << 20
+const ROOT_ENTRIES_MAX: Int = 128
+const HEADER: Int = 36
+
+/// A table, or one record of it. A field that is not wholly inside reads as 0.
+nonescaping struct Table {
+    let data: Span[UInt8]
+
+    func u8(_ at: Int) -> UInt8 { self.data.get(at) ?? 0 }
+    func u16(_ at: Int) -> UInt16 { endian.readU16LE(self.data, at: at) ?? 0 }
+    func u32(_ at: Int) -> UInt32 { endian.readU32LE(self.data, at: at) ?? 0 }
+    func u64(_ at: Int) -> UInt64 { endian.readU64LE(self.data, at: at) ?? 0 }
+    func wide(_ at: Int) -> UInt64 { self.u32(at).to[UInt64]() }
+    func named(_ signature: Span[UInt8]) -> Bool { text.startsWith(self.data, signature) }
+
+    /// The record at `at` of `length` bytes.
+    @bounded(through: self)
+    func part(_ at: Int, _ length: Int) -> Table? {
+        if let d = self.data.slice(from: at, to: at + length) { return Table(data: d) }
+        nil
+    }
+}
+
+func sumsToZero(_ data: Span[UInt8]) -> Bool {
+    var sum: UInt8 = 0
+    for byte in data { sum &+= byte }
+    sum == 0
+}
+
+@bounded(by: m)
+func openTable[M: Physical](_ m: M, _ at: UInt64) -> Table? {
+    if at == 0 { return nil }
+    if let head = m.map(at, HEADER) {
+        let length = Table(data: head).u32(4).to[Int]()
+        if length < HEADER || length > TABLE_MAX { return nil }
+        if let all = m.map(at, length) {
+            if sumsToZero(all) { return Table(data: all) }
+        }
+    }
+    nil
+}
+
+/// Fills `out`. A missing or damaged optional table leaves its fields zero; the
+/// errors are for what nothing can run without.
+public func parse[M: Physical](
+    _ m: M, rsdp: UInt64, _ arch: handoff.Arch, into out: inout Platform
+) throws(Error) {
+    out = Platform.empty()
+    let r = if let d = m.map(rsdp, 36) { Table(data: d) } else { throw .noRsdp }
+    let old = r.data.slice(from: 0, to: 20)!
+    if rsdp == 0 || !r.named(b"RSD PTR ".span()) || !sumsToZero(old) || r.u8(15) < 2 || !sumsToZero(r.data) {
+        throw .noRsdp
+    }
+    let root = if let t = openTable(m, r.u64(24)) { t } else { throw .noRoot }
+    if !root.named(b"XSDT".span()) { throw .noRoot }
+
+    var spcr = handoff.Console.NONE
+    let entries = (root.data.count - HEADER) / 8
+    for i in 0..<entries {
+        if i == ROOT_ENTRIES_MAX { break }
+        let at = root.u64(HEADER + i * 8)
+        let t = if let t = openTable(m, at) { t } else { continue }
+        if t.named(b"APIC".span()) {
+            match arch {
+                case .amd64: madtAmd64(t, &out)
+                case .arm64: madtArm64(t, &out)
+            }
+        } else if t.named(b"DBG2".span()) {
+            if let c = dbg2(t) { out.console = c }
+        } else if t.named(b"SPCR".span()) {
+            if let c = consoleAt(t, 40, t.u8(36).to[UInt16]()) { spcr = c }
+        } else if t.named(b"FACP".span()) {
+            match arch {
+                case .amd64: {
+                    fadtAmd64(t, &out)
+                    let wide = t.u64(140)
+                    if let d = openTable(m, if wide != 0 { wide } else { t.wide(40) }) { out.s5Type = findS5(d) }
+                }
+                case .arm64: {
+                    out.psci = t.u16(129) & 1 != 0
+                    out.psciHvc = t.u16(129) & 2 != 0
+                }
+            }
+        } else if t.named(b"GTDT".span()) {
+            if arch == .arm64 { gtdt(t, &out) }
+        } else if t.named(b"MCFG".span()) {
+            mcfg(t, &out)
+        } else if t.named(b"IORT".span()) {
+            out.iort = handoff.Extent(address: at, size: t.data.count.to[UInt64]())
+        }
+    }
+    // DBG2 before SPCR (platform §3.3): the Sky1 names its console there.
+    if out.console.kind == .none { out.console = spcr }
+    if out.cpus == 0 { throw .noMadt }
+}
+
+/// Calls `f` with the type and bytes of each MADT entry. A zero or overrunning
+/// length ends the walk.
+func eachMadt(_ t: Table, _ f: nonescaping (UInt8, Table) -> Unit) {
+    var at = 44
+    while at + 2 <= t.data.count {
+        let length = t.u8(at + 1).to[Int]()
+        if length < 2 { return }
+        let e = if let e = t.part(at, length) { e } else { return }
+        f(t.u8(at), e)
+        at += length
+    }
+}
+
+func madtAmd64(_ t: Table, _ out: inout Platform) {
+    out.lapic = t.wide(36)
+    eachMadt(t, { type, e =>
+        match type {
+            // Local APIC and x2APIC: enabled, or online capable.
+            case 0: if e.u32(4) & 3 != 0 { out.addCpu(e.u8(3).to[UInt64]()) }
+            case 9: if e.u32(8) & 3 != 0 { out.addCpu(e.wide(4)) }
+            case 1: if out.ioapic == 0 { out.ioapic = e.wide(4) }
+            case 5: if e.data.count >= 12 { out.lapic = e.u64(4) }
+            case _: ()
+        }
+    })
+}
+
+func madtArm64(_ t: Table, _ out: inout Platform) {
+    eachMadt(t, { type, e =>
+        match type {
+            case 11: { // a processor and its redistributor
+                if e.u32(12) & 1 != 0 { out.addCpu(e.u64(68) & 0xFF_00FF_FFFF) }
+                if out.gicr == 0 { out.gicr = e.u64(60) }
+            }
+            case 12: out.gicd = e.u64(8)
+            case 14: if e.data.count >= 16 {
+                out.gicr = e.u64(4)
+                out.gicrLength = e.wide(12)
+            }
+            case 15: if out.its == 0 { out.its = e.u64(8) }
+            case _: ()
+        }
+    })
+}
+
+/// The console behind a generic address structure: space (0 memory, 1 I/O),
+/// register width, offset, access size, address.
+func consoleAt(_ t: Table, _ gas: Int, _ interface: UInt16) -> handoff.Console? {
+    let space = t.u8(gas)
+    let base = t.u64(gas + 4)
+    if base == 0 || space > 1 { return nil }
+    let access = t.u8(gas + 3)
+    let width: UInt32 = if access >= 1 && access <= 4 { 1 << (access - 1) } else { 1 }
+    match interface {
+        case 0x00 | 0x01 | 0x12: { // 16550, 16450, 16550 with a generic address
+            if space == 1 {
+                return handoff.Console(kind: .ns16550Pio, stride: width, width: width, reserved: 0, base: base)
+            }
+            // A register width of 32 bits means registers 4 bytes apart.
+            let stride = if t.u8(gas + 1) == 32 { 4 } else { width }
+            handoff.Console(kind: .ns16550Mmio, stride: stride, width: width, reserved: 0, base: base)
+        }
+        case 0x03 | 0x0E: { // PL011, SBSA generic
+            if space != 0 { return nil }
+            handoff.Console(kind: .pl011, stride: 4, width: 4, reserved: 0, base: base)
+        }
+        case _: nil
+    }
+}
+
+func dbg2(_ t: Table) -> handoff.Console? {
+    var at = t.u32(36).to[Int]()
+    for i in 0..<t.u32(40) {
+        let length = t.u16(at + 1).to[Int]()
+        if i == 8 || length < 22 { return nil }
+        let d = if let d = t.part(at, length) { d } else { return nil }
+        if d.u16(12) == 0x8000 && d.u8(3) >= 1 {
+            if let c = consoleAt(d, d.u16(18).to[Int](), d.u16(14)) { return c }
+        }
+        at += length
+    }
+    nil
+}
+
+func fadtAmd64(_ t: Table, _ out: inout Platform) {
+    out.pm1aControl = t.u32(64).toChecked[UInt16]() ?? 0
+}
+
+/// `\_S5` in the DSDT: a name followed by a package of byte values. Only that
+/// shape is read; there is no AML interpreter here.
+func findS5(_ dsdt: Table) -> UInt16? {
+    for at in HEADER..<dsdt.data.count {
+        if let here = dsdt.data.slice(from: at, to: at + 6) {
+            if !text.startsWith(here, b"_S5_\x12".span()) { continue }
+            // The package's length takes as many more bytes as its top bits say;
+            // the element count follows.
+            let value = at + 5 + 1 + (here[5] >> 6).to[Int]() + 1
+            if let v = dsdt.data.get(value) {
+                // A value other than 0 and 1 has a prefix.
+                if v != 0x0A { return v.to[UInt16]() }
+                if let w = dsdt.data.get(value + 1) { return w.to[UInt16]() }
+            }
+            return nil
+        }
+    }
+    nil
+}
+
+func gtdt(_ t: Table, _ out: inout Platform) {
+    var at = t.u32(92).to[Int]()
+    for i in 0..<t.u32(88) {
+        let length = t.u16(at + 1).to[Int]()
+        if i == 16 || at < HEADER || length < 4 { return }
+        let w = if let w = t.part(at, length) { w } else { return }
+        if w.u8(0) == 1 && length >= 28 { // SBSA watchdog
+            out.watchdogRefresh = w.u64(4)
+            out.watchdogControl = w.u64(12)
+            return
+        }
+        at += length
+    }
+}
+
+func mcfg(_ t: Table, _ out: inout Platform) {
+    var at = 44
+    while out.ecams < handoff.ECAMS {
+        let e = if let e = t.part(at, 16) { e } else { return }
+        if e.u64(0) != 0 && e.u8(10) <= e.u8(11) {
+            out.ecam[out.ecams] = handoff.Ecam(
+                base: e.u64(0), segment: e.u16(8), firstBus: e.u8(10), lastBus: e.u8(11), reserved: 0
+            )
+            out.ecams += 1
+        }
+        at += 16
+    }
+}

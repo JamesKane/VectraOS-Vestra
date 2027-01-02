@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// A small made-up firmware: tables laid out in one buffer at a fake address.
+module tests.acpi
+
+import base.acpi
+import tests.harness
+
+public func all(_ r: inout harness.Runner) {
+    r.run("acpi.arm64", { => arm64() })
+    r.run("acpi.amd64", { => amd64() })
+    r.run("acpi.fuzz", { => fuzz() })
+}
+
+const BASE: UInt64 = 0x8000_0000
+const SIZE: Int = 4096
+
+struct Firmware {
+    var memory: [SIZE]UInt8
+    var used: Int
+    var roots: [16]Int
+    var rootCount: Int
+
+    static func empty() -> Firmware { Firmware(memory: [0; SIZE], used: 0, roots: [0; 16], rootCount: 0) }
+
+    inout func put(_ at: Int, _ value: UInt64, _ size: Int) {
+        var m = self.memory.mutSpan()
+        harness.put(&m, at, value, size)
+    }
+
+    inout func seal(_ at: Int, _ size: Int, _ sum: Int) {
+        self.memory[at + sum] = 0
+        var total: UInt8 = 0
+        for i in 0..<size { total &+= self.memory[at + i] }
+        self.memory[at + sum] = 0 &- total
+    }
+
+    inout func name(_ at: Int, _ bytes: Span[UInt8]) { for i in 0..<bytes.count { self.memory[at + i] = bytes[i] } }
+
+    inout func table(_ signature: Span[UInt8], _ length: Int, root: Bool) -> Int {
+        let at = self.used
+        self.name(at, signature)
+        self.put(at + 4, length.to[UInt64](), 4)
+        if root {
+            self.roots[self.rootCount] = at
+            self.rootCount += 1
+        }
+        self.used += (length + 15) / 16 * 16
+        at
+    }
+
+    inout func finish() -> UInt64 {
+        let length = 36 + self.rootCount * 8
+        let x = self.table(b"XSDT".span(), length, root: false)
+        for i in 0..<self.rootCount { self.put(x + 36 + 8 * i, BASE + self.roots[i].to[UInt64](), 8) }
+        self.seal(x, length, 9)
+        let r = self.used
+        self.name(r, b"RSD PTR ".span())
+        self.memory[r + 15] = 2
+        self.put(r + 20, 36, 4)
+        self.put(r + 24, BASE + x.to[UInt64](), 8)
+        self.seal(r, 20, 8)
+        self.seal(r, 36, 32)
+        self.used += 48
+        BASE + r.to[UInt64]()
+    }
+}
+
+extension Firmware: acpi.Physical {
+    @bounded(by: self) func map(_ address: UInt64, _ length: Int) -> Span[UInt8]? {
+        if address < BASE || address - BASE > self.used.to[UInt64]() { return nil }
+        let at = (address - BASE).to[Int]()
+        if length > self.used - at { return nil }
+        self.memory.span().slice(from: at, to: at + length)
+    }
+}
+
+func arm64() {
+    var f = Firmware.empty()
+    let madt = f.table(b"APIC".span(), 44 + 200, root: true)
+    for i in 0..<2 {
+        let e = madt + 44 + 80 * i
+        f.put(e, 11, 1)
+        f.put(e + 1, 80, 1)
+        f.put(e + 12, 1, 4)
+        f.put(e + 68, 0x100 * i.to[UInt64](), 8)
+    }
+    f.put(madt + 204, 12, 1)
+    f.put(madt + 205, 24, 1)
+    f.put(madt + 212, 0x0800_0000, 8)
+    f.put(madt + 228, 14, 1)
+    f.put(madt + 229, 16, 1)
+    f.put(madt + 232, 0x080A_0000, 8)
+    f.put(madt + 240, 0xF6_0000, 4)
+    f.seal(madt, 244, 9)
+    let spcr = f.table(b"SPCR".span(), 80, root: true)
+    f.put(spcr + 36, 3, 1)
+    f.put(spcr + 44, 0x0900_0000, 8)
+    f.seal(spcr, 80, 9)
+    let fadt = f.table(b"FACP".span(), 148, root: true)
+    f.put(fadt + 129, 3, 2)
+    f.seal(fadt, 148, 9)
+    let gtdt = f.table(b"GTDT".span(), 124, root: true)
+    f.put(gtdt + 88, 1, 4)
+    f.put(gtdt + 92, 96, 4)
+    f.put(gtdt + 96, 1, 1)
+    f.put(gtdt + 97, 28, 2)
+    f.put(gtdt + 100, 0x1601_0000, 8)
+    f.put(gtdt + 108, 0x1600_0000, 8)
+    f.seal(gtdt, 124, 9)
+    let mcfg = f.table(b"MCFG".span(), 60, root: true)
+    f.put(mcfg + 44, 0x40_1000_0000, 8)
+    f.put(mcfg + 55, 255, 1)
+    f.seal(mcfg, 60, 9)
+    let rsdp = f.finish()
+
+    var p = acpi.Platform.empty()
+    harness.check(acpi.parse(f, rsdp: rsdp, .arm64, into: &p).isOk(), "parsed")
+    harness.check(p.cpus == 2 && p.cpu[0] == 0 && p.cpu[1] == 0x100, "processors")
+    harness.check(p.gicd == 0x0800_0000 && p.gicr == 0x080A_0000 && p.gicrLength == 0xF6_0000, "interrupts")
+    harness.check(p.console.kind == .pl011 && p.console.base == 0x0900_0000, "console")
+    harness.check(p.psci && p.psciHvc, "psci")
+    harness.check(p.watchdogRefresh == 0x1601_0000 && p.watchdogControl == 0x1600_0000, "watchdog")
+    harness.check(p.ecams == 1 && p.ecam[0].base == 0x40_1000_0000 && p.ecam[0].lastBus == 255, "pci")
+
+    // A damaged table is left out; a damaged MADT is fatal.
+    f.memory[spcr + 44] = 1
+    harness.check(acpi.parse(f, rsdp: rsdp, .arm64, into: &p).isOk() && p.console.kind == .none, "no console")
+    f.memory[madt + 50] = f.memory[madt + 50] ^ 1
+    harness.check(acpi.parse(f, rsdp: rsdp, .arm64, into: &p).fails(.noMadt), "no processors")
+    harness.check(acpi.parse(f, rsdp: 0, .arm64, into: &p).fails(.noRsdp), "no pointer")
+    harness.check(acpi.parse(f, rsdp: BASE + 1, .arm64, into: &p).fails(.noRsdp), "a wrong pointer")
+}
+
+func amd64() {
+    var f = Firmware.empty()
+    let madt = f.table(b"APIC".span(), 80, root: true)
+    f.put(madt + 36, 0xFEE0_0000, 4)
+    for i in 0..<3 {
+        let e = madt + 44 + 8 * i
+        f.put(e + 1, 8, 1)
+        f.put(e + 3, i.to[UInt64]() * 2, 1)
+        f.put(e + 4, if i < 2 { 1 } else { 0 }, 4) // the third is disabled
+    }
+    f.put(madt + 68, 1, 1)
+    f.put(madt + 69, 12, 1)
+    f.put(madt + 72, 0xFEC0_0000, 4)
+    f.seal(madt, 80, 9)
+    let dsdt = f.table(b"DSDT".span(), 52, root: false)
+    f.name(dsdt + 36, b"_S5_\x12\x06\x04\x0A\x05\x0A\x05".span())
+    f.seal(dsdt, 52, 9)
+    let fadt = f.table(b"FACP".span(), 148, root: true)
+    f.put(fadt + 40, BASE + dsdt.to[UInt64](), 4)
+    f.put(fadt + 64, 0x604, 4)
+    f.seal(fadt, 148, 9)
+    let dbg2 = f.table(b"DBG2".span(), 82, root: true)
+    f.put(dbg2 + 36, 44, 4)
+    f.put(dbg2 + 40, 1, 4)
+    f.put(dbg2 + 45, 38, 2)
+    f.put(dbg2 + 47, 1, 1)
+    f.put(dbg2 + 56, 0x8000, 2)
+    f.put(dbg2 + 62, 22, 2)
+    f.put(dbg2 + 66, 1, 1) // I/O space
+    f.put(dbg2 + 70, 0x3F8, 8)
+    f.seal(dbg2, 82, 9)
+    let rsdp = f.finish()
+
+    var p = acpi.Platform.empty()
+    harness.check(acpi.parse(f, rsdp: rsdp, .amd64, into: &p).isOk(), "parsed")
+    harness.check(p.cpus == 2 && p.cpu[1] == 2, "processors")
+    harness.check(p.lapic == 0xFEE0_0000 && p.ioapic == 0xFEC0_0000, "interrupts")
+    harness.check(p.pm1aControl == 0x604 && p.s5Type == 5, "power")
+    harness.check(p.console.kind == .ns16550Pio && p.console.base == 0x3F8, "console")
+}
+
+/// Damaged tables never read outside the memory, which would trap, or loop for ever.
+func fuzz() {
+    var clean = Firmware.empty()
+    let madt = clean.table(b"APIC".span(), 60, root: true)
+    clean.put(madt + 44, 14, 1)
+    clean.put(madt + 45, 16, 1)
+    clean.seal(madt, 60, 9)
+    let rsdp = clean.finish()
+    var random = harness.Random.seeded(1)
+    var p = acpi.Platform.empty()
+    for round in 0..<20000 {
+        var f = copy clean
+        for _ in 0..<4 { f.memory[random.below(f.used)] = random.byte() }
+        // Half the time, repair the checksum so that the parser is reached.
+        if round % 2 == 1 { f.seal(madt, 60, 9) }
+        _ = acpi.parse(f, rsdp: rsdp, if round % 4 < 2 { .arm64 } else { .amd64 }, into: &p).isOk()
+    }
+}
+
+extension[T: Discardable] Result[T, acpi.Error] {
+    func isOk() -> Bool { match self { case .ok(_): true; case .err(_): false } }
+    func fails(_ want: acpi.Error) -> Bool { match self { case .ok(_): false; case .err(let e): e == want } }
+}

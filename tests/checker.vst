@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The model checker. It runs a model's threads as fibers, one at a time, and tries
+// every order of their operations on shared words, depth first, up to a bound on
+// forced switches. With store buffers, a thread's stores that are not sequentially
+// consistent reach memory when the checker chooses, which shows a missing barrier
+// between a store and a later load. Otherwise it is sequentially consistent: what
+// arm64 may reorder beyond that is argued at each protocol.
+module tests.checker
+
+import base.atomics
+
+const THREADS: Int = 4
+const DEPTH: Int = 4096
+const BUFFER: Int = 32
+const STEPS: Int = 2000
+const WORDS: Int = 128
+const STACK: Int = 32768
+
+struct Store { let word: Int; let value: UInt64 }
+const NO_STORE: Store = Store(word: 0, value: 0)
+
+struct Thread {
+    var finished: Bool
+    var yielded: Bool
+    var buffer: [BUFFER]Store
+    var buffered: Int
+}
+const NEW_THREAD: Thread = Thread(finished: false, yielded: false, buffer: [NO_STORE; BUFFER], buffered: 0)
+
+struct State {
+    var memory: [WORDS]UInt64
+    var thread: [THREADS]Thread
+    /// The thread that runs, or -1 outside an execution's threads.
+    var running: Int
+    var buffers: Bool
+    var failure: StrConst?
+    // The choices of this execution, and how many there were at each point.
+    var choice: [DEPTH]UInt8
+    var options: [DEPTH]UInt8
+    var depth: Int
+    var replay: Int
+
+    inout func write(_ word: Int, _ value: UInt64) {
+        if self.memory[word] == value { return }
+        self.memory[word] = value
+        // Whoever was waiting looks again.
+        for i in 0..<THREADS { self.thread[i].yielded = false }
+    }
+
+    inout func flushOne(_ t: Int) {
+        if self.thread[t].buffered == 0 { return }
+        let first = self.thread[t].buffer[0]
+        self.thread[t].buffered -= 1
+        for i in 0..<self.thread[t].buffered { self.thread[t].buffer[i] = self.thread[t].buffer[i + 1] }
+        self.write(first.word, first.value)
+    }
+
+    inout func drain() {
+        if self.running < 0 { return }
+        while self.thread[self.running].buffered > 0 { self.flushOne(self.running) }
+    }
+
+    func read(_ word: Int) -> UInt64 {
+        if self.running >= 0 {
+            var i = self.thread[self.running].buffered
+            while i > 0 {
+                i -= 1
+                let s = self.thread[self.running].buffer[i]
+                if s.word == word { return s.value }
+            }
+        }
+        self.memory[word]
+    }
+
+    inout func store(_ word: Int, _ value: UInt64, strong: Bool) {
+        if self.running >= 0 && self.buffers && !strong {
+            if self.thread[self.running].buffered == BUFFER { self.flushOne(self.running) }
+            self.thread[self.running].buffer[self.thread[self.running].buffered] = Store(word: word, value: value)
+            self.thread[self.running].buffered += 1
+            return
+        }
+        self.drain()
+        self.write(word, value)
+    }
+
+    /// Picks one of `n`, replaying the start of the last execution.
+    inout func decide(_ n: Int) -> Int {
+        if self.depth == DEPTH {
+            self.fail("the execution is too long")
+            return 0
+        }
+        let c = if self.depth < self.replay { self.choice[self.depth].to[Int]() } else { 0 }
+        self.choice[self.depth] = c.to[UInt8]()
+        self.options[self.depth] = n.to[UInt8]()
+        self.depth += 1
+        if c < n { c } else { 0 }
+    }
+
+    inout func fail(_ what: StrConst) { if self.failure == nil { self.failure = what } }
+}
+
+@noinit @repr(align(16)) static STATE: [Type.of(State).size]UInt8
+/// The fibers that are not running: a `Fiber` is linear, so an array cannot hold it.
+@noinit static FIBERS: [THREADS]UInt64
+@noinit @repr(align(16)) static STACKS: [THREADS * STACK]UInt8
+
+/// The checker has one state, since the words that the code under test sees are only
+/// numbers. Nothing else of the program is running while `f` is.
+func access[R: Escapable](_ f: nonescaping (inout State) -> R) -> R {
+    // Safety: the tests are one system thread, a fiber only changes hands in `point`,
+    // which is not called with the state, and `f` never calls `access` again.
+    with RawMemory {
+        var s = MutSpan.raw(addr(STATE[0]).cast[State](), count: 1)
+        f(&s[0])
+    }
+}
+
+/// Lets the checker choose who goes on.
+func point() using Suspend { Fiber.pause() }
+
+/// For a loop that waits on another thread: lets the others run.
+public func yield() using Suspend {
+    access({ s => s.thread[s.running].yielded = true })
+    Fiber.pause()
+}
+
+public func require(_ ok: Bool, _ what: StrConst) { if !ok { access({ s => s.fail(what) }) } }
+
+/// A shared word of a model. Outside the threads, `get` and `set` reach it.
+public struct Cell {
+    private let word: Int
+
+    public static func at(_ word: Int) -> Cell {
+        if !(word >= 0 && word < WORDS) { panic("the model has too many words") }
+        Cell(word: word)
+    }
+    public func get() -> UInt64 { access({ s => s.memory[self.word] }) }
+    public func set(_ value: UInt64) { access({ s => s.memory[self.word] = value }) }
+
+    func loadAny() using Suspend -> UInt64 {
+        point()
+        access({ s => s.read(self.word) })
+    }
+    func storeAny(_ value: UInt64, strong: Bool) using Suspend {
+        point()
+        access({ s => s.store(self.word, value, strong: strong) })
+    }
+    func change(_ f: nonescaping (UInt64) -> UInt64) using Suspend -> UInt64 {
+        point()
+        access({ s =>
+            s.drain()
+            let old = s.memory[self.word]
+            s.write(self.word, f(old))
+            old
+        })
+    }
+}
+
+extension Cell: atomics.Word {
+        using Env = (Suspend)
+    public func loadRelaxed() using Suspend -> UInt64 { self.loadAny() }
+    public func loadAcquire() using Suspend -> UInt64 { self.loadAny() }
+    public func loadStrong() using Suspend -> UInt64 { self.loadAny() }
+    public func storeRelaxed(_ value: UInt64) using Suspend { self.storeAny(value, strong: false) }
+    public func storeRelease(_ value: UInt64) using Suspend { self.storeAny(value, strong: false) }
+    public func storeStrong(_ value: UInt64) using Suspend { self.storeAny(value, strong: true) }
+    public func replaceRelaxed(_ seen: UInt64, _ next: UInt64) using Suspend -> (Bool, UInt64) { self.replaceStrong(seen, next) }
+    public func replaceAcqRel(_ seen: UInt64, _ next: UInt64) using Suspend -> (Bool, UInt64) { self.replaceStrong(seen, next) }
+    public func replaceStrong(_ seen: UInt64, _ next: UInt64) using Suspend -> (Bool, UInt64) {
+        let old = self.change({ v => if v == seen { next } else { v } })
+        (old == seen, old)
+    }
+    public func exchangeAcqRel(_ value: UInt64) using Suspend -> UInt64 { self.change({ _ => value }) }
+    public func addRelaxed(_ value: UInt64) using Suspend -> UInt64 { self.change({ v => v &+ value }) }
+    public func addAcqRel(_ value: UInt64) using Suspend -> UInt64 { self.change({ v => v &+ value }) }
+}
+
+/// The model's words as shared memory, from word 0. The offsets of a ring are
+/// squeezed: its two cursor lines and its header are mostly unused.
+public struct Memory {
+    private let bytes: Int
+    /// A mutation: the full fence does nothing.
+    private let fenceless: Bool
+
+    public static func make(bytes: Int, fenceless: Bool) -> Memory { Memory(bytes: bytes, fenceless: fenceless) }
+    private func cell(_ at: Int) -> Cell { Cell.at(at / 8) }
+}
+
+extension Memory: atomics.SharedMemory {
+        using Env = (Suspend)
+    func size() -> Int { self.bytes }
+    public func loadRelaxed(at: Int) using Suspend -> UInt64 { self.cell(at).loadAny() }
+    public func loadAcquire(at: Int) using Suspend -> UInt64 { self.cell(at).loadAny() }
+    public func storeRelaxed(_ value: UInt64, at: Int) using Suspend { self.cell(at).storeAny(value, strong: false) }
+    public func storeRelease(_ value: UInt64, at: Int) using Suspend { self.cell(at).storeAny(value, strong: false) }
+    func fenceAcquire() using Suspend { point() }
+    func fenceRelease() using Suspend { point() }
+    func fence() using Suspend {
+        point()
+        if !self.fenceless { access({ s => s.drain() }) }
+    }
+}
+
+public protocol Model {
+    /// How many threads it has, at most 4.
+    func threads() -> Int
+    /// Prepares the words, before each execution. They are zero.
+    func setup()
+    @stack(max: 8192) func thread(_ i: Int) using Suspend
+    /// Checks the words after all threads have finished.
+    func done()
+    /// Whether stores are buffered.
+    func buffers() -> Bool
+    /// The bound on switches that are forced on a thread that could go on.
+    func preemptions() -> Int
+}
+
+public struct Outcome {
+    public let executions: Int
+    public let failure: StrConst?
+}
+
+func execute[M: Model & Trivial](_ m: M) {
+    access({ s =>
+        s.memory = [0; WORDS]
+        s.running = -1
+        s.depth = 0
+        for i in 0..<THREADS { s.thread[i] = copy NEW_THREAD }
+    })
+    m.setup()
+    let count = m.threads()
+    // Safety: each fiber has a stack of its own, far larger than the budget of a
+    // model's thread, and finishes below.
+    with RawMemory {
+        for i in 0..<count {
+            let own = copy m
+            addr(FIBERS[i]).cast[Fiber]().initialize(Fiber.start(addr(STACKS[i * STACK]), { own.thread(i) }))
+        }
+    }
+    var current = -1
+    var forced = 0
+    var steps = 0
+    while true {
+        // The alternatives: run a thread, or let one buffered store land.
+        let (next, switched) = access({ s => choose(&s, count, current, forced < m.preemptions()) })
+        if next == NOTHING { break }
+        if next < 0 {
+            access({ s => s.flushOne(-next - 1) })
+            continue
+        }
+        if switched { forced += 1 }
+        steps += 1
+        if !(steps <= STEPS) { panic("a model makes no progress") }
+        current = next
+        access({ s =>
+            s.thread[next].yielded = false
+            s.running = next
+        })
+        var over = true
+        // Safety: the slot holds the fiber, since a finished thread is never chosen;
+        // it was started above on a stack that is large enough.
+        with RawMemory {
+            let slot = addr(FIBERS[next]).cast[Fiber]()
+            if let f = sink slot.take().resume() {
+                slot.initialize(f)
+                over = false
+            }
+        }
+        access({ s =>
+            s.running = -1
+            if over { s.thread[next].finished = true }
+        })
+    }
+    m.done()
+}
+
+const NOTHING: Int = -100
+
+func choose(_ s: inout State, _ count: Int, _ current: Int, _ mayForce: Bool) -> (Int, Bool) {
+    var pick: [THREADS * 2]Int = [0; THREADS * 2]
+    var n = 0
+    let goesOn = current >= 0 && !s.thread[current].finished && !s.thread[current].yielded
+    if goesOn {
+        pick[n] = current
+        n += 1
+    }
+    for i in 0..<count {
+        if i != current && !s.thread[i].finished && !s.thread[i].yielded && (!goesOn || mayForce) {
+            pick[n] = i
+            n += 1
+        }
+    }
+    // All of them wait: let each look again.
+    if n == 0 {
+        for i in 0..<count {
+            if !s.thread[i].finished {
+                pick[n] = i
+                n += 1
+            }
+        }
+    }
+    for i in 0..<count {
+        if s.thread[i].buffered > 0 {
+            pick[n] = -i - 1
+            n += 1
+        }
+    }
+    if n == 0 { return (NOTHING, false) }
+    let next = pick[s.decide(n)]
+    (next, goesOn && next >= 0 && next != current)
+}
+
+/// Runs a model in every order, or up to the first that fails.
+public func explore[M: Model & Trivial](_ m: M) -> Outcome {
+    access({ s =>
+        s.replay = 0
+        s.failure = nil
+        s.buffers = m.buffers()
+    })
+    var executions = 0
+    while true {
+        execute(m)
+        executions += 1
+        let (failure, more) = access({ s =>
+            // Back to the last point with an alternative left.
+            var d = s.depth
+            while d > 0 && s.choice[d - 1] + 1 >= s.options[d - 1] { d -= 1 }
+            if d > 0 { s.choice[d - 1] += 1 }
+            s.replay = d
+            (s.failure, d > 0)
+        })
+        if failure != nil || !more { return Outcome(executions: executions, failure: failure) }
+    }
+}

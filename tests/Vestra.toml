@@ -1,0 +1,31 @@
+# The host tests: one program that runs every test, or those whose name holds the
+# word it is given.
+[package]
+name = "tests"
+targets = ["aarch64-macos"]
+
+[modules]
+"tests" = ["main.vst"]
+"tests.harness" = ["harness.vst"]
+"tests.elf" = ["elf.vst"]
+"tests.boot" = ["boot.vst"]
+"tests.checker" = ["checker.vst"]
+"tests.ring" = ["ring.vst"]
+"tests.protocols" = ["protocols.vst"]
+"tests.kernel" = ["kernel.vst"]
+"tests.core" = ["core.vst"]
+"tests.threads" = ["threads.vst"]
+"tests.acpi" = ["acpi.vst"]
+"tests.disk" = ["disk.vst"]
+
+[dependencies]
+std = { toolchain = true }
+kernel = { path = "../kernel" }
+base = { path = "../base" }
+disk = { path = "../tools/disk" }
+
+[[image]]
+name = "tests"
+kind = "program"
+main = "tests.main"
+panic = "abort"

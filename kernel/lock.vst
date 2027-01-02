@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Ticket locks with ranks (M01-2 §5.1). A core takes a lock only if its rank is
+// greater than that of every lock that it holds. The compiler checks it: `hold` needs
+// the caller's `Held[H]`, which is then out of reach until the lock is released.
+//
+// Interrupts are masked in the kernel, and a core that waits for a lock goes on
+// serving what other cores ask of it.
+module kernel.lock
+forbid Mmio, Asm, Extern
+
+import base.abi
+import kernel.machine
+
+public const DOMAIN: Int = 30
+public const MEMORY: Int = 40
+public const SCHED: Int = 65
+public const RUNQUEUE: Int = 70
+public const DEADLINE: Int = 75
+/// Nothing is taken under a leaf.
+public const LEAF: Int = 90
+
+/// Says that this core holds no lock of rank `R` or higher.
+public unique struct Held[const R: Int] {}
+
+/// The highest rank that may still take a leaf lock.
+public const UNDER_LEAF: Int = LEAF - 1
+
+extension[const R: Int] Held[R] {
+    /// A higher rank promises less. What only takes leaf locks is written once, for
+    /// `UNDER_LEAF`, and not once for each caller's rank.
+    public inout func atLeaf[Out: Escapable](
+        _ body: sink nonescaping linear (inout Held[UNDER_LEAF]) -> Out
+    ) -> Out where R < LEAF {
+        var higher = Held[UNDER_LEAF]()
+        body(&higher)
+    }
+    public inout func atLeafOrThrow[Out: Escapable](
+        _ body: sink nonescaping linear (inout Held[UNDER_LEAF]) throws(abi.Status) -> Out
+    ) throws(abi.Status) -> Out where R < LEAF {
+        var higher = Held[UNDER_LEAF]()
+        try body(&higher)
+    }
+}
+
+/// For the ways into the kernel only, where nothing is held, and for the tests.
+@nopanic public func nothing() -> Held[0] { Held[0]() }
+
+public unique struct Lock[T: Escapable, const R: Int] where R > 0 {
+    private let next: Atomic[UInt32]
+    private let owner: Atomic[UInt32]
+    private let cell: RawCell[T]
+
+    public comptime static func of(_ value: sink T) -> Lock[T, R] {
+        Lock[T, R](next: Atomic(0), owner: Atomic(0), cell: RawCell(value))
+    }
+
+    @nopanic func enter() -> UInt32 {
+        let mine = self.next.fetchAdd(1, order: .relaxed)
+        while self.owner.load(order: .acquire) != mine { machine.spin() }
+        mine
+    }
+    @nopanic func leave(_ mine: UInt32) { self.owner.store(mine &+ 1, order: .release) }
+
+    /// Runs `body` on what the lock guards, with the lock held.
+    public func hold[const H: Int, Out: Escapable](
+        _ k: inout Held[H], _ body: sink nonescaping linear (inout T, inout Held[R]) -> Out
+    ) -> Out where R > H {
+        let mine = self.enter()
+        defer { self.leave(mine) }
+        var inner = Held[R]()
+        // Safety: only the holder of ticket `mine` is here until `owner` moves on.
+        with RawMemory {
+            var data = MutSpan.raw(self.cell.ptr(), count: 1)
+            body(&data[0], &inner)
+        }
+    }
+
+    /// The same for a body that can fail. (One method for both does not do: the error
+    /// type is not inferred for a closure that cannot throw.)
+    public func holdOrThrow[const H: Int, Out: Escapable](
+        _ k: inout Held[H], _ body: sink nonescaping linear (inout T, inout Held[R]) throws(abi.Status) -> Out
+    ) throws(abi.Status) -> Out where R > H {
+        let mine = self.enter()
+        defer { self.leave(mine) }
+        var inner = Held[R]()
+        // Safety: as in `hold`.
+        with RawMemory {
+            var data = MutSpan.raw(self.cell.ptr(), count: 1)
+            try body(&data[0], &inner)
+        }
+    }
+}
+
+// Safety: the cell is reached only between taking a ticket and passing it on.
+@asserted extension[T: Sendable & Escapable, const R: Int] Lock[T, R]: Shareable where R > 0 {}

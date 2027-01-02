@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The boot stage (platform §4.1), boot.efi: carried in each slot with the kernel that it
+// boots. It builds the boot info, places the kernel, leaves the firmware and jumps.
+module stage
+forbid Mmio
+
+import base.acpi
+import base.bootimg
+import base.bytes
+import base.efi
+import base.elf
+import base.handoff
+import std.mem
+import std.text
+
+@when(cfg.arch == .aarch64) const ARCH: handoff.Arch = .arm64
+@when(cfg.arch == .x86_64) const ARCH: handoff.Arch = .amd64
+@when(cfg.arch == .aarch64) const MACHINE: elf.Machine = .arm64
+@when(cfg.arch == .x86_64) const MACHINE: elf.Machine = .amd64
+@when(cfg.arch == .aarch64) const VIRTUAL: UInt64 = handoff.KERNEL_BASE_ARM64
+@when(cfg.arch == .x86_64) const VIRTUAL: UInt64 = handoff.KERNEL_BASE_AMD64
+
+const PAGE: UInt64 = 4096
+const LINE_MAX: Int = 3839
+
+@panic_handler @nopanic func onPanic(_ file: StrConst, _ line: UInt32) -> Never {
+    efi.say("panic: ")
+    efi.say(file.str())
+    efi.say(":")
+    efi.number(line.to[UInt64]())
+    efi.say("\n")
+    while true {}
+}
+
+// ---- the machine ----
+
+@when(cfg.arch == .aarch64) func get[const R: StrConst]() -> UInt64 {
+    var v: UInt64
+    // Safety: reading the system registers used here changes nothing.
+    with Asm { asm(const: [r: R], out: [v: &v]) { "mrs {v}, {r}" } }
+    v
+}
+@when(cfg.arch == .aarch64) func missing() -> StrConst? {
+    if get["id_aa64isar0_el1"]() >> 20 & 15 < 2 { return "large system extensions" }
+    if get["id_aa64mmfr1_el1"]() >> 20 & 15 == 0 { return "privileged access never" }
+    nil
+}
+@when(cfg.arch == .aarch64) func counter() -> UInt64 {
+    // Safety: a barrier, so that the counter is not read early.
+    with Asm { asm { "isb" } }
+    get["cntvct_el0"]()
+}
+@when(cfg.arch == .aarch64) func counterHz() -> UInt64 { get["cntfrq_el0"]() }
+@when(cfg.arch == .aarch64) func bootCpu() -> UInt64 { get["mpidr_el1"]() & 0xFF_00FF_FFFF }
+/// Data that the kernel reads with its caches off must be in memory.
+@when(cfg.arch == .aarch64) func clean(_ from: UInt64, _ size: UInt64) {
+    let four: UInt64 = 4
+    let line = four << (get["ctr_el0"]() >> 16 & 15)
+    var at = from & ~(line - 1)
+    while at < from + size {
+        // Safety: cleaning a line changes no contents.
+        with Asm { asm(in: [a: at]) { "dc civac, {a}" } }
+        at += line
+    }
+    // Safety: a barrier.
+    with Asm { asm { "dsb sy" } }
+}
+/// MMU, caches and WXN off at the firmware's exception level, then the kernel.
+@when(cfg.arch == .aarch64) func enter(_ entry: UInt64, _ info: UInt64) -> Never {
+    // Safety: firmware maps memory at its own address, so this goes on without the MMU.
+    // Everything that the kernel reads is in memory, and the firmware is done with.
+    with Asm {
+        asm(in: ["x0": info, "x1": entry], options: [noreturn]) {
+            """
+            msr daifset, #0xf
+            mrs x2, currentel
+            cmp x2, #8
+            b.eq 2f
+            mrs x2, sctlr_el1
+            bic x2, x2, #(1 << 0)
+            bic x2, x2, #(1 << 2)
+            bic x2, x2, #(1 << 19)
+            msr sctlr_el1, x2
+            b 3f
+            2: mrs x2, sctlr_el2
+            bic x2, x2, #(1 << 0)
+            bic x2, x2, #(1 << 2)
+            bic x2, x2, #(1 << 19)
+            msr sctlr_el2, x2
+            3: isb
+            br x1
+            """
+        }
+    }
+}
+
+@when(cfg.arch == .x86_64) func cpuid(_ leaf: UInt32) -> [4]UInt32 {
+    var a = leaf
+    var b: UInt64
+    var c: UInt32 = 0
+    var d: UInt32
+    // Safety: changes only its results. The compiler may keep rbx for itself.
+    with Asm {
+        asm(out: [b: &b, "edx": &d], inout: ["eax": &a, "ecx": &c]) { "mov {b}, rbx\ncpuid\nxchg {b}, rbx" }
+    }
+    [a, b.toWrapping[UInt32](), c, d]
+}
+/// The baseline is Ivy Bridge (platform §1).
+@when(cfg.arch == .x86_64) func missing() -> StrConst? {
+    let (one, seven, extended) = (cpuid(1), cpuid(7), cpuid(0x8000_0001))
+    if one[2] >> 28 & 1 == 0 { return "AVX" }
+    if one[2] >> 26 & 1 == 0 { return "XSAVE" }
+    if one[2] >> 30 & 1 == 0 { return "RDRAND" }
+    if seven[1] >> 7 & 1 == 0 { return "SMEP" }
+    if extended[3] >> 20 & 1 == 0 { return "NX" }
+    nil
+}
+@when(cfg.arch == .x86_64) func counter() -> UInt64 {
+    var low: UInt64
+    var high: UInt64
+    // Safety: reads the counter.
+    with Asm { asm(out: ["rax": &low, "rdx": &high]) { "lfence\nrdtsc" } }
+    high << 32 | low
+}
+@when(cfg.arch == .x86_64) func counterHz() -> UInt64 {
+    let from = counter()
+    efi.stall(20_000)
+    (counter() - from) * 50
+}
+@when(cfg.arch == .x86_64) func bootCpu() -> UInt64 { (cpuid(1)[1] >> 24).to[UInt64]() }
+@when(cfg.arch == .x86_64) func clean(_ from: UInt64, _ size: UInt64) {}
+/// The firmware's identity map stays on.
+@when(cfg.arch == .x86_64) func enter(_ entry: UInt64, _ info: UInt64) -> Never {
+    // Safety: the entry is the kernel's, which takes the boot info in rdi.
+    with Asm { asm(in: ["rax": entry, "rdi": info], options: [noreturn]) { "cli\ncld\njmp rax" } }
+}
+
+// ---- what the boot info says ----
+
+/// Firmware maps all of memory at its own address.
+struct Identity {}
+extension Identity: acpi.Physical {
+    @bounded(by: self) func map(_ address: UInt64, _ length: Int) -> Span[UInt8]? {
+        if address == 0 { return nil }
+        // Safety: the tables that firmware names are in memory that it has mapped, and
+        // stay as they are.
+        with RawMemory { Span.raw(Ptr[UInt8].fromAddress(address.to[UInt]()), count: length) }
+    }
+}
+
+func readAcpi(_ info: inout handoff.BootInfo) -> Bool {
+    var p = acpi.Platform.empty()
+    do { try acpi.parse(Identity(), rsdp: info.rsdp, ARCH, into: &p) } catch { return false }
+    info.console = p.console
+    // The boot core goes first.
+    let me = bootCpu()
+    info.cpu[0] = me
+    var n = 1
+    for i in 0..<p.cpus {
+        if p.cpu[i] != me && n < handoff.CPUS {
+            info.cpu[n] = p.cpu[i]
+            n += 1
+        }
+    }
+    info.cpus = n.to[UInt32]()
+    info.cpusLeftOut = p.cpusLeftOut.to[UInt32]()
+    info.ecam = p.ecam
+    info.ecams = p.ecams.to[UInt32]()
+    info.iort = p.iort
+    info.gicd = p.gicd
+    info.gicr = p.gicr
+    info.gicrLength = p.gicrLength
+    info.its = p.its
+    info.watchdogControl = p.watchdogControl
+    info.watchdogRefresh = p.watchdogRefresh
+    info.hasPsci = if p.psci { 1 } else { 0 }
+    info.psciHvc = if p.psciHvc { 1 } else { 0 }
+    info.lapic = p.lapic
+    info.ioapic = p.ioapic
+    if let s5 = p.s5Type {
+        info.pm1aControl = p.pm1aControl.to[UInt32]()
+        info.s5Type = s5.to[UInt32]()
+    }
+    // A PC that describes no console still has the first serial port.
+    if ARCH == .amd64 && info.console.kind == .none {
+        info.console = handoff.Console(kind: .ns16550Pio, stride: 1, width: 1, reserved: 0, base: 0x3F8)
+    }
+    true
+}
+
+func readFirmware(_ info: inout handoff.BootInfo) {
+    if let now = efi.clock() {
+        info.counterAtUtc = counter()
+        info.utcSeconds = now
+    }
+    info.counterHz = counterHz()
+    if efi.random(info.entropy.mutSpan()) { info.entropyBytes = 32 }
+    if let s = efi.screen() {
+        info.framebuffer = handoff.Framebuffer(
+            base: s.base, size: s.size, width: s.width, height: s.height, stride: s.stride * 4,
+            format: if s.isRgb { 2 } else { 1 }
+        )
+    }
+}
+
+// ---- files and memory ----
+
+@bounded(by: h) func contents(_ h: handoff.Handover, _ name: Str) -> Span[UInt8]? {
+    for i in 0..<h.files.to[Int]().min(handoff.HANDOVER_FILES) {
+        if text.equal(bytes.untilZero(h.file[i].name.span()), name.bytes()) { return bytesOf(h, i) }
+    }
+    nil
+}
+
+@bounded(by: h) func bytesOf(_ h: handoff.Handover, _ i: Int) -> Span[UInt8] {
+    // Safety: the loader read the file there, and keeps it until this program returns.
+    with RawMemory {
+        Span.raw(Ptr[UInt8].fromAddress(h.file[i].address.to[UInt]()), count: h.file[i].size.to[Int]())
+    }
+}
+
+/// A copy in whole pages of its own, which the kernel finds after the firmware has gone.
+func copyOf(_ data: Span[UInt8]) -> efi.Pages? {
+    var p = if let p = efi.allocate(data.count.max(1), .anywhere) { p } else { return nil }
+    var all = p.mutBytes()
+    _ = mem.copyInto(all.slice(from: 0, to: data.count)!, from: data)
+    p
+}
+
+/// The node files, in the boot image's format.
+func packNode(_ h: handoff.Handover) -> (efi.Pages, Int)? {
+    var files: [handoff.HANDOVER_FILES]bootimg.File = [
+        bootimg.File(name: b"".span(), data: b"".span()); handoff.HANDOVER_FILES
+    ]
+    var n = 0
+    for i in 0..<h.files.to[Int]().min(handoff.HANDOVER_FILES) {
+        let name = bytes.untilZero(h.file[i].name.span())
+        if !text.startsWith(name, b"node/".span()) { continue }
+        files[n] = bootimg.File(name: name.slice(from: 5, to: name.count)!, data: bytesOf(h, i))
+        n += 1
+    }
+    let listed = files.span().slice(from: 0, to: n)!
+    let size = if let s = bootimg.sizeOf(listed) { s } else { return nil }
+    var p = if let p = efi.allocate(size, .anywhere) { p } else { return nil }
+    _ = bootimg.write(p.mutBytes(), listed)
+    (p, size)
+}
+
+func kindOf(_ type: UInt32) -> handoff.MemoryKind {
+    match type {
+        case 1 | 2 | 3 | 4 | 7: .free // the loader's, boot services', and what nobody has
+        case 9: .acpiReclaim
+        case 10: .acpiNvs
+        case 5 | 6: .firmwareRuntime
+        case 11 | 12: .mmio
+        case 14: .persistent
+        case 8: .unusable
+        case _: .reserved
+    }
+}
+
+/// With `onlyFree`, every range that cannot be used right now is reserved: the memory of
+/// boot services is still the firmware's.
+func convert(_ m: efi.Map, _ out: inout handoff.MemoryMap, onlyFree: Bool) {
+    for i in 0..<m.count() {
+        let d = m.at(i)
+        out.set(d.base, d.pages * PAGE, if onlyFree && d.type != 7 { .reserved } else { kindOf(d.type) })
+    }
+}
+
+const RANGES: Int = ((handoff.REGION_IMAGE - handoff.REGION_RANGES) / 24).to[Int]()
+
+/// The kernel region is claimed before anything else is allocated (platform §2).
+func claimRegion(_ firmware: inout efi.Map) -> efi.Pages? {
+    let bytes = 512 * Type.of(handoff.MemoryRange).size
+    var room = if let p = efi.allocate(bytes, .anywhere) { p } else { return nil }
+    if !firmware.read() { return nil }
+    var map = handoff.MemoryMap.over(rangesIn(room.address, 512, &room))
+    convert(firmware, &map, onlyFree: true)
+    let at = if let at = map.place(ARCH, handoff.REGION_SIZE) { at } else { return nil }
+    efi.allocate(handoff.REGION_SIZE.to[Int](), .exactly(at), code: true)
+}
+
+@bounded(by: p) func rangesIn(_ at: UInt64, _ n: Int, _ p: inout efi.Pages) -> MutSpan[handoff.MemoryRange] {
+    // Safety: `at` is within these pages with room for `n`; any bytes that were written
+    // there as ranges are ranges, and zeroes are too.
+    with RawMemory { MutSpan.raw(MutPtr[handoff.MemoryRange].fromAddress(at.to[UInt]()), count: n) }
+}
+
+func whole(_ size: Int) -> UInt64 { (size.to[UInt64]() + PAGE - 1) / PAGE * PAGE }
+
+func fail(_ why: Str) -> UInt64 {
+    efi.say("boot: ")
+    efi.say(why)
+    efi.say("\n")
+    efi.LOAD_ERROR
+}
+
+// Safety: the firmware calls it, once, with its handle and its system table.
+@extern("efiapi") func efi_main(_ handle: Ptr[UInt8], _ system: Ptr[UInt8]) -> UInt {
+    efi.start(system.address.to[UInt64]())
+    run(handle.address.to[UInt64]()).to[UInt]()
+}
+
+/// Returns, with what the loader says, if this slot cannot be started.
+func run(_ handle: UInt64) -> UInt64 {
+    // The watchdog that the loader set goes on: this is what it is for.
+    efi.setWatchdog(60)
+    let image = if let i = efi.Image.of(handle) { i } else { return fail("it is no image") }
+    let options: handoff.Handover? = image.options()
+    let h = if let h = sink options { h } else { return fail("the handover has another size") }
+    if h.magic != handoff.HANDOVER_MAGIC || h.size.to[Int]() != Type.of(handoff.Handover).size {
+        return fail("the handover is not one")
+    }
+    if h.arch != ARCH.rawValue { return fail("the handover is for another processor") }
+    if let what = missing() {
+        efi.say("boot: this processor lacks ")
+        efi.say(what.str())
+        efi.say("\n")
+        return efi.LOAD_ERROR
+    }
+    boot(image, h)
+}
+
+func boot(_ image: efi.Image, _ h: handoff.Handover) -> UInt64 {
+    let kernel = if let f = contents(h, "kernel.elf") { f } else { return fail("the slot has no kernel") }
+    let bundle = if let f = contents(h, "bootfs.img") { f } else { return fail("the slot has no boot image") }
+    let given = if let f = contents(h, "cmdline") { f } else { return fail("the slot has no command line") }
+
+    var firmware = if let m = efi.Map.empty() { m } else { return fail("out of memory") }
+    var region = if let p = claimRegion(&firmware) { p } else { return fail("no place for the kernel") }
+    let base = region.address
+    let most = handoff.REGION_SIZE - handoff.REGION_IMAGE - (1 << 20)
+    var entry: UInt64 = 0
+    var imageSize: UInt64 = 0
+    do {
+        let e = try elf.Image.open(kernel, machine: MACHINE, atMost: most)
+        entry = e.entry
+        imageSize = e.memorySize
+        var all = region.mutBytes()
+        // Not the panic record.
+        mem.fill(all.slice(from: 0, to: handoff.REGION_PANIC.to[Int]())!, repeating: 0)
+        let from = handoff.REGION_IMAGE.to[Int]()
+        var into = all.slice(from: from, to: from + imageSize.to[Int]())!
+        try e.load(into: &into, at: VIRTUAL + handoff.REGION_IMAGE)
+    } catch let why {
+        efi.say("boot: the kernel is refused: ")
+        return fail(why.text().str())
+    }
+
+    // The command line, without trailing blanks.
+    var length = given.count.min(LINE_MAX)
+    while length != 0 && given[length - 1] <= 32 { length -= 1 }
+    let files = if let p = copyOf(bundle) { p } else { return fail("out of memory") }
+    let line = if let p = copyOf(given.slice(from: 0, to: length)!) { p } else { return fail("out of memory") }
+    let (node, nodeSize) = if let p = packNode(h) { p } else { return fail("the node files cannot be packed") }
+
+    var info = handoff.BootInfo.EMPTY
+    info.magic = handoff.MAGIC
+    info.size = Type.of(handoff.BootInfo).size.to[UInt32]()
+    info.arch = ARCH.rawValue.to[UInt32]()
+    info.stamp = handoff.STAMP
+    info.kernelRegion = base
+    info.kernelImageSize = imageSize
+    info.slot = h.slot.to[UInt32]()
+    info.trial = h.trial.to[UInt32]()
+    info.bootPartition = h.bootPartition
+    info.loaderBuild = h.loaderBuild
+    info.bootfs = handoff.Extent(address: files.address, size: bundle.count.to[UInt64]())
+    info.commandLine = handoff.Extent(address: line.address, size: length.to[UInt64]())
+    info.nodeFiles = handoff.Extent(address: node.address, size: nodeSize.to[UInt64]())
+    info.rsdp = efi.findAcpi()
+    if !readAcpi(&info) { return fail("the ACPI tables are unusable") }
+    readFirmware(&info)
+    let start = if ARCH == .amd64 { efi.allocate(1, .below(0xF_FFFF)) } else { nil }
+    if let p = start { info.startPage = p.address }
+
+    efi.say("boot: kernel at ")
+    efi.hex(base)
+    efi.say(", ")
+    efi.number(info.cpus.to[UInt64]())
+    efi.say(" cpus\n")
+    if !firmware.exitBootServices(image) { return fail("cannot leave boot services") }
+
+    // The firmware is gone. What is still held may not be given back: `enter` does not
+    // return, and so nothing here ends.
+    var map = handoff.MemoryMap.over(rangesIn(base + handoff.REGION_RANGES, RANGES, &region))
+    convert(firmware, &map, onlyFree: false)
+    map.set(base, handoff.REGION_SIZE, .kernel)
+    map.set(files.address, whole(bundle.count), .bootfs)
+    map.set(line.address, PAGE, .bootfs)
+    map.set(node.address, whole(nodeSize), .bootfs)
+    if info.startPage != 0 { map.set(info.startPage, PAGE, .reserved) }
+    info.ranges = base + handoff.REGION_RANGES
+    info.rangeCount = map.ranges().count.to[UInt32]()
+    let at = base + handoff.REGION_BOOTINFO
+    // Safety: the place for it in the region, which is ours.
+    with RawMemory { MutPtr[handoff.BootInfo].fromAddress(at.to[UInt]()).store(info) }
+
+    clean(base, handoff.REGION_SIZE)
+    clean(files.address, whole(bundle.count))
+    clean(line.address, PAGE)
+    clean(node.address, whole(nodeSize))
+    enter(base + handoff.REGION_IMAGE + entry, at)
+}

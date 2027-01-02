@@ -1,0 +1,23 @@
+# The build and test tool. `./vx` builds it and runs it.
+[package]
+name = "vx"
+targets = ["aarch64-macos"]
+
+[modules]
+"vx" = ["main.vst"]
+"vx.os" = ["os.vst"]
+"vx.build" = ["build.vst"]
+"vx.boot" = ["boot.vst"]
+"vx.scenario" = ["scenario.vst"]
+"vx.check" = ["check.vst"]
+
+[dependencies]
+std = { toolchain = true }
+base = { path = "../../base" }
+disk = { path = "../disk" }
+
+[[image]]
+name = "vx"
+kind = "program"
+main = "vx.main"
+panic = "abort"

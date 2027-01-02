@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The protocols that take no lock. Each is written once, over `atomics.Word`: the
+// kernel runs them on atomics and the tests on the model checker's words.
+module kernel.protocols
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.atomics
+
+// ---- lifetimes ----
+
+/// The two ends of an object (M01-2 §2.2): "ended", after which it cannot be
+/// pinned, and "free", when also nothing pins it and its slot may be reused.
+public struct Life[W: atomics.Word] {
+    /// generation:32, dead:1, pins:31.
+    private let state: W
+    /// Handles and holds; above 0 they keep one pin between them.
+    private let refs: W
+
+    public comptime static func over(state: sink W, refs: sink W) -> Life[W] { Life[W](state: state, refs: refs) }
+
+    public func generation() using W.Env -> UInt64 { self.state.loadRelaxed() >> 32 }
+
+    /// A new object in a free slot: one ref, and the pin of the refs.
+    public func begin() using W.Env {
+        let generation = self.generation()
+        self.refs.storeRelaxed(1)
+        self.state.storeRelease(generation << 32 | 1)
+    }
+
+    /// Follows a weak reference.
+    public func pin(_ generation: UInt64) using W.Env -> Bool {
+        var s = self.state.loadRelaxed()
+        while s >> 32 == generation && s & DEAD == 0 {
+            let (won, seen) = self.state.replaceAcqRel(s, s + 1)
+            if won { return true }
+            s = seen
+        }
+        false
+    }
+
+    public func isDead() using W.Env -> Bool { self.state.loadAcquire() & DEAD != 0 }
+
+    /// Another pin, for someone who knows that it is not dead.
+    public func pinAgain() using W.Env { _ = self.state.addRelaxed(1) }
+
+    /// `true` if the caller must now free the slot.
+    public func unpin() using W.Env -> Bool {
+        let was = self.state.addAcqRel(UInt64.max)
+        was & DEAD != 0 && was & PINS == 1
+    }
+
+    /// Ends the object and takes a pin for its destructor. `true` for the one caller
+    /// that did.
+    public func end() using W.Env -> Bool {
+        var s = self.state.loadRelaxed()
+        while s & DEAD == 0 {
+            let (won, seen) = self.state.replaceAcqRel(s, (s | DEAD) + 1)
+            if won { return true }
+            s = seen
+        }
+        false
+    }
+
+    /// A hold on a pinned object. `false` once the last ref has gone.
+    public func hold() using W.Env -> Bool {
+        var n = self.refs.loadRelaxed()
+        while n != 0 {
+            let (won, seen) = self.refs.replaceRelaxed(n, n + 1)
+            if won { return true }
+            n = seen
+        }
+        false
+    }
+
+    /// `true` if it was the last: the caller then ends the object and unpins it.
+    public func drop() using W.Env -> Bool { self.refs.addAcqRel(UInt64.max) == 1 }
+
+    /// Makes the slot free: the generation moves on, so that old references stay
+    /// dead. `false` if the generations are used up, and the slot with them.
+    public func retire() using W.Env -> Bool {
+        let next = self.generation() + 1
+        if next > 0xFFFF_FFFF { return false }
+        self.state.storeRelease(next << 32 | DEAD)
+        true
+    }
+}
+
+const DEAD: UInt64 = 1 << 31
+const PINS: UInt64 = DEAD - 1
+
+// ---- blocking and waking (M01-4 §4.2) ----
+
+/// Why a wait ended. The operations that block come with M2 and are built on this.
+public enum Wake: UInt8 {
+    case event = 3
+    case timeout = 4
+    case canceled = 5
+    case killed = 6
+    case sourceEnded = 7
+}
+derive(Eq) for Wake
+
+const ARMED: UInt64 = 1
+const ARMED_CANCELLABLE: UInt64 = 2
+
+/// A wait's word: serial:56, reason:8. The serial number makes a waker win only the
+/// wait that it saw.
+public struct Wait[W: atomics.Word] {
+    private let word: W
+
+    public comptime static func over(_ word: sink W) -> Wait[W] { Wait[W](word: word) }
+
+    /// The blocking thread, when it is on every queue, under the source's lock: the
+    /// last step. Gives the word.
+    public func arm(cancellable: Bool) using W.Env -> UInt64 {
+        let serial = (self.word.loadRelaxed() >> 8) + 1
+        let armed = serial << 8 | (if cancellable { ARMED_CANCELLABLE } else { ARMED })
+        self.word.storeStrong(armed)
+        armed
+    }
+
+    public func peek() using W.Env -> UInt64 { self.word.loadStrong() }
+
+    public func reason() using W.Env -> Wake? {
+        Wake.from(raw: (self.word.loadAcquire() & 0xFF).toWrapping[UInt8]())
+    }
+
+    /// Wakes the wait that `seen` was read from. Only the winner does the wake.
+    public func claim(_ seen: UInt64, _ why: Wake) using W.Env -> Bool {
+        if !mayWake(seen, why) { return false }
+        let (won, _) = self.word.replaceStrong(seen, seen >> 8 << 8 | why.rawValue.to[UInt64]())
+        won
+    }
+
+    /// For kill and cancel, which hold no lock, after they store the mark. The word is
+    /// read before the mark, so that a mark that the thread has already taken is not
+    /// used on a later wait.
+    public func claimMarked(_ mark: W, _ why: Wake) using W.Env -> Bool {
+        while true {
+            let seen = self.word.loadStrong()
+            if !mayWake(seen, why) { return false }
+            if mark.loadStrong() == 0 { return false }
+            if self.claim(seen, why) { return true }
+        }
+    }
+}
+
+func mayWake(_ seen: UInt64, _ why: Wake) -> Bool {
+    let state = seen & 0xFF
+    state == ARMED_CANCELLABLE || state == ARMED && why != .canceled
+}
+
+/// Whether a core still holds a thread. It goes to another only after its own has
+/// left it.
+public struct OnCore[W: atomics.Word] {
+    private let word: W
+
+    public comptime static func over(_ word: sink W) -> OnCore[W] { OnCore[W](word: word) }
+
+    public func enter() using W.Env { self.word.storeStrong(1) }
+
+    /// The winner of a wake: `true` if it must enqueue the thread itself, `false` if
+    /// the core that still holds it will.
+    public func makeReady() using W.Env -> Bool {
+        var old = self.word.loadRelaxed()
+        while old == 1 {
+            let (won, seen) = self.word.replaceAcqRel(1, 2)
+            if won { return false }
+            old = seen
+        }
+        true
+    }
+
+    /// The leaving core, after its last write to the thread: `true` if it must enqueue
+    /// or end it, having been asked to.
+    public func leave() using W.Env -> Bool { self.word.exchangeAcqRel(0) == 2 }
+}
+
+// ---- kill against the scheduler (M01-4 §4.2) ----
+
+/// The killer stores the mark and then reads the state; whoever moves the thread
+/// publishes where it is and then reads the mark. So one of each pair sees the other.
+public struct KillMark[W: atomics.Word] {
+    private let word: W
+
+    public comptime static func over(_ word: sink W) -> KillMark[W] { KillMark[W](word: word) }
+
+    /// The killer: marks, and gives the state to act on.
+    public func set(then state: W) using W.Env -> UInt64 {
+        self.word.storeStrong(1)
+        state.loadStrong()
+    }
+
+    /// The mover, after it has published: whether it has to end the thread.
+    public func isSet() using W.Env -> Bool { self.word.loadStrong() != 0 }
+
+    public func clear() using W.Env { self.word.storeStrong(0) }
+}
+
+// ---- a domain's state ----
+
+public enum Phase: UInt64 {
+    case live = 0
+    case walking = 1 // the job is marking threads
+    case waiting = 2 // threads are still ending
+    case reaping = 3
+    case dead = 4
+}
+derive(Eq) for Phase
+
+/// A domain's phase and the count of its threads in one word (M01-2 §4.1). The job
+/// that reaps it is queued at one place at a time.
+public struct DomainState[W: atomics.Word] {
+    private let word: W // phase:32, count:32
+
+    public comptime static func over(_ word: sink W) -> DomainState[W] { DomainState[W](word: word) }
+
+    public func begin() using W.Env { self.word.storeRelaxed(0) }
+    public func phase() using W.Env -> Phase { phaseOf(self.word.loadAcquire()) }
+    public func setDead() using W.Env { self.word.storeRelease(make(.dead, 0)) }
+
+    /// A thread joins. `false` unless the domain is live.
+    public func countIn() using W.Env -> Bool {
+        var s = self.word.loadRelaxed()
+        while phaseOf(s) == .live {
+            let (won, seen) = self.word.replaceAcqRel(s, s + 1)
+            if won { return true }
+            s = seen
+        }
+        false
+    }
+
+    /// `true` for the caller that must queue the job.
+    public func kill() using W.Env -> Bool {
+        var s = self.word.loadRelaxed()
+        while phaseOf(s) == .live {
+            let (won, seen) = self.word.replaceAcqRel(s, make(.walking, s & COUNT))
+            if won { return true }
+            s = seen
+        }
+        false
+    }
+
+    /// A thread leaves. The last thread of a live domain ends it, and the last one
+    /// that a walk left behind wakes the job.
+    public func countOut() using W.Env -> Left {
+        var s = self.word.loadRelaxed()
+        while true {
+            let count = (s & COUNT) - 1
+            let phase = phaseOf(s)
+            let (next, left): (UInt64, Left) = if count != 0 { (make(phase, count), .nothing) } else {
+                match phase {
+                    case .live: (make(.walking, 0), .endedDomain)
+                    case .waiting: (make(.reaping, 0), .wakesJob)
+                    case _: (make(phase, 0), .nothing)
+                }
+            }
+            let (won, seen) = self.word.replaceAcqRel(s, next)
+            if won { return left }
+            s = seen
+        }
+    }
+
+    /// The job has marked every thread, and is off its queue. `true` if it goes on to
+    /// reap; `false` if the last thread will queue it.
+    public func walked() using W.Env -> Bool {
+        var s = self.word.loadRelaxed()
+        while true {
+            let reap = s & COUNT == 0
+            let (won, seen) = self.word.replaceAcqRel(s, make(if reap { .reaping } else { .waiting }, s & COUNT))
+            if won { return reap }
+            s = seen
+        }
+    }
+}
+
+/// What the leaving of a thread came to. In both cases but the first the caller queues
+/// the domain's job.
+public enum Left {
+    case nothing
+    case endedDomain
+    case wakesJob
+}
+derive(Eq) for Left
+
+const COUNT: UInt64 = 0xFFFF_FFFF
+func make(_ phase: Phase, _ count: UInt64) -> UInt64 { phase.rawValue << 32 | count }
+func phaseOf(_ s: UInt64) -> Phase { Phase.from(raw: s >> 32) ?? .dead }
+
+// ---- a thread's CPU time (M01-4 §4.8) ----
+
+/// Bit 63 says that it runs; the rest are the nanoseconds run, less the start time
+/// while it runs. A reader may add a time later than the one that the stopping core
+/// took, so readings are also held at the highest one given out.
+public struct CpuTime[W: atomics.Word] {
+    private let word: W
+    private let seen: W
+
+    public comptime static func over(word: sink W, seen: sink W) -> CpuTime[W] { CpuTime[W](word: word, seen: seen) }
+
+    public func reset() using W.Env {
+        self.word.storeRelaxed(0)
+        self.seen.storeRelaxed(0)
+    }
+
+    /// The core that runs it only, for both.
+    public func start(_ now: UInt64) using W.Env {
+        let run = self.word.loadRelaxed()
+        self.word.storeRelease((run &- now) | RUNNING)
+    }
+    public func stop(_ now: UInt64) using W.Env {
+        let run = self.word.loadRelaxed()
+        self.word.storeRelease((run &+ now) & ~RUNNING)
+    }
+
+    /// Any core. `now` is asked after the word is read.
+    public func read[using C](_ now: nonescaping () using C -> UInt64) using W.Env, C -> UInt64 {
+        var v = self.word.loadAcquire()
+        if v & RUNNING != 0 { v &+= now() }
+        v = v & ~RUNNING
+        var seen = self.seen.loadRelaxed()
+        while v > seen {
+            let (won, found) = self.seen.replaceRelaxed(seen, v)
+            if won { return v }
+            seen = found
+        }
+        seen
+    }
+}
+
+const RUNNING: UInt64 = 1 << 63

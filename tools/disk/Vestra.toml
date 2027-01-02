@@ -1,0 +1,11 @@
+# The ESP disk image. A package of its own, so that the host tests reach it too.
+[package]
+name = "disk"
+targets = ["aarch64-macos"]
+
+[modules]
+"disk" = ["disk.vst"]
+
+[dependencies]
+std = { toolchain = true }
+base = { path = "../../base" }

@@ -1,0 +1,565 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The scheduler (M01-4 §4.3, §4.4): a ready list for each priority on each core, budgets
+// and a heap of deadlines. A core decides what runs on its way out of the kernel; the
+// machine then enters it.
+module kernel.sched
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import base.atomics
+import kernel.context
+import kernel.field
+import kernel.frames
+import kernel.lock
+import kernel.machine
+import kernel.object
+import kernel.thread
+import kernel.trace
+
+typealias F64 = field.F64
+typealias Flag = field.Flag
+typealias Word = Atomic[UInt64]
+typealias Thread = thread.Thread
+const NEVER: UInt64 = context.NEVER
+
+const LOOK_NS: UInt64 = 2_000_000 // a waiting thread that outranks is seen
+const WORK_NS: UInt64 = 1_000_000 // queued work is not left
+const WAKE_BATCH: Int = 32
+const SETS: Int = abi.PRIORITIES / 64
+
+/// The threads that are ready, by index plus one.
+struct Ready {
+    var head: [abi.PRIORITIES]UInt32
+    var tail: [abi.PRIORITIES]UInt32
+    var bits: [SETS]UInt64
+
+    /// The highest priority that has one.
+    func top() -> Int? {
+        for i in 0..<SETS {
+            let w = SETS - 1 - i
+            if self.bits[w] != 0 { return w * 64 + 63 - self.bits[w].leadingZeros }
+        }
+        nil
+    }
+}
+
+/// One core. What others read is strong, so that a core that goes idle and one that
+/// queues a thread for it cannot miss each other.
+struct Core {
+    let ready: lock.Lock[Ready, lock.RUNQUEUE]
+    let count: Word
+    /// Of the current thread, or 0.
+    let running: Word
+    let busy: Word
+    /// The thread with the first deadline, plus one. The heap is a leftist one.
+    let heap: lock.Lock[UInt32, lock.DEADLINE]
+
+    // The core's own.
+    /// Pinned; plus one.
+    let current: field.F32
+    let chargedAt: F64
+    let slice: F64
+    let yields: Flag
+    /// Notify or reclaim work is queued, and when the next step of reclaim is due.
+    let hasWork: Flag
+    let workDue: F64
+    /// The longest that it stays without a tick, 0 for any time.
+    let tick: F64
+    let busyFrom: F64
+}
+comptime func noCore() -> Core {
+    Core(
+        ready: lock.Lock.of(
+            Ready(head: [0; abi.PRIORITIES], tail: [0; abi.PRIORITIES], bits: [0; SETS])
+        ), count: Atomic(0), running: Atomic(0), busy: Atomic(0), heap: lock.Lock.of(0),
+        current: field.F32.of(0), chargedAt: F64.of(0), slice: F64.of(0), yields: Flag.of(false),
+        hasWork: Flag.of(false), workDue: F64.of(0), tick: F64.of(0), busyFrom: F64.of(0)
+    )
+}
+static CORES: [abi.CORES_MAX]Core = [noCore(); abi.CORES_MAX]
+static COUNT: Atomic[UInt32] = Atomic(1)
+/// The support page's frames.
+static REPORT: F64 = F64.of(0)
+
+func here() -> Span[Core] { Span.of(CORES[machine.core()]) }
+public func cores() -> Int { COUNT.load(order: .acquire).to[Int]() }
+/// Another core has started, and may be given threads.
+public func addCore() { _ = COUNT.fetchAdd(1, order: .release) }
+/// Where each core's load is published (kernel §3.9).
+public func setReport(_ pa: UInt64) { REPORT.set(pa) }
+/// This core is entered at least this often, whether or not it has work.
+public func keepTicking(_ ns: UInt64) { here()[0].tick.set(ns) }
+
+/// The thread that this core runs. Its pin is the core's.
+public func current() -> Thread? {
+    let t = here()[0].current.get()
+    if t == 0 { nil } else { Thread(index: t - 1) }
+}
+
+/// Interrupts the core that runs a thread.
+public func kick(_ t: Thread) {
+    let core = t.at()[0].core.get()
+    if core != 0 { machine.kick(core.to[Int]() - 1) }
+}
+
+/// This core goes from idle to running or back. The sequence is odd while that is
+/// written. `since` is the counter's value, which a reader has too.
+func report(_ i: Int, _ busy: Bool) {
+    let pa = REPORT.get()
+    if pa == 0 { return }
+    let at = abi.support.CORE + i * abi.support.CORE_WORDS
+    let w = frames.MEMORY.words(pa + (at / 512).to[UInt64]() * abi.PAGE64)
+    let r = at % 512
+    let running: UInt64 = if busy { 1 } else { 0 }
+    if w[r + abi.support.RUNNING].load(order: .relaxed) == running { return }
+    let sequence = w[r].load(order: .relaxed)
+    w[r].storeRelaxed(sequence + 1)
+    atomicFence(.release)
+    let c = Span.of(CORES[i])
+    if busy { c[0].busyFrom.set(machine.now()) } else {
+        let ns = w[r + abi.support.BUSY_NS].load(order: .relaxed)
+        w[r + abi.support.BUSY_NS].storeRelaxed(ns + machine.now() - c[0].busyFrom.get())
+    }
+    w[r + abi.support.SINCE].storeRelaxed(machine.ticks())
+    w[r + abi.support.RUNNING].storeRelaxed(running)
+    w[r].storeRelease(sequence + 2)
+}
+
+// ---- ready lists, under the core's lock ----
+
+func link(_ l: inout Ready, _ where_: Int, _ t: Thread, _ p: Int, front: Bool) {
+    let b = t.at()
+    b[0].queuedPriority.set(p.to[UInt32]())
+    b[0].next.set(0)
+    b[0].prev.set(0)
+    let me = t.index + 1
+    if l.head[p] == 0 {
+        l.head[p] = me
+        l.tail[p] = me
+    } else if front {
+        b[0].next.set(l.head[p])
+        thread.POOL.at(l.head[p] - 1)[0].prev.set(me)
+        l.head[p] = me
+    } else {
+        b[0].prev.set(l.tail[p])
+        thread.POOL.at(l.tail[p] - 1)[0].next.set(me)
+        l.tail[p] = me
+    }
+    l.bits[p / 64] |= 1 << (p % 64)
+    _ = CORES[where_].count.fetchAdd(1, order: .seqCst)
+}
+
+func unlink(_ l: inout Ready, _ where_: Int, _ t: Thread) {
+    let b = t.at()
+    let p = b[0].queuedPriority.get().to[Int]()
+    let next = b[0].next.get()
+    let prev = b[0].prev.get()
+    if prev != 0 { thread.POOL.at(prev - 1)[0].next.set(next) } else { l.head[p] = next }
+    if next != 0 { thread.POOL.at(next - 1)[0].prev.set(prev) } else { l.tail[p] = prev }
+    if l.head[p] == 0 { l.bits[p / 64] &= ~(1 << (p % 64)) }
+    _ = CORES[where_].count.fetchSub(1, order: .seqCst)
+    b[0].queued.storeStrong(0)
+}
+
+/// Where a thread goes: its last core if that is idle, else an idle one, else the least
+/// loaded.
+func place(_ t: Thread) -> Int {
+    let last = t.at()[0].core.get().to[Int]()
+    if last != 0 && last <= cores() {
+        if CORES[last - 1].busy.loadStrong() == 0 && CORES[last - 1].count.loadStrong() == 0 { return last - 1 }
+    }
+    var best = machine.core()
+    var load = UInt64.max
+    for i in 0..<cores() {
+        let n = CORES[i].count.loadStrong() + CORES[i].busy.loadStrong()
+        if n < load {
+            load = n
+            best = i
+        }
+    }
+    best
+}
+
+/// A thread waits on a busy core: one idle core is woken to take it.
+func kickIdle(except where_: Int) {
+    for i in 0..<cores() {
+        if i != where_ && i != machine.core() && CORES[i].busy.loadStrong() == 0 {
+            machine.kick(i)
+            return
+        }
+    }
+}
+
+enum Queued { case killed; case queued(kick: Bool, waits: Bool) }
+
+/// Puts a ready thread on a core's list. Ends it instead if it has been killed.
+func enqueue(_ t: Thread, _ where_: Int, front: Bool, _ k: inout lock.Held[0]) {
+    let c = Span.of(CORES[where_])
+    let b = t.at()
+    let done: Queued = c[0].ready.hold(&k, { l, _ =>
+        b[0].queued.storeStrong(where_.to[UInt64]() + 1)
+        let p = b[0].priority.loadStrong()
+        link(&l, where_, t, p.to[Int](), front: front)
+        // After `queued` is stored: a killer that missed it there is seen here.
+        if b[0].kill.isSet() {
+            unlink(&l, where_, t)
+            t.set(.exited)
+            return .killed
+        }
+        let busy = c[0].busy.loadStrong() != 0
+        // It waits behind the running thread, or behind one that was already there.
+        return .queued(kick: !busy || p > c[0].running.loadStrong(), waits: busy || c[0].count.loadStrong() > 1)
+    })
+    match done {
+        case .killed: t.finish(&k)
+        case .queued(let kick, let waits): {
+            if kick && where_ != machine.core() { machine.kick(where_) }
+            if waits { kickIdle(except: where_) }
+        }
+    }
+}
+
+/// Takes a thread that waits on a list, for its killer. `false`: it is being queued or
+/// picked, and whoever does that reads the mark.
+public func takeReady(_ t: Thread, _ k: inout lock.Held[0]) -> Bool {
+    let at = t.at()[0].queued.loadStrong()
+    if at == 0 { return false }
+    let where_ = at.to[Int]() - 1
+    CORES[where_].ready.hold(&k, { l, _ =>
+        if t.at()[0].queued.loadStrong() != at || !t.move(.ready, .exited) { return false }
+        unlink(&l, where_, t)
+        true
+    })
+}
+
+/// Its priority has changed.
+public func requeue(_ t: Thread, _ k: inout lock.Held[0]) {
+    let b = t.at()
+    let at = b[0].queued.loadStrong()
+    if at == 0 {
+        if t.state() == .running { kick(t) }
+        return
+    }
+    let where_ = at.to[Int]() - 1
+    let kicks = CORES[where_].ready.hold(&k, { l, _ =>
+        let p = b[0].priority.loadStrong()
+        if b[0].queued.loadStrong() != at || p == b[0].queuedPriority.get().to[UInt64]() { return false }
+        unlink(&l, where_, t)
+        b[0].queued.storeStrong(at)
+        link(&l, where_, t, p.to[Int](), front: false)
+        p > CORES[where_].running.loadStrong()
+    })
+    if kicks { machine.kick(where_) }
+}
+
+/// A thread that has been woken. If its core has not left it yet, that core queues it.
+public func makeReady(_ t: Thread, _ k: inout lock.Held[0]) {
+    if !t.at()[0].onCore.makeReady() { return }
+    t.set(.ready)
+    enqueue(t, place(t), front: false, &k)
+}
+
+/// `false` if it was not in the created state.
+public func start(_ t: Thread, _ k: inout lock.Held[0]) -> Bool {
+    if !t.move(.created, .ready) { return false }
+    enqueue(t, place(t), front: false, &k)
+    true
+}
+
+// ---- deadlines: a leftist heap with links upward, under the core's lock ----
+
+func heapAt(_ link: UInt32) -> Span[thread.Body] { thread.POOL.at(link - 1) }
+func rankOf(_ link: UInt32) -> UInt32 { if link == 0 { 0 } else { heapAt(link)[0].heapRank.get() } }
+
+/// Puts the child with the longer right spine on the left. `true` if the rank changed.
+func settle(_ h: UInt32) -> Bool {
+    let n = heapAt(h)
+    let left = n[0].heapLeft.get()
+    let right = n[0].heapRight.get()
+    if rankOf(left) < rankOf(right) {
+        n[0].heapLeft.set(right)
+        n[0].heapRight.set(left)
+    }
+    let rank = rankOf(n[0].heapRight.get()) + 1
+    if rank == n[0].heapRank.get() { return false }
+    n[0].heapRank.set(rank)
+    true
+}
+
+/// Goes down the right spines only, which are no longer than the logarithm of the size.
+func meld(_ a: UInt32, _ b: UInt32) -> UInt32 {
+    if a == 0 { return b }
+    if b == 0 { return a }
+    let (first, second) = if heapAt(b)[0].wakeAt.get() < heapAt(a)[0].wakeAt.get() { (b, a) } else { (a, b) }
+    let right = meld(heapAt(first)[0].heapRight.get(), second)
+    heapAt(first)[0].heapRight.set(right)
+    heapAt(right)[0].heapUp.set(first)
+    _ = settle(first)
+    first
+}
+
+/// Takes a thread out from wherever it is: its children take its place, and ranks are put
+/// right above it for as long as they change. No recursion over the heap's depth, which
+/// may be all of its threads.
+func heapRemove(_ root: inout UInt32, _ t: Thread) {
+    let b = t.at()
+    let up = b[0].heapUp.get()
+    let rest = meld(b[0].heapLeft.get(), b[0].heapRight.get())
+    if rest != 0 { heapAt(rest)[0].heapUp.set(up) }
+    b[0].inHeap.set(false)
+    if up == 0 {
+        root = rest
+        return
+    }
+    let p = heapAt(up)
+    if p[0].heapLeft.get() == t.index + 1 { p[0].heapLeft.set(rest) } else { p[0].heapRight.set(rest) }
+    var at = up
+    while at != 0 && settle(at) { at = heapAt(at)[0].heapUp.get() }
+}
+
+/// Whoever takes a thread out of the heap owns its move out of throttled.
+public func takeFromHeap(_ t: Thread, _ k: inout lock.Held[0]) -> Bool {
+    CORES[t.at()[0].heapCore.get().to[Int]()].heap.hold(&k, { root, _ =>
+        if !t.at()[0].inHeap.get() { return false }
+        heapRemove(&root, t)
+        true
+    })
+}
+
+/// The thread waits for its refill in this core's heap. It may still be this core's, and
+/// leaves through `onCore`.
+func throttle(_ where_: Int, _ t: Thread, _ wake: UInt64, _ k: inout lock.Held[0]) {
+    let b = t.at()
+    t.set(.throttled)
+    CORES[where_].heap.hold(&k, { root, _ =>
+        b[0].wakeAt.set(wake)
+        b[0].heapCore.set(where_.to[UInt32]())
+        b[0].heapLeft.set(0)
+        b[0].heapRight.set(0)
+        b[0].heapRank.set(1)
+        b[0].inHeap.set(true)
+        root = meld(root, t.index + 1)
+        heapAt(root)[0].heapUp.set(0)
+    })
+    // After the state: a kill that found it in no heap is seen here. This core holds the
+    // thread, so the mark makes it wanted, and it ends where it is queued.
+    if b[0].kill.isSet() && takeFromHeap(t, &k) { _ = b[0].onCore.makeReady() }
+}
+
+/// The timer fired.
+public func timer(_ k: inout lock.Held[0]) {
+    let c = here()
+    let now = machine.now()
+    for _ in 0..<WAKE_BATCH {
+        let due: Thread? = c[0].heap.hold(&k, { root, _ =>
+            if root == 0 || heapAt(root)[0].wakeAt.get() > now { return nil }
+            let t = Thread(index: root - 1)
+            heapRemove(&root, t)
+            t
+        })
+        if let t = due { makeReady(t, &k) } else { return }
+    }
+}
+
+// ---- the way out ----
+
+/// The current thread gives up the rest of its slice.
+public func giveWay() { here()[0].yields.set(true) }
+
+/// The current thread leaves for good.
+public func exit(_ code: UInt64) {
+    if let t = current() {
+        t.at()[0].exitCode.set(code)
+        t.at()[0].exiting.set(true)
+    }
+}
+
+func charge(_ t: Thread, _ ran: UInt64, _ now: UInt64, _ k: inout lock.Held[0]) -> context.Credit {
+    let credit = t.withContext(&k, { c, s => c.charge(&s, ran, now) })
+    credit ?? context.Credit(left: NEVER, wake: NEVER, quantum: NEVER)
+}
+
+struct Leaving {
+    /// It was outranked, and keeps its turn.
+    let front: Bool
+    let throttled: Bool
+    let wake: UInt64
+}
+
+/// Lets go of the current thread, after this core's last write to it.
+func release(_ t: Thread, _ now: UInt64, _ why: Leaving, _ k: inout lock.Held[0]) {
+    let where_ = machine.core()
+    let c = here()
+    let b = t.at()
+    c[0].current.set(0)
+    c[0].running.storeStrong(0)
+    b[0].cpu.stop(now)
+    // Once it is elsewhere, another core may end its domain: its space first (M01-3 §4.5).
+    machine.leaveSpace()
+    machine.saveVectors(Span.of(b[0].vectors))
+    let ends = b[0].exiting.get() || b[0].kill.isSet()
+    if why.throttled && !ends { throttle(where_, t, why.wake, &k) }
+    let wanted = b[0].onCore.leave()
+    if ends { t.finish(&k) } else if !why.throttled || wanted {
+        // Preempted or yielding; or refilled before we left it.
+        t.set(.ready)
+        enqueue(t, where_, front: why.front, &k)
+    }
+    t.name().unpin()
+}
+
+func pop(_ where_: Int, last: Bool, _ k: inout lock.Held[0]) -> Thread? {
+    CORES[where_].ready.hold(&k, { l, _ =>
+        let p = if let found = l.top() { found } else { return nil }
+        let t = Thread(index: (if last { l.tail[p] } else { l.head[p] }) - 1)
+        unlink(&l, where_, t)
+        if !t.move(.ready, .running) { panic("sched: a queued thread that is not ready") }
+        // It holds itself until it ends, so it has not ended.
+        _ = t.name().pinAlive().keep()
+        t
+    })
+}
+
+/// An idle core takes the thread that was queued last from the busiest one.
+func steal(_ k: inout lock.Held[0]) -> Thread? {
+    var most: UInt64 = 0
+    var from = 0
+    for i in 0..<cores() {
+        let n = CORES[i].count.loadStrong()
+        if i != machine.core() && n > most {
+            most = n
+            from = i
+        }
+    }
+    if most == 0 { nil } else { pop(from, last: true, &k) }
+}
+
+func pick(_ now: UInt64, _ k: inout lock.Held[0]) -> (Thread, context.Credit)? {
+    let where_ = machine.core()
+    while true {
+        let found = if let mine = pop(where_, last: false, &k) { mine } else {
+            if let other = steal(&k) { other } else { return nil }
+        }
+        let b = found.at()
+        b[0].core.set(where_.to[UInt32]() + 1)
+        b[0].onCore.enter()
+        // After ready became running: a killer that found it on no list.
+        let killed = b[0].kill.isSet()
+        if !killed {
+            let credit = charge(found, 0, now, &k)
+            if credit.left != 0 { return (found, credit) }
+            throttle(where_, found, credit.wake, &k)
+        }
+        let wanted = b[0].onCore.leave()
+        if killed { found.finish(&k) } else if wanted {
+            found.set(.ready)
+            enqueue(found, where_, front: false, &k)
+        }
+        found.name().unpin()
+    }
+}
+
+func arm(_ now: UInt64, _ left: UInt64, _ k: inout lock.Held[0]) {
+    let c = here()
+    var at = NEVER
+    if c[0].current.get() != 0 {
+        at = now + LOOK_NS
+        let slice = c[0].slice.get()
+        if slice != NEVER { at = at.min(now + slice) }
+        if left != NEVER { at = at.min(now + left) }
+    }
+    // An absolute time: a thread that keeps calling in does not put it off.
+    if c[0].hasWork.get() { at = at.min(c[0].workDue.get().max(now)) }
+    if c[0].tick.get() != 0 { at = at.min(now + c[0].tick.get()) }
+    let first = c[0].heap.hold(&k, { root, _ => if root == 0 { NEVER } else { heapAt(root)[0].wakeAt.get() } })
+    machine.setTimer(at.min(first))
+}
+
+/// The way out of the kernel: charges the current thread, ends or queues it if it must
+/// go, and gives the thread to enter, with its space loaded; or none, to idle.
+public func next(_ k: inout lock.Held[0]) -> Thread? {
+    let c = here()
+    let now = machine.now()
+    // Queued notifications, and a step of reclaim when one is due.
+    let due = now >= c[0].workDue.get()
+    if due { c[0].workDue.set(now + WORK_NS) }
+    c[0].hasWork.set(object.work(steps: 8, reclaims: if due { 1 } else { 0 }, &k))
+
+    if let t = current() {
+        let b = t.at()
+        let ran = now - c[0].chargedAt.get()
+        c[0].chargedAt.set(now)
+        _ = t.domain().at()[0].cpu.add(ran)
+        let credit = charge(t, ran, now, &k)
+        let slice = c[0].slice.get()
+        if slice != NEVER {
+            c[0].slice.set(if credit.quantum == NEVER { NEVER } else { slice - ran.min(slice) })
+        }
+        let yields = c[0].yields.get()
+        c[0].yields.set(false)
+        let spent = yields || c[0].slice.get() == 0
+        let throttled = credit.left == 0
+        let mine = b[0].priority.loadStrong()
+        let outranked = c[0].ready.hold(&k, { l, _ =>
+            if let p = l.top() { p.to[UInt64]() > mine } else { false }
+        })
+        let ends = b[0].exiting.get() || b[0].kill.isSet()
+        if !ends && !spent && !throttled && !outranked {
+            c[0].running.storeStrong(mine)
+            arm(now, credit.left, &k)
+            return t
+        }
+        release(t, now, Leaving(front: outranked && !spent, throttled: throttled, wake: credit.wake), &k)
+    }
+
+    // Idle before it looks: whoever queues a thread that it misses sees that, and kicks.
+    c[0].busy.storeStrong(0)
+    let picked = pick(now, &k)
+    c[0].yields.set(false)
+    report(machine.core(), picked != nil)
+    var left = NEVER
+    var chosen: Thread? = nil
+    if let (t, credit) = picked {
+        let b = t.at()
+        c[0].current.set(t.index + 1)
+        c[0].busy.storeStrong(1)
+        c[0].chargedAt.set(now)
+        c[0].slice.set(credit.quantum)
+        c[0].running.storeStrong(b[0].priority.loadStrong())
+        b[0].cpu.start(now)
+        machine.enterSpace(t.domain().space().tag(), &k)
+        machine.loadVectors(Span.of(b[0].vectors))
+        machine.loadTls(b[0].tls.get())
+        left = credit.left
+        chosen = t
+        trace.event(.switched, b[0].id.get(), b[0].id.get(), 0)
+    } else { trace.event(.switched, 0, 0, 0) }
+    // Threads that ended may have queued work.
+    c[0].hasWork.set(object.work(steps: 8, reclaims: 0, &k))
+    arm(now, left, &k)
+    chosen
+}
+
+/// The top of a core's heap, or 0 (tests).
+public func heapOf(_ core: Int, _ k: inout lock.Held[0]) -> UInt32 { CORES[core].heap.hold(&k, { root, _ => root }) }
+
+/// Forgets every core (tests).
+public func reset(_ cores: Int, _ k: inout lock.Held[0]) {
+    COUNT.store(cores.to[UInt32](), order: .release)
+    for i in 0..<abi.CORES_MAX {
+        let c = Span.of(CORES[i])
+        c[0].ready.hold(&k, { l, _ =>
+            l.head = [0; abi.PRIORITIES]
+            l.tail = [0; abi.PRIORITIES]
+            l.bits = [0; SETS]
+        })
+        c[0].heap.hold(&k, { root, _ => root = 0 })
+        c[0].count.storeStrong(0)
+        c[0].running.storeStrong(0)
+        c[0].busy.storeStrong(0)
+        c[0].current.set(0)
+        c[0].workDue.set(0)
+        c[0].hasWork.set(false)
+        c[0].tick.set(0)
+    }
+}

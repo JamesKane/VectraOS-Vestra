@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The kernel's protocols in every order that matters (M01-2 §7, M01-4 §7). Each model
+// has mutations, which must be caught: a checker that cannot fail shows nothing.
+module tests.protocols
+
+import kernel.protocols
+import tests.checker
+import tests.harness
+
+public func all(_ r: inout harness.Runner) {
+    r.run("model.lifetime", { => lifetimes() })
+    r.run("model.domain", { => domains() })
+    r.run("model.cpu-time", { => times() })
+    r.run("model.waits", { => waits() })
+    r.run("model.kill", { => kills() })
+}
+
+typealias Cell = checker.Cell
+
+func passes[M: checker.Model & Trivial](_ m: M, _ what: StrConst) {
+    let o = checker.explore(m)
+    harness.check(o.failure == nil, what)
+    harness.check(o.executions > 10, "a model with more than one order")
+    if let f = o.failure { harness.check(false, f) }
+}
+
+func fails[M: checker.Model & Trivial](_ m: M, _ what: StrConst) {
+    harness.check(checker.explore(m).failure != nil, what)
+}
+
+/// Something that is counted beside the protocol, and is no step of it.
+func add(_ word: Int, _ n: Int) -> UInt64 {
+    let c = Cell.at(word)
+    c.set(c.get() &+ n.toWrapping[UInt64]())
+    c.get()
+}
+func note(_ word: Int) -> Bool { Cell.at(word).get() != 0 }
+
+func lock(_ word: Int) using Suspend {
+    while Cell.at(word).exchangeAcqRel(1) != 0 { checker.yield() }
+}
+/// Strong, so that the checker cannot hold it in a buffer while another thread spins.
+func unlock(_ word: Int) using Suspend { Cell.at(word).storeStrong(0) }
+
+// ---- one object: ended once, never reused while pinned or referenced ----
+
+const DEAD: UInt64 = 1 << 31
+const QUEUED: Int = 2
+const FREED: Int = 3
+const USERS: Int = 4
+const DESTROYED: Int = 5
+
+enum Role { case closer; case borrower; case destroyer; case destructor }
+derive(Eq) for Role
+
+struct Lifetime {
+    let roles: [4]Role
+    /// Mutations: a hold that does not look, and an end that takes no pin.
+    let blindHold: Bool
+    let bareEnd: Bool
+
+    func life() -> protocols.Life[Cell] { protocols.Life[Cell].over(state: Cell.at(0), refs: Cell.at(1)) }
+
+    func unpin() using Suspend {
+        if self.life().unpin() {
+            checker.require(!note(USERS), "freed while it is used")
+            _ = add(FREED, 1)
+        }
+    }
+
+    func end() using Suspend {
+        if self.bareEnd {
+            var s = Cell.at(0).loadRelaxed()
+            while true {
+                if s & DEAD != 0 { return }
+                let (won, seen) = Cell.at(0).replaceAcqRel(s, s | DEAD)
+                if won { break }
+                s = seen
+            }
+        } else if !self.life().end() { return }
+        Cell.at(QUEUED).storeRelease(1)
+    }
+
+    func drop() using Suspend {
+        if !self.life().drop() { return }
+        self.end()
+        self.unpin()
+    }
+
+    func borrow() using Suspend {
+        if !self.life().pin(1) { return }
+        _ = add(USERS, 1)
+        checker.require(!note(FREED), "pinned when it was free")
+        var held = true
+        if self.blindHold { _ = Cell.at(1).addRelaxed(1) } else { held = self.life().hold() }
+        _ = add(USERS, -1)
+        self.unpin()
+        if held {
+            checker.require(!note(FREED), "a ref keeps the slot")
+            self.drop()
+        }
+    }
+
+    func destroy() using Suspend {
+        for _ in 0..<40 {
+            if Cell.at(QUEUED).loadAcquire() == 0 {
+                checker.yield()
+                continue
+            }
+            checker.require(!note(FREED), "destroyed when it was free")
+            _ = add(DESTROYED, 1)
+            if !self.bareEnd { self.unpin() }
+            return
+        }
+    }
+}
+
+extension Lifetime: checker.Model {
+    func threads() -> Int { 4 }
+    func buffers() -> Bool { false }
+    func preemptions() -> Int { 3 }
+    func setup() {
+        Cell.at(0).set(1 << 32 | 1)
+        Cell.at(1).set(1)
+    }
+    func thread(_ i: Int) using Suspend {
+        match self.roles[i] {
+            case .closer: self.drop()
+            case .borrower: self.borrow()
+            case .destroyer: if self.life().pin(1) {
+                self.end()
+                self.unpin()
+            }
+            case .destructor: self.destroy()
+        }
+    }
+    func done() {
+        checker.require(Cell.at(DESTROYED).get() == 1, "destroyed once")
+        checker.require(Cell.at(FREED).get() == 1, "freed once")
+    }
+}
+
+func lifetimes() {
+    let all: [4]Role = [.closer, .borrower, .destroyer, .destructor]
+    let two: [4]Role = [.closer, .borrower, .borrower, .destructor]
+    passes(Lifetime(roles: all, blindHold: false, bareEnd: false), "lifetime")
+    passes(Lifetime(roles: two, blindHold: false, bareEnd: false), "lifetime, two borrowers")
+    fails(Lifetime(roles: two, blindHold: true, bareEnd: false), "a hold that does not look is caught")
+    fails(Lifetime(roles: all, blindHold: false, bareEnd: true), "an end without a pin is caught")
+}
+
+// ---- a domain: its job is queued at one place at a time, and it reaps once, after the
+// last thread ----
+
+const ALIVE: Int = 3
+const REAPS: Int = 4
+
+struct Reaping {
+    let secondKiller: Bool
+    /// A mutation: the job comes off its queue after the step that may queue it.
+    let latePop: Bool
+
+    func state() -> protocols.DomainState[Cell] { protocols.DomainState[Cell].over(Cell.at(0)) }
+    func push() using Suspend {
+        let was = Cell.at(QUEUED).addAcqRel(1)
+        checker.require(was == 0, "queued twice")
+    }
+    func pop() using Suspend { _ = Cell.at(QUEUED).addAcqRel(UInt64.max) }
+    func leave() using Suspend {
+        _ = add(ALIVE, -1)
+        if self.state().countOut() != .nothing { self.push() }
+    }
+    func kill() using Suspend { if self.state().kill() { self.push() } }
+
+    func job() using Suspend {
+        for _ in 0..<40 {
+            if note(REAPS) { return }
+            if Cell.at(QUEUED).loadAcquire() == 0 {
+                checker.yield()
+                continue
+            }
+            if self.state().phase() == .walking {
+                if !self.latePop { self.pop() }
+                let on = self.state().walked()
+                if self.latePop { self.pop() }
+                if on { self.push() }
+            } else {
+                checker.require(self.state().phase() == .reaping, "the job in a wrong phase")
+                checker.require(!note(ALIVE), "reaped with a thread alive")
+                self.pop()
+                _ = add(REAPS, 1)
+            }
+        }
+    }
+}
+
+extension Reaping: checker.Model {
+    func threads() -> Int { 4 }
+    func buffers() -> Bool { false }
+    func preemptions() -> Int { 3 }
+    func setup() {
+        Cell.at(0).set(1) // live, one thread
+        Cell.at(ALIVE).set(1)
+    }
+    func thread(_ i: Int) using Suspend {
+        match i {
+            case 0: self.job()
+            case 1: self.leave()
+            case 2: self.kill()
+            case _: if self.secondKiller { self.kill() } else if self.state().countIn() {
+                _ = add(ALIVE, 1)
+                self.leave()
+            }
+        }
+    }
+    func done() { checker.require(Cell.at(REAPS).get() <= 1, "reaped twice") }
+}
+
+func domains() {
+    passes(Reaping(secondKiller: false, latePop: false), "domain reap")
+    passes(Reaping(secondKiller: true, latePop: false), "domain reap, two killers")
+    fails(Reaping(secondKiller: false, latePop: true), "a job that is popped late is caught")
+}
+
+// ---- CPU time: a reader beside the core that stops the clock ----
+
+struct Time { let unheld: Bool }
+
+extension Time: checker.Model {
+    func threads() -> Int { 2 }
+    func buffers() -> Bool { false }
+    func preemptions() -> Int { 3 }
+    func setup() {
+        Cell.at(2).set(2)
+        Cell.at(0).set((0 &- 1) | 1 << 63) // started at 1
+    }
+    func thread(_ i: Int) using Suspend {
+        let t = protocols.CpuTime[Cell].over(word: Cell.at(0), seen: Cell.at(1))
+        if i == 0 {
+            t.stop(Cell.at(2).addRelaxed(1))
+            return
+        }
+        let first = t.read({ => Cell.at(2).addRelaxed(1) })
+        // The mutation forgets what was given out.
+        if self.unheld { Cell.at(1).storeStrong(0) }
+        checker.require(t.read({ => Cell.at(2).addRelaxed(1) }) >= first, "time goes back")
+    }
+    func done() {}
+}
+
+func times() {
+    passes(Time(unheld: false), "cpu time")
+    fails(Time(unheld: true), "a reading that is not held is caught")
+}
+
+// ---- one thread that blocks, and those that would wake it ----
+
+const WORD: Int = 0
+const SOURCE: Int = 1
+const DEADLINE: Int = 2
+const ONCORE: Int = 3
+const KILL: Int = 4
+const CANCEL: Int = 5
+const LEFT: Int = 6
+// Under the source's and the deadline's locks.
+const LINKED: Int = 10
+const SIGNALED: Int = 11
+const HEAP: Int = 12
+const WOKEN: Int = 13
+const ENQUEUED: Int = 14
+
+enum Waker { case event; case timer; case cancel; case kill }
+derive(Eq) for Waker
+
+/// Mutations of the blocking side.
+enum Fault { case none; case armedFirst; case checkedFirst; case enqueuedEarly }
+derive(Eq) for Fault
+
+struct Block {
+    let first: Waker
+    let second: Waker?
+    let timed: Bool
+    let cancellable: Bool
+    let fault: Fault
+
+    func wait() -> protocols.Wait[Cell] { protocols.Wait[Cell].over(Cell.at(WORD)) }
+    func onCore() -> protocols.OnCore[Cell] { protocols.OnCore[Cell].over(Cell.at(ONCORE)) }
+
+    func enqueue() using Suspend {
+        let left = Cell.at(LEFT).loadRelaxed()
+        checker.require(left == 1, "enqueued while its core holds it")
+        _ = add(ENQUEUED, 1)
+    }
+
+    /// The winner's duties. `held`: it has the source's lock.
+    func finish(held: Bool) using Suspend {
+        _ = add(WOKEN, 1)
+        if note(HEAP) {
+            lock(DEADLINE)
+            Cell.at(HEAP).set(0)
+            unlock(DEADLINE)
+        }
+        if note(LINKED) {
+            if !held { lock(SOURCE) }
+            Cell.at(LINKED).set(0)
+            if !held { unlock(SOURCE) }
+        }
+        let mine = self.onCore().makeReady()
+        if mine || self.fault == .enqueuedEarly { self.enqueue() }
+    }
+
+    func arm() using Suspend -> UInt64 {
+        self.wait().arm(cancellable: self.cancellable)
+    }
+
+    func block() using Suspend {
+        Cell.at(LEFT).storeRelaxed(0)
+        self.onCore().enter()
+        lock(SOURCE)
+        if note(SIGNALED) {
+            // What it waits for has happened: it has its answer.
+            Cell.at(SIGNALED).set(0)
+            unlock(SOURCE)
+            _ = add(WOKEN, 1)
+            _ = add(ENQUEUED, 1)
+            return
+        }
+        let before = self.fault == .checkedFirst && Cell.at(KILL).loadStrong() != 0
+        var armed: UInt64 = 0
+        if self.fault == .armedFirst { armed = self.arm() }
+        Cell.at(LINKED).set(1)
+        if self.timed {
+            lock(DEADLINE)
+            Cell.at(HEAP).set(1)
+            unlock(DEADLINE)
+        }
+        if self.fault != .armedFirst { armed = self.arm() }
+        unlock(SOURCE)
+        let killed = if self.fault == .checkedFirst { before } else { Cell.at(KILL).loadStrong() != 0 }
+        let canceled = self.cancellable && Cell.at(CANCEL).loadStrong() != 0
+        if killed || canceled {
+            if self.wait().claim(armed, if killed { .killed } else { .canceled }) { self.finish(held: false) }
+        }
+        Cell.at(LEFT).storeRelaxed(1)
+        if self.onCore().leave() && self.fault != .enqueuedEarly { self.enqueue() }
+    }
+
+    func wake(_ w: Waker) using Suspend {
+        match w {
+            case .event: {
+                lock(SOURCE)
+                if note(LINKED) {
+                    if self.wait().claim(self.wait().peek(), .event) { self.finish(held: true) }
+                } else { Cell.at(SIGNALED).set(1) }
+                unlock(SOURCE)
+            }
+            case .timer: {
+                lock(DEADLINE)
+                let won = note(HEAP) && self.wait().claim(self.wait().peek(), .timeout)
+                unlock(DEADLINE)
+                if won { self.finish(held: false) }
+            }
+            case .cancel: {
+                Cell.at(CANCEL).storeStrong(1)
+                if self.wait().claimMarked(Cell.at(CANCEL), .canceled) { self.finish(held: false) }
+            }
+            case .kill: {
+                Cell.at(KILL).storeStrong(1)
+                if self.wait().claimMarked(Cell.at(KILL), .killed) { self.finish(held: false) }
+            }
+        }
+    }
+}
+
+extension Block: checker.Model {
+    func threads() -> Int { if self.second == nil { 2 } else { 3 } }
+    func buffers() -> Bool { true }
+    func preemptions() -> Int { 2 }
+    func setup() { Cell.at(ONCORE).set(1) }
+    func thread(_ i: Int) using Suspend {
+        match i {
+            case 0: self.block()
+            case 1: self.wake(self.first)
+            case _: self.wake(self.second!)
+        }
+    }
+    func done() {
+        checker.require(Cell.at(WOKEN).get() == 1, "woken once")
+        checker.require(Cell.at(ENQUEUED).get() == 1, "made ready once")
+        checker.require(!note(LINKED) && !note(HEAP), "on no queue any more")
+    }
+}
+
+func race(_ a: Waker, _ b: Waker?, timed: Bool, cancellable: Bool, _ fault: Fault) -> Block {
+    Block(first: a, second: b, timed: timed, cancellable: cancellable, fault: fault)
+}
+
+// Two waits in a row: a wake that was meant for the first must not hit the second.
+struct Stale { let sameSerial: Bool }
+
+extension Stale: checker.Model {
+    func threads() -> Int { 2 }
+    func buffers() -> Bool { false }
+    func preemptions() -> Int { 4 }
+    func setup() {}
+    func thread(_ i: Int) using Suspend {
+        let w = protocols.Wait[Cell].over(Cell.at(WORD))
+        if i == 1 {
+            // It has seen a wait, and how many there had been.
+            let seen = w.peek()
+            let waits = Cell.at(LINKED).get()
+            if w.claim(seen, .canceled) {
+                checker.require(Cell.at(LINKED).get() == waits, "a wake for an earlier wait")
+            }
+            return
+        }
+        for _ in 0..<2 {
+            if self.sameSerial { Cell.at(WORD).storeStrong(0) }
+            let armed = w.arm(cancellable: true)
+            _ = add(LINKED, 1)
+            _ = w.claim(armed, .event)
+        }
+    }
+    func done() {}
+}
+
+func waits() {
+    passes(race(.event, nil, timed: false, cancellable: false, .none), "block against event")
+    passes(race(.timer, .event, timed: true, cancellable: false, .none), "block against timer and event")
+    passes(race(.cancel, .event, timed: false, cancellable: true, .none), "block against cancel and event")
+    passes(race(.kill, .event, timed: false, cancellable: false, .none), "block against kill and event")
+    passes(race(.kill, .timer, timed: true, cancellable: false, .none), "block against kill and timer")
+    fails(race(.kill, .event, timed: true, cancellable: false, .armedFirst), "a wait armed too early is caught")
+    fails(race(.kill, nil, timed: false, cancellable: false, .checkedFirst), "a mark read too early is caught")
+    fails(race(.event, nil, timed: false, cancellable: false, .enqueuedEarly), "a thread still held is caught")
+    passes(Stale(sameSerial: false), "two waits in a row")
+    fails(Stale(sameSerial: true), "a serial number that is used twice is caught")
+}
+
+// ---- kill against the scheduler's moves ----
+
+const STATE: Int = 0
+const LISTED: Int = 1
+const RUNLOCK: Int = 2
+const FINISHED: Int = 8
+const KICKED: Int = 9
+
+const CREATED: UInt64 = 0
+const READY: UInt64 = 1
+const RUNNING: UInt64 = 2
+const THROTTLED: UInt64 = 4
+const EXITED: UInt64 = 5
+
+struct Kill {
+    let from: UInt64
+    /// A mutation: whoever moves the thread does not read the mark.
+    let unread: Bool
+
+    func mark() -> protocols.KillMark[Cell] { protocols.KillMark[Cell].over(Cell.at(KILL)) }
+    func marked() using Suspend -> Bool { !self.unread && self.mark().isSet() }
+    func end() using Suspend {
+        Cell.at(STATE).storeStrong(EXITED)
+        _ = add(FINISHED, 1)
+    }
+    func move(_ from: UInt64, _ to: UInt64) using Suspend -> Bool {
+        let (won, _) = Cell.at(STATE).replaceStrong(from, to)
+        won
+    }
+
+    func start() using Suspend {
+        if !self.move(CREATED, READY) { return }
+        lock(RUNLOCK)
+        Cell.at(LISTED).storeStrong(1)
+        if self.marked() {
+            Cell.at(LISTED).storeRelaxed(0)
+            self.end()
+        }
+        unlock(RUNLOCK)
+    }
+
+    func pick() using Suspend {
+        lock(RUNLOCK)
+        var got = false
+        if Cell.at(LISTED).loadRelaxed() == 1 {
+            Cell.at(LISTED).storeStrong(0)
+            got = self.move(READY, RUNNING)
+        }
+        unlock(RUNLOCK)
+        if got && self.marked() { self.end() }
+    }
+
+    func takeFromHeap() using Suspend {
+        lock(DEADLINE)
+        let took = note(HEAP)
+        Cell.at(HEAP).set(0)
+        unlock(DEADLINE)
+        if took { self.end() }
+    }
+
+    func throttle() using Suspend {
+        Cell.at(STATE).storeStrong(THROTTLED)
+        lock(DEADLINE)
+        Cell.at(HEAP).set(1)
+        unlock(DEADLINE)
+        if self.marked() { self.takeFromHeap() }
+    }
+
+    func kill() using Suspend {
+        match self.mark().set(then: Cell.at(STATE)) {
+            case 0: if self.move(CREATED, EXITED) { _ = add(FINISHED, 1) }
+            case 1: {
+                // If it is on no list, whoever lists or picks it reads the mark.
+                if Cell.at(LISTED).loadStrong() == 0 { return }
+                lock(RUNLOCK)
+                if Cell.at(LISTED).loadRelaxed() == 1 && self.move(READY, EXITED) {
+                    Cell.at(LISTED).storeRelaxed(0)
+                    _ = add(FINISHED, 1)
+                }
+                unlock(RUNLOCK)
+            }
+            case 2: _ = add(KICKED, 1)
+            case 4: self.takeFromHeap()
+            case _: ()
+        }
+    }
+}
+
+extension Kill: checker.Model {
+    func threads() -> Int { if self.from == RUNNING { 2 } else { 3 } }
+    func buffers() -> Bool { true }
+    func preemptions() -> Int { 3 }
+    func setup() {
+        Cell.at(STATE).set(self.from)
+        Cell.at(LISTED).set(if self.from == READY { 1 } else { 0 })
+    }
+    func thread(_ i: Int) using Suspend {
+        if i == 0 {
+            self.kill()
+        } else if i == 2 {
+            self.pick()
+        } else if self.from == CREATED {
+            self.start()
+        } else if self.from == RUNNING {
+            self.throttle()
+        } else {
+            self.pick()
+        }
+    }
+    /// Ended once; or running, with its core told.
+    func done() {
+        let running = Cell.at(STATE).get() == RUNNING
+        checker.require(Cell.at(FINISHED).get() == (if running { 0 } else { 1 }), "ended once")
+        checker.require(!running || note(KICKED), "its core was told")
+    }
+}
+
+func kills() {
+    passes(Kill(from: CREATED, unread: false), "kill against start and pick")
+    passes(Kill(from: READY, unread: false), "kill against two cores that pick")
+    passes(Kill(from: RUNNING, unread: false), "kill against throttle")
+    fails(Kill(from: CREATED, unread: true), "a mark that is not read at the start is caught")
+    fails(Kill(from: RUNNING, unread: true), "nor when it is throttled")
+}

@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The ESP image, read back by a reader that shares nothing with the writer.
+module tests.disk
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.digest
+import disk
+import std.endian
+import std.heap
+import std.text
+import std.vec
+import tests.harness
+
+typealias Bytes = vec.Vec[UInt8, heap.Heap]
+const SECTOR: Int = 512
+
+public func all(_ r: inout harness.Runner) {
+    r.run("disk.read-back", { => readBack() })
+    r.run("disk.short-names", { => shortNames() })
+    r.run("disk.refused", { => refused() })
+}
+
+func zeroes() -> Bytes {
+    var b = Bytes.make(heap.Heap.make())
+    let part: [65536]UInt8 = [0; 65536]
+    for _ in 0..<disk.SIZE / 65536 { b.append(part.span()) }
+    b
+}
+func u16(_ b: Span[UInt8], _ at: Int) -> Int { endian.readU16LE(b, at: at)!.to[Int]() }
+func u32(_ b: Span[UInt8], _ at: Int) -> Int { endian.readU32LE(b, at: at)!.to[Int]() }
+
+/// The volume, as the boot sector describes it.
+nonescaping struct Volume {
+    let all: Span[UInt8] // the partition
+    let fat: Int // in bytes
+    let data: Int
+
+    static func open(_ image: Span[UInt8]) -> Volume {
+        let entry = image.slice(from: 2 * SECTOR, to: 2 * SECTOR + 128)!
+        let (from, last) = (u32(entry, 32), u32(entry, 40))
+        let all = image.slice(from: from * SECTOR, to: (last + 1) * SECTOR)!
+        let fat = u16(all, 14) * SECTOR
+        Volume(all: all, fat: fat, data: fat + all[16].to[Int]() * u32(all, 36) * SECTOR)
+    }
+    func next(_ cluster: Int) -> Int { u32(self.all, self.fat + 4 * cluster) & 0x0FFF_FFFF }
+    /// What a chain of clusters holds.
+    func chain(_ first: Int) -> Bytes {
+        var out = Bytes.make(heap.Heap.make())
+        var c = first
+        while c >= 2 && c < 0x0FFF_FFF8 {
+            let at = self.data + (c - 2) * SECTOR
+            out.append(self.all.slice(from: at, to: at + SECTOR)!)
+            c = self.next(c)
+        }
+        out
+    }
+    /// The first cluster and the size of a short name in a directory.
+    func find(_ directory: Int, _ name: Span[UInt8]) -> (Int, Int)? {
+        let d = self.chain(directory)
+        for i in 0..<d.count() / 32 {
+            let e = d.span().slice(from: i * 32, to: i * 32 + 32)!
+            if e[11] != 0x0F && text.startsWith(e, name) { return (u16(e, 20) << 16 | u16(e, 26), u32(e, 28)) }
+        }
+        nil
+    }
+    func countOf(_ directory: Int, _ name: Span[UInt8]) -> Int {
+        let d = self.chain(directory)
+        var n = 0
+        for i in 0..<d.count() / 32 {
+            let e = d.span().slice(from: i * 32, to: i * 32 + 32)!
+            if e[11] != 0x0F && text.startsWith(e, name) { n += 1 }
+        }
+        n
+    }
+}
+
+func readBack() {
+    var big = Bytes.make(heap.Heap.make())
+    for i in 0..<5000 { big.push((i % 251).to[UInt8]()) }
+    let files = [
+        disk.File(path: b"EFI/BOOT/BOOTAA64.EFI".span(), data: big.span()),
+        disk.File(path: b"vectra/record.0".span(), data: b"zero".span()),
+        disk.File(path: b"vectra/a/manifest".span(), data: b"".span()),
+    ]
+    var image = zeroes()
+    do { try disk.write(image.mutSpan(), files.span()) } catch { harness.check(false, "the files are taken") }
+    let head = image.span().slice(from: SECTOR, to: SECTOR + 92)!
+    harness.check(text.startsWith(head, b"EFI PART".span()), "a GPT")
+    let entries = image.span().slice(from: 2 * SECTOR, to: 2 * SECTOR + 128 * 128)!
+    harness.check(u32(head, 88) == digest.crc32(entries).to[Int](), "the checksum of the entries")
+    let v = Volume.open(image.span())
+    let (efi, _) = v.find(2, b"EFI        ".span())!
+    let (boot, _) = v.find(efi, b"BOOT       ".span())!
+    let (file, size) = v.find(boot, b"BOOTAA64EFI".span())!
+    harness.check(size == 5000, "the size")
+    harness.check(text.equal(v.chain(file).span().slice(from: 0, to: size)!, big.span()), "the contents")
+    let (vectra, _) = v.find(2, b"VECTRA~1   ".span())!
+    harness.check(v.find(vectra, b"RECORD~1".span()) != nil, "a name that has a long one too")
+}
+
+/// A name made up for one file must not be the name that a later one has (the C's
+/// writer gave both the same).
+func shortNames() {
+    let files = [
+        disk.File(path: b"manifest-of-a".span(), data: b"1".span()),
+        disk.File(path: b"MANIFE~1".span(), data: b"2".span()),
+        disk.File(path: b"manifest-of-b".span(), data: b"3".span()),
+    ]
+    var image = zeroes()
+    do { try disk.write(image.mutSpan(), files.span()) } catch { harness.check(false, "the files are taken") }
+    let v = Volume.open(image.span())
+    harness.check(v.countOf(2, b"MANIFE~1".span()) == 1, "each short name once")
+    let (own, _) = v.find(2, b"MANIFE~1".span())!
+    harness.check(v.chain(own).span()[0] == 50, "the name belongs to the file that has it")
+    harness.check(v.countOf(2, b"MANIFE~2".span()) == 1 && v.countOf(2, b"MANIFE~3".span()) == 1, "the others")
+}
+
+func refusal(_ files: Span[disk.File]) -> disk.Error? {
+    var image = zeroes()
+    do { try disk.write(image.mutSpan(), files) } catch let e { return e }
+    nil
+}
+func refused() {
+    let x = b"x".span()
+    let same = [disk.File(path: b"a/b".span(), data: x), disk.File(path: b"A/B".span(), data: x)]
+    harness.check(refusal(same.span()) == disk.Error.pathTwice, "one path twice")
+    let under = [disk.File(path: b"a".span(), data: x), disk.File(path: b"a/b".span(), data: x)]
+    harness.check(refusal(under.span()) == disk.Error.pathTwice, "a file as a directory")
+    for bad in [b"".span(), b"a//b".span(), b"a/".span(), b"a.".span(), b"a:b".span(), b"..".span()] {
+        let files = [disk.File(path: bad, data: x)]
+        harness.check(refusal(files.span()) == disk.Error.badName, "a bad name")
+    }
+    let large = zeroes()
+    let most = [disk.File(path: b"a".span(), data: large.span().slice(from: 0, to: disk.SIZE - 1)!)]
+    harness.check(refusal(most.span()) == disk.Error.doesNotFit, "a file that does not fit")
+}

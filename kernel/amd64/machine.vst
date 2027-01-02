@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// amd64: model-specific registers, the 16550, the local APIC and page tables.
+@when(cfg.arch == .x86_64 && cfg.os == .freestanding)
+module kernel.machine
+
+import base.abi
+import base.handoff
+import kernel.asid
+import kernel.console
+import kernel.field
+import kernel.lock
+
+typealias F32 = field.F32
+typealias F64 = field.F64
+
+// ---- instructions ----
+
+public struct msr {
+    public const APIC_BASE: UInt32 = 0x1B
+    public const EFER: UInt32 = 0xC000_0080
+    public const STAR: UInt32 = 0xC000_0081
+    public const LSTAR: UInt32 = 0xC000_0082
+    public const SFMASK: UInt32 = 0xC000_0084
+    public const FS_BASE: UInt32 = 0xC000_0100
+    public const GS_BASE: UInt32 = 0xC000_0101
+    public const KERNEL_GS_BASE: UInt32 = 0xC000_0102
+}
+public func readMsr(_ n: UInt32) -> UInt64 {
+    var low: UInt32
+    var high: UInt32
+    // Safety: every processor that gets here has the registers above.
+    with Asm { asm(in: ["ecx": n], out: ["eax": &low, "edx": &high]) { "rdmsr" } }
+    high.to[UInt64]() << 32 | low.to[UInt64]()
+}
+@nopanic public func writeMsr(_ n: UInt32, _ v: UInt64) {
+    // Safety: each caller says why its value is right.
+    with Asm {
+        asm(in: ["ecx": n, "eax": v.toWrapping[UInt32](), "edx": (v >> 32).toWrapping[UInt32]()]) { "wrmsr" }
+    }
+}
+@nopanic @inline(.always) public func control[const R: StrConst]() -> UInt64 {
+    var v: UInt64
+    // Safety: reading a control register changes nothing.
+    with Asm { asm(const: [r: R], out: [v: &v]) { "mov {v}, {r}" } }
+    v
+}
+@nopanic @inline(.always) public func setControl[const R: StrConst](_ v: UInt64) {
+    // Safety: as in `writeMsr`.
+    with Asm { asm(const: [r: R], in: [v: v]) { "mov {r}, {v}" } }
+}
+/// eax, ebx, ecx, edx.
+public func cpuid(_ leaf: UInt32) -> [4]UInt32 {
+    var a = leaf
+    var b: UInt64
+    var c: UInt32 = 0
+    var d: UInt32
+    // Safety: changes only its results. The compiler may keep rbx for itself.
+    with Asm {
+        asm(out: [b: &b, "edx": &d], inout: ["eax": &a, "ecx": &c]) { "mov {b}, rbx\ncpuid\nxchg {b}, rbx" }
+    }
+    [a, b.toWrapping[UInt32](), c, d]
+}
+@nopanic func out8(_ port: UInt16, _ v: UInt8) {
+    // Safety: each caller gives a port whose device it knows.
+    with Asm { asm(in: ["dx": port, "al": v]) { "out dx, al" } }
+}
+@nopanic func out16(_ port: UInt16, _ v: UInt16) {
+    // Safety: as above.
+    with Asm { asm(in: ["dx": port, "ax": v]) { "out dx, ax" } }
+}
+@nopanic func in8(_ port: UInt16) -> UInt8 {
+    var v: UInt8
+    // Safety: as above.
+    with Asm { asm(in: ["dx": port], out: ["al": &v]) { "in al, dx" } }
+    v
+}
+
+// ---- cores ----
+
+/// What a core has to itself. The entry code finds it through GS.
+@repr(C) @repr(align(64)) public struct Cpu {
+    /// The address of the running thread's registers.
+    public let regs: F64
+    /// The top of the stack that entries from user mode start on.
+    public let stack: F64
+    public let scratch: F64
+    public let index: F64
+    /// The physical address of the root that is loaded, and its space's `Tag`.
+    let root: F64
+    let tag: F64
+    public let apic: F32
+    let spare: F32
+    /// Flushes asked of this core, and answered.
+    let requested: Atomic[UInt64]
+    let done: Atomic[UInt64]
+    public let gdt: [7]F64
+    public let tss: [26]F32
+}
+comptime func noCpu() -> Cpu {
+    Cpu(
+        regs: F64.of(0), stack: F64.of(0), scratch: F64.of(0), index: F64.of(0), root: F64.of(0), tag: F64.of(0),
+        apic: F32.of(0), spare: F32.of(0), requested: Atomic(0), done: Atomic(0), gdt: [F64.of(0); 7],
+        tss: [F32.of(0); 26]
+    )
+}
+public static CPUS: [abi.CORES_MAX]Cpu = [noCpu(); abi.CORES_MAX]
+static RUNNING: F32 = F32.of(1)
+static STOPPING: Atomic[Bool] = Atomic(false)
+const INDEX: Int = Type.of(Cpu).field("index").offset
+
+@nopanic @inline(.always) public func core() -> Int {
+    var v: UInt64
+    // Safety: GS holds the address of this core's `Cpu` from its start on.
+    with Asm { asm(const: [at: INDEX], out: [v: &v]) { "mov {v}, gs:[{at}]" } }
+    v.toWrapping[Int]()
+}
+
+/// Gives this core its number and its own data: the first thing it does.
+public func startCpu(_ index: Int, fatal: UInt64) {
+    CPUS[index].index.set(index.to[UInt64]())
+    setFatalStack(index, fatal)
+    loadGs(index)
+}
+public func loadGs(_ index: Int) {
+    writeMsr(msr.GS_BASE, addr(CPUS[index]).address.to[UInt64]())
+    writeMsr(msr.KERNEL_GS_BASE, 0) // the user's
+}
+/// The stack for what may come while the kernel's own cannot be used: NMI, machine check
+/// and double fault, and a debug exception on the way in. Each core has its own.
+public func setFatalStack(_ core: Int, _ top: UInt64) {
+    let t = Span.of(CPUS[core].tss)
+    t[0][9].set((top & 0xFFFF_FFFF).to[UInt32]())
+    t[0][10].set((top >> 32).to[UInt32]())
+}
+/// The stack that every entry from user mode starts on: `syscall_entry` takes it from the
+/// one place, and the processor, for an interrupt, from the other.
+public func setStack(_ core: Int, _ top: UInt64) {
+    CPUS[core].stack.set(top)
+    let t = Span.of(CPUS[core].tss)
+    t[0][1].set((top & 0xFFFF_FFFF).to[UInt32]())
+    t[0][2].set((top >> 32).to[UInt32]())
+}
+public func setRunning(_ n: Int) { RUNNING.set(n.to[UInt32]()) }
+
+static REGION: F64 = F64.of(0)
+static COUNTER_HZ: F64 = F64.of(1)
+
+public const KERNEL_BASE: UInt64 = handoff.KERNEL_BASE_AMD64
+public const DIRECT_BASE: UInt64 = 0xFFFF_8000_0000_0000
+
+/// The physical address of something in the image.
+@nopanic public func physicalOf(_ address: UInt) -> UInt64 {
+    address.to[UInt64]() &- KERNEL_BASE &+ REGION.get()
+}
+public func phys(_ pa: UInt64) using RawMemory -> MutPtr[UInt8] {
+    MutPtr[UInt8].fromAddress((DIRECT_BASE + pa).to[UInt]())
+}
+
+// ---- console and power ----
+
+static PORT: F32 = F32.of(0)
+static UART: F64 = F64.of(0)
+static UART_STRIDE: F64 = F64.of(1)
+static PM1A: F32 = F32.of(0)
+static S5: F32 = F32.of(0)
+
+public func startConsole(_ info: Span[handoff.BootInfo]) {
+    REGION.set(info[0].kernelRegion)
+    COUNTER_HZ.set(info[0].counterHz.max(1))
+    PM1A.set(info[0].pm1aControl)
+    S5.set(info[0].s5Type)
+    UART_STRIDE.set(info[0].console.stride.to[UInt64]().max(1))
+    match info[0].console.kind {
+        case .ns16550Pio: PORT.set(info[0].console.base.to[UInt32]())
+        case .ns16550Mmio: UART.set(DIRECT_BASE + info[0].console.base)
+        case _: ()
+    }
+}
+
+const LINE_STATUS: UInt64 = 5
+const EMPTY: UInt8 = 0x20
+
+@nopanic public func send(_ text: Span[UInt8]) {
+    let stride = UART_STRIDE.get()
+    let port = PORT.get().toWrapping[UInt16]()
+    let uart = UART.get()
+    for b in text {
+        if port != 0 {
+            while in8(port &+ (LINE_STATUS &* stride).toWrapping[UInt16]()) & EMPTY == 0 {}
+            out8(port, b)
+        } else if uart != 0 {
+            // Safety: `kmap` has mapped the registers, or the early tables have.
+            with RawMemory, Mmio {
+                let status = Ptr[UInt8].fromAddress((uart &+ LINE_STATUS &* stride).toWrapping[UInt]())
+                while volatileLoad(status) & EMPTY == 0 {}
+                volatileStore(MutPtr[UInt8].fromAddress(uart.toWrapping[UInt]()), b)
+            }
+        }
+    }
+}
+
+@nopanic public func halt() -> Never {
+    // Safety: interrupts are off, so this core does nothing more; an NMI finds it here.
+    with Asm { asm(options: [noreturn]) { "2: cli\nhlt\njmp 2b" } }
+}
+/// ACPI S5: the sleep type, then sleep enable.
+@nopanic public func off() -> Never {
+    let port = PM1A.get().toWrapping[UInt16]()
+    if port != 0 { out16(port, (S5.get() << 10 | 1 << 13).toWrapping[UInt16]()) }
+    halt()
+}
+@nopanic public func reset() -> Never {
+    out8(0xCF9, 6)
+    halt()
+}
+
+/// A core that has been told to stop does so here.
+@nopanic public func parkIfStopped() { if STOPPING.load(order: .acquire) { halt() } }
+/// Every other core stops, by an NMI. For a panic.
+public func stopOthers() {
+    STOPPING.store(true, order: .seqCst)
+    for i in 0..<RUNNING.get().to[Int]() { if i != core() { command(CPUS[i].apic.get(), 1 << 14 | 4 << 8) } }
+}
+
+/// Words of the processor's own random source, if it has one.
+public func randomWord() -> UInt64? {
+    let seeds = cpuid(7)[1] >> 18 & 1 != 0
+    if !seeds && cpuid(1)[2] >> 30 & 1 == 0 { return nil }
+    for _ in 0..<32 {
+        var v: UInt64
+        var ok: UInt8
+        // Safety: the processor has the instruction. The carry says whether it worked.
+        with Asm {
+            if seeds { asm(out: [v: &v, "cl": &ok]) { "rdseed {v}\nsetc cl" } } else {
+                asm(out: [v: &v, "cl": &ok]) { "rdrand {v}\nsetc cl" }
+            }
+        }
+        if ok != 0 { return v }
+    }
+    nil
+}
+
+public func stackPointer() -> UInt64 {
+    var v: UInt64
+    // Safety: reads a register.
+    with Asm { asm(out: [v: &v]) { "mov {v}, rsp" } }
+    v
+}
+/// Is the instruction before this one a call? The address is in the image's code.
+public func isAfterCall(_ a: UInt64) -> Bool {
+    // Safety: the code is mapped readable, and what is before it is the region's.
+    with RawMemory {
+        let p = Ptr[UInt8].fromAddress(a.to[UInt]())
+        if p.offset(by: -5).load() == 0xE8 { return true } // to a relative address
+        for n in 2..<8 { // through a register or memory
+            if p.offset(by: 0 - n).load() == 0xFF && p.offset(by: 1 - n).load() & 0x38 == 0x10 { return true }
+        }
+        false
+    }
+}
+
+// ---- caches ----
+
+/// To memory, so that it is there after a reset.
+public func clean(_ address: UInt, _ bytes: Int) {
+    var at = address.to[UInt64]() & ~63
+    while at < address.to[UInt64]() + bytes.to[UInt64]() {
+        // Safety: writing a line back changes no contents.
+        with Asm { asm(in: [a: at]) { "clflush byte ptr [{a}]" } }
+        at += 64
+    }
+    // Safety: a barrier.
+    with Asm { asm { "mfence" } }
+}
+// Coherent for devices and for instruction fetch.
+public func flushCache(_ pa: UInt64) {}
+public func publishCode(_ pa: UInt64) {}
+
+// ---- time ----
+
+public const COUNTER_KIND: UInt64 = 2
+const SECOND: UInt64 = 1_000_000_000
+
+public func ticks() -> UInt64 {
+    var low: UInt64
+    var high: UInt64
+    // Safety: reads the counter.
+    with Asm { asm(out: ["rax": &low, "rdx": &high]) { "lfence\nrdtsc" } }
+    high << 32 | low
+}
+/// Nanoseconds on the counter's clock.
+public func now() -> UInt64 {
+    let c = ticks()
+    let hz = COUNTER_HZ.get()
+    c / hz * SECOND + c % hz * SECOND / hz
+}
+@nopanic func pause() {
+    // Safety: a hint.
+    with Asm { asm { "pause" } }
+}
+public func wait(_ ns: UInt64) {
+    let end = now() + ns
+    while now() < end { pause() }
+}
+
+// ---- the local APIC ----
+
+public const TIMER: UInt64 = 0xF0
+const KICK: UInt32 = 0xF1
+public const FLUSH: UInt64 = 0xF2
+public const SPURIOUS: UInt64 = 0xFF
+// Registers, in bytes.
+const EOI: UInt64 = 0xB0
+const COMMAND: UInt64 = 0x300
+const LVT_TIMER: UInt64 = 0x320
+const COUNT: UInt64 = 0x380
+
+static APIC: F64 = F64.of(0)
+static APIC_HZ: F64 = F64.of(0)
+
+@nopanic func apic(_ at: UInt64) -> UInt32 {
+    // Safety: `kmap` has mapped the registers.
+    with RawMemory, Mmio { volatileLoad(Ptr[UInt32].fromAddress((APIC.get() &+ at).toWrapping[UInt]())) }
+}
+@nopanic func setApic(_ at: UInt64, _ v: UInt32) {
+    // Safety: as above.
+    with RawMemory, Mmio { volatileStore(MutPtr[UInt32].fromAddress((APIC.get() &+ at).toWrapping[UInt]()), v) }
+}
+
+/// The devices that the kernel needs mapped: an address and a size, or 0 for none. The
+/// start page too, to write a starting core's code there.
+public func devices(_ info: Span[handoff.BootInfo]) -> [3]handoff.Extent {
+    let (page, uart) = (abi.PAGE64, info[0].console.kind == .ns16550Mmio)
+    [
+        handoff.Extent(address: info[0].lapic, size: page),
+        handoff.Extent(address: info[0].startPage, size: if info[0].startPage != 0 { page } else { 0 }),
+        handoff.Extent(address: info[0].console.base & ~(page - 1), size: if uart { page } else { 0 }),
+    ]
+}
+// No watchdog on this arch (platform §4.2).
+public func hasWatchdog() -> Bool { false }
+public func refreshWatchdog() {}
+
+public func command(_ id: UInt32, _ what: UInt32) {
+    setApic(COMMAND + 0x10, id << 24)
+    setApic(COMMAND, what)
+    while apic(COMMAND) & 1 << 12 != 0 { pause() }
+}
+
+public func startInterrupts(_ info: Span[handoff.BootInfo]) {
+    let me = core()
+    CPUS[me].apic.set(info[0].cpu[me].to[UInt32]())
+    APIC.set(DIRECT_BASE + info[0].lapic)
+    // Firmware may leave x2APIC on, where the registers below do not exist. It is left
+    // only through disabled (F-kernel-26).
+    var base = readMsr(msr.APIC_BASE)
+    if base & 1 << 10 != 0 {
+        base &= ~(1 << 10 | 1 << 11)
+        writeMsr(msr.APIC_BASE, base)
+    }
+    writeMsr(msr.APIC_BASE, base | 1 << 11)
+    setApic(0x80, 0) // every priority
+    setApic(0xF0, 1 << 8 | SPURIOUS.to[UInt32]())
+    setApic(0x3E0, 3) // divide by 16
+    if me == 0 {
+        // The 8259s are not used: their vectors moved clear, then masked.
+        for (port, v) in [
+            (0x20, 0x11), (0xA0, 0x11), (0x21, 0x20), (0xA1, 0x28), (0x21, 4), (0xA1, 2), (0x21, 1), (0xA1, 1),
+            (0x21, 0xFF), (0xA1, 0xFF),
+        ] { out8(port.to[UInt16](), v.to[UInt8]()) }
+        setApic(LVT_TIMER, 1 << 16)
+        setApic(COUNT, UInt32.max)
+        wait(10_000_000)
+        APIC_HZ.set((UInt32.max - apic(0x390)).to[UInt64]() * 100)
+        setApic(COUNT, 0)
+    }
+    setApic(LVT_TIMER, TIMER.to[UInt32]()) // one shot
+}
+/// Interrupts this core at `ns`; never for the highest value.
+public func setTimer(_ ns: UInt64) {
+    if ns == UInt64.max {
+        setApic(COUNT, 0)
+        return
+    }
+    let t = now()
+    let delta = (if ns > t { ns - t } else { 0 }).min(SECOND)
+    setApic(COUNT, (delta * APIC_HZ.get() / SECOND + 1).min(UInt32.max.to[UInt64]()).to[UInt32]())
+}
+public func endInterrupt() { setApic(EOI, 0) }
+public func kick(_ other: Int) {
+    if other < RUNNING.get().to[Int]() && other != core() { command(CPUS[other].apic.get(), 1 << 14 | KICK) }
+}
+
+// ---- translations. No PCIDs: a load of CR3 flushes ----
+
+static KERNEL_ROOT: F64 = F64.of(0)
+public func kernelRoot() -> UInt64 { KERNEL_ROOT.get() }
+
+/// Runs on the new kernel tables from here on; nothing is left mapped below.
+public func useKernelTables(_ root: UInt64) {
+    KERNEL_ROOT.set(root)
+    setControl["cr3"](root)
+}
+
+/// The set of cores that have a space loaded, which the space's tag holds. `tag` is kept
+/// as an address: pools give nothing back, so it stays a tag.
+@nopanic func leave(_ tag: UInt64, _ core: Int) {
+    if tag == 0 { return }
+    let one: UInt64 = 1
+    // Safety: `enterSpace` stored the address of a `Tag` in a pool, which is for good.
+    with RawMemory {
+        let p = Ptr[asid.Tag].fromAddress(tag.toWrapping[UInt]())
+        _ = Span.raw(p, count: 1).withElement(at: 0, { t =>
+            _ = t.cores.span().withElement(at: core >> 6, { w =>
+                _ = w.fetchAnd(~one.shiftedWrapping(left: core & 63), order: .seqCst)
+            })
+        })
+    }
+}
+
+/// Leaves after it has loaded the kernel's root (M01-3 §4.5).
+@nopanic public func leaveSpace() {
+    _ = CPUS.span().withElement(at: core(), { c =>
+        let old = c.tag.get()
+        if old == 0 { return }
+        setControl["cr3"](KERNEL_ROOT.get())
+        c.root.set(0)
+        c.tag.set(0)
+        leave(old, core())
+    })
+}
+/// Joins before it loads the root.
+public func enterSpace[const H: Int](_ tag: Span[asid.Tag], _ k: inout lock.Held[H]) where H < lock.LEAF {
+    let me = core()
+    let c = Span.of(CPUS[me])
+    leaveSpace()
+    let one: UInt64 = 1
+    _ = tag[0].cores[me / 64].fetchOr(one << (me % 64), order: .seqCst)
+    c[0].tag.set(tag.baseAddress.to[UInt64]())
+    c[0].root.set(tag[0].root.get())
+    setControl["cr3"](tag[0].root.get())
+}
+/// Is its root the one that this core has loaded?
+public func isEntered(_ tag: Span[asid.Tag]) -> Bool { CPUS[core()].root.get() == tag[0].root.get() }
+
+/// Answers the flushes asked of this core: it leaves the space that it has loaded.
+@nopanic public func serve() {
+    _ = CPUS.span().withElement(at: core(), { c =>
+        let r = c.requested.load(order: .seqCst)
+        if r == c.done.load(order: .relaxed) { return }
+        // The load of CR3 is the flush, also if no space is loaded.
+        setControl["cr3"](KERNEL_ROOT.get())
+        leaveSpace()
+        c.done.store(r, order: .seqCst)
+    })
+}
+/// One turn of a wait.
+@nopanic public func spin() {
+    parkIfStopped()
+    serve()
+    pause()
+}
+
+/// The cores named, but for this one, have flushed when it returns.
+func shoot(_ cores: [abi.CORES_MAX / 64]UInt64) {
+    let n = RUNNING.get().to[Int]()
+    let me = core()
+    var want: [abi.CORES_MAX]UInt32 = [0; abi.CORES_MAX] // the low half is enough to compare
+    for i in 0..<n {
+        if i == me || cores[i / 64] >> (i % 64) & 1 == 0 { continue }
+        want[i] = (CPUS[i].requested.fetchAdd(1, order: .seqCst) &+ 1).toWrapping[UInt32]()
+        command(CPUS[i].apic.get(), 1 << 14 | FLUSH.to[UInt32]())
+    }
+    for i in 0..<n {
+        if i == me || cores[i / 64] >> (i % 64) & 1 == 0 { continue }
+        while (CPUS[i].done.load(order: .seqCst).toWrapping[UInt32]() &- want[i]) >> 31 != 0 { spin() }
+    }
+}
+func shootUsers(_ tag: Span[asid.Tag]) {
+    atomicFence(.seqCst) // the change of the entries before the look at who is there
+    var cores: [abi.CORES_MAX / 64]UInt64 = [0; abi.CORES_MAX / 64]
+    for i in 0..<abi.CORES_MAX / 64 { cores[i] = tag[0].cores[i].load(order: .seqCst) }
+    shoot(cores)
+}
+
+/// Returns when no core can use an old translation of these pages.
+public func flushTlb(_ tag: Span[asid.Tag], _ va: UInt64, _ pages: UInt64) {
+    if isEntered(tag) {
+        if pages > 32 { setControl["cr3"](tag[0].root.get()) } else {
+            for i in 0..<pages {
+                // Safety: the translation is made anew.
+                with Asm { asm(in: [a: va + i * abi.PAGE64]) { "invlpg byte ptr [{a}]" } }
+            }
+        }
+    }
+    shootUsers(tag)
+}
+/// No core runs it, and its tables are about to go.
+public func retireSpace(_ tag: Span[asid.Tag]) {
+    if isEntered(tag) { leaveSpace() }
+    shootUsers(tag)
+}
+/// Every core that runs the space serialises before it runs user code again: its way
+/// back there does.
+public func syncCores(_ tag: Span[asid.Tag]) { shootUsers(tag) }
+/// Every core drops all its translations. Returns when all have.
+public func flushAllCores() {
+    leaveSpace()
+    shoot([UInt64.max; abi.CORES_MAX / 64])
+}
+/// Address-space ids are not used.
+public func asids() -> UInt32 { 2 }
+
+// ---- page tables ----
+
+public enum MemoryType: UInt8 { case normal = 0; case device = 1; case uncached = 2 }
+derive(Eq) for MemoryType
+
+public const LEVELS: Int = 4
+/// The upper half is the kernel's, which every root shares.
+public const USER_ENTRIES: Int = 256
+
+const PRESENT: UInt64 = 1
+const WRITE: UInt64 = 2
+const USER: UInt64 = 4
+const UNCACHED: UInt64 = 8 | 16
+const LARGE: UInt64 = 0x80
+const NO_EXECUTE: UInt64 = 1 << 63
+
+public func prepareRoot(_ root: UInt64) {
+    // Safety: `root` is a new frame; the kernel's root has its entries for good.
+    with RawMemory {
+        let to = machineWords(root)
+        let from = machineWords(KERNEL_ROOT.get())
+        for i in USER_ENTRIES..<512 { to.offset(by: i).store(from.offset(by: i).load()) }
+    }
+}
+func machineWords(_ pa: UInt64) using RawMemory -> MutPtr[UInt64] { phys(pa).cast[UInt64]() }
+
+/// The processor takes the least of all levels: the leaf decides.
+public func tableEntry(_ pa: UInt64) -> UInt64 { pa | PRESENT | WRITE | USER }
+func leaf(_ pa: UInt64, _ access: UInt32, _ type: MemoryType) -> UInt64 {
+    var e = pa | PRESENT
+    if access & abi.WRITE != 0 { e |= WRITE }
+    if access & abi.EXEC == 0 { e |= NO_EXECUTE }
+    // Uncached memory is mapped cached here: devices are coherent (kernel §3.5).
+    if type == .device { e |= UNCACHED }
+    e
+}
+public func leafEntry(_ pa: UInt64, _ access: UInt32, _ type: MemoryType, user: Bool) -> UInt64 {
+    if access & abi.WRITE != 0 && access & abi.EXEC != 0 { panic("machine: writable and executable") }
+    leaf(pa, access, type) | (if user { USER } else { 0 })
+}
+/// A leaf of the kernel's half: a page, or 2 MiB.
+public func kernelEntry(_ pa: UInt64, _ access: UInt32, _ type: MemoryType, block: Bool) -> UInt64 {
+    leaf(pa, access, type) | (if block { LARGE } else { 0 })
+}
+public func isPresent(_ e: UInt64) -> Bool { e & PRESENT != 0 }
+public func isBlock(_ e: UInt64) -> Bool { e & LARGE != 0 }
+public func isForUser(_ e: UInt64) -> Bool { e & USER != 0 }
+public func addressOf(_ e: UInt64) -> UInt64 { e & 0xF_FFFF_FFFF_F000 }
+public func accessOf(_ e: UInt64) -> UInt32 {
+    abi.READ | (if e & WRITE != 0 { abi.WRITE } else { 0 }) | (if e & NO_EXECUTE == 0 { abi.EXEC } else { 0 })
+}
+public func typeOf(_ e: UInt64) -> MemoryType { if e & 16 != 0 { .device } else { .normal } }
+/// The table walker sees stores in their order.
+public func commitTables() { compilerFence() }
+
+// ---- registers ----
+
+/// rax, rbx, rcx, rdx, rsi, rdi, rbp, r8-r15, rsp, rip, rflags.
+@repr(C) public struct Registers { public let r: [18]Atomic[UInt64] }
+public comptime func noRegisters() -> Registers { Registers(r: [Atomic(0); 18]) }
+/// XSAVE's area for x87, SSE and AVX.
+@repr(C) @repr(align(64)) public struct Vectors { let v: [104]Atomic[UInt64] }
+public comptime func noVectors() -> Vectors { Vectors(v: [Atomic(0); 104]) }
+typealias Saved = Span[Registers]
+const AX: Int = 0
+const DI: Int = 5
+const SP: Int = 15
+public const PC: Int = 16
+const FLAGS: Int = 17
+const ARGUMENTS: [6]Int = [DI, 4, 3, 9, 7, 8] // rdi, rsi, rdx, r10, r8, r9
+const RESULTS: [4]Int = [DI, 4, 3, 7] // rdi, rsi, rdx, r8
+
+@inline(.always) func put(_ s: Saved, _ i: Int, _ v: UInt64) { s[0].r[i].store(v, order: .relaxed) }
+@inline(.always) func take(_ s: Saved, _ i: Int) -> UInt64 { s[0].r[i].load(order: .relaxed) }
+
+public func startRegisters(_ s: Saved, entry: UInt64, sp: UInt64, arg: UInt64) {
+    for i in 0..<18 { put(s, i, 0) }
+    put(s, DI, arg)
+    put(s, PC, entry)
+    put(s, SP, sp)
+}
+public func callNumber(_ s: Saved) -> UInt64 { take(s, AX) }
+public func callArgument(_ s: Saved, _ i: Int) -> UInt64 { take(s, ARGUMENTS[i]) }
+public func setArgument(_ s: Saved, _ i: Int, _ v: UInt64) { put(s, ARGUMENTS[i], v) }
+public func setResult(_ s: Saved, _ status: UInt32, _ result: [4]UInt64) {
+    put(s, AX, status.to[UInt64]())
+    for i in 0..<4 { put(s, RESULTS[i], result[i]) }
+}
+/// Over SYSCALL, which has two bytes. The registers are as they were: a call that runs
+/// again has had no result.
+public func rewind(_ s: Saved) { put(s, PC, take(s, PC) &- 2) }
+public func programCounter(_ s: Saved) -> UInt64 { take(s, PC) }
+
+func isCanonical(_ a: UInt64) -> Bool { a >> 47 == 0 || a >> 47 == 0x1_FFFF }
+/// The arithmetic flags, DF, AC and ID are the program's (M01-4 §4.1); interrupts are on.
+/// An address that is none would fault in the kernel, on the way out.
+public func tame(_ s: Saved) {
+    put(s, FLAGS, take(s, FLAGS) & 0x24_0CD5 | 0x202)
+    if !isCanonical(take(s, PC)) { put(s, PC, 0) }
+}
+
+public func startVectors(_ v: Span[Vectors]) {
+    for i in 0..<104 { v[0].v[i].store(0, order: .relaxed) }
+    // The x87 control word and MXCSR as after reset. The zero header makes the rest
+    // their initial state.
+    v[0].v[0].store(0x037F, order: .relaxed)
+    v[0].v[3].store(0x1F80, order: .relaxed)
+}
+public func saveVectors(_ v: Span[Vectors]) {
+    // Safety: the area is a `Vectors` of a thread that only this core has.
+    with Asm { asm(in: [p: v.baseAddress, "eax": VECTOR_STATE, "edx": NO_STATE]) { "xsave64 [{p}]" } }
+}
+public func loadVectors(_ v: Span[Vectors]) {
+    // Safety: as above, written by XSAVE or `startVectors` and by nobody else.
+    with Asm { asm(in: [p: v.baseAddress, "eax": VECTOR_STATE, "edx": NO_STATE]) { "xrstor64 [{p}]" } }
+}
+const VECTOR_STATE: UInt32 = 7 // x87, SSE, AVX
+const NO_STATE: UInt32 = 0
+public func loadTls(_ v: UInt64) { writeMsr(msr.FS_BASE, if isCanonical(v) { v } else { 0 }) }
+
+/// Shows a line of the log on the console.
+public func echo(_ text: Span[UInt8]) { console.show(text) }

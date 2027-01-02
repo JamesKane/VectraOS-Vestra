@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The system calls, for programs (M01-1 §3). One instruction, and over it a function for
+// each call, whose handles are values that close themselves.
+@when(cfg.os == .freestanding)
+module base.sys
+forbid RawMemory, Mmio, Extern
+
+import base.abi
+
+typealias Status = abi.Status
+
+public struct Raw {
+    public let status: UInt32
+    public let values: [4]UInt64
+}
+
+/// The instruction, for any number and any arguments. The kernel checks them all, and what
+/// it writes is where the caller says: that is the caller's to have.
+@when(cfg.arch == .aarch64)
+@nopanic public func raw(_ op: UInt32, _ args: [6]UInt64) -> Raw {
+    var (x0, x1, x2, x3, x4) = (args[0], args[1], args[2], args[3], args[4])
+    // Safety: the kernel keeps every register but the five that hold its answer.
+    with Asm {
+        asm(
+            volatile: true, in: ["x5": args[5], "x8": op.to[UInt64]()],
+            inout: ["x0": &x0, "x1": &x1, "x2": &x2, "x3": &x3, "x4": &x4], clobbers: ["memory"]
+        ) { "svc #0" }
+    }
+    Raw(status: x0.toWrapping[UInt32](), values: [x1, x2, x3, x4])
+}
+@when(cfg.arch == .x86_64)
+@nopanic public func raw(_ op: UInt32, _ args: [6]UInt64) -> Raw {
+    var (rax, rdi, rsi, rdx, r8) = (op.to[UInt64](), args[0], args[1], args[2], args[4])
+    // Safety: the kernel keeps every register but the five that hold its answer, and the
+    // two that the instruction itself uses.
+    with Asm {
+        asm(
+            volatile: true, in: ["r10": args[3], "r9": args[5]],
+            inout: ["rax": &rax, "rdi": &rdi, "rsi": &rsi, "rdx": &rdx, "r8": &r8],
+            clobbers: ["rcx", "r11", "memory"]
+        ) { "syscall" }
+    }
+    Raw(status: rax.toWrapping[UInt32](), values: [rdi, rsi, rdx, r8])
+}
+
+func call(
+    _ op: abi.Op, _ a: UInt64 = 0, _ b: UInt64 = 0, _ c: UInt64 = 0, _ d: UInt64 = 0, _ e: UInt64 = 0,
+    _ f: UInt64 = 0
+) throws(Status) -> [4]UInt64 {
+    let r = raw(op.rawValue, [a, b, c, d, e, f])
+    if r.status == 0 { return r.values }
+    throw Status.from(raw: r.status) ?? .unsupported
+}
+
+/// A handle of this domain, closed at its end.
+public unique struct Handle {
+    public let name: UInt64
+    /// One that the kernel gave at the start.
+    public static func given(_ name: UInt64) -> Handle? { if name == 0 { nil } else { Handle(name: name) } }
+    deinit {
+        // It is ours, so this cannot fail unless the program closed it by its number.
+        do { _ = try call(.close, self.name) } catch { panic("a handle was closed twice") }
+    }
+
+    public func info() throws(Status) -> Info {
+        let r = try call(.info, self.name)
+        Info(kind: r[0].toWrapping[UInt32](), rights: r[1].toWrapping[UInt32](), size: r[2])
+    }
+    /// A handle with fewer rights to the same.
+    public func duplicate(rights: UInt32) throws(Status) -> Handle {
+        Handle(name: (try call(.duplicate, self.name, rights.to[UInt64]()))[0])
+    }
+    /// The same, as a handle of another domain's. Gives its number there.
+    public func give(_ d: Domain, rights: UInt32) throws(Status) -> UInt64 {
+        (try call(.duplicate, self.name, rights.to[UInt64](), d.handle.name))[0]
+    }
+}
+public struct Info { public let kind: UInt32; public let rights: UInt32; public let size: UInt64 }
+
+/// Pages of a domain's address space, unmapped at their end.
+public unique struct Mapping {
+    let domain: UInt64
+    public let address: UInt64
+    public let pages: UInt64
+    deinit {
+        do { _ = try call(.unmap, self.domain, self.address, self.pages * abi.PAGE64) } catch {
+            panic("a mapping was gone already")
+        }
+    }
+    /// It stays for as long as the domain does, or until `unmap` of the same range.
+    public sink func keep() -> UInt64 {
+        let Mapping(domain: _, address: address, pages: _) = self
+        address
+    }
+}
+
+public unique struct Memory {
+    public let handle: Handle
+
+    public static func create(pages: UInt64, flags: UInt32 = 0, most: UInt64 = 0) throws(Status) -> Memory {
+        let r = try call(.memCreate, 0, 0, pages, flags.to[UInt64](), most)
+        Memory(handle: Handle(name: r[0]))
+    }
+    public static func given(_ name: UInt64) -> Memory? {
+        if name == 0 { nil } else { Memory(handle: Handle(name: name)) }
+    }
+    /// Gives the size that it had.
+    public func resize(_ pages: UInt64) throws(Status) -> UInt64 { (try call(.memResize, self.handle.name, pages))[0] }
+}
+
+public struct Life { public let code: UInt64; public let cause: abi.Cause }
+
+public unique struct Domain {
+    public let handle: Handle
+
+    public static func create(authority: UInt32, priority: UInt64, pages: UInt64) throws(Status) -> Domain {
+        Domain(handle: Handle(name: (try call(.domainCreate, authority.to[UInt64](), priority, pages))[0]))
+    }
+    /// The program's own, from what it is given at the start.
+    public static func own(_ name: UInt64) -> Domain { Domain(handle: Handle(name: name)) }
+
+    /// Maps the first `pages` of `m`, at `hint` or where there is room.
+    public func map(_ m: Memory, pages: UInt64, at hint: UInt64 = 0, _ access: UInt32) throws(Status) -> Mapping {
+        let size = pages * abi.PAGE64
+        let r = try call(.map, self.handle.name, m.handle.name, 0, size, hint, access.to[UInt64]())
+        Mapping(domain: self.handle.name, address: r[0], pages: pages)
+    }
+    public func unmap(_ at: UInt64, pages: UInt64) throws(Status) {
+        _ = try call(.unmap, self.handle.name, at, pages * abi.PAGE64)
+    }
+    public func protect(_ at: UInt64, pages: UInt64, _ access: UInt32) throws(Status) {
+        _ = try call(.protect, self.handle.name, at, pages * abi.PAGE64, access.to[UInt64]())
+    }
+    public func kill(_ code: UInt64) throws(Status) { _ = try call(.domainKill, self.handle.name, code) }
+    public func life() throws(Status) -> Life {
+        let r = try call(.domainInfo, self.handle.name)
+        Life(code: r[0], cause: abi.Cause.from(raw: r[1].toWrapping[UInt32]()) ?? .live)
+    }
+}
+
+public unique struct Context {
+    public let handle: Handle
+    /// `budget` of every `period` microseconds, or as much as there is.
+    public static func create(
+        _ kind: UInt32, priority: UInt64 = 4, budget: UInt64 = 0, period: UInt64 = 0
+    ) throws(Status) -> Context {
+        Context(handle: Handle(name: (try call(.schedCreate, kind.to[UInt64](), priority, 2000, budget, period))[0]))
+    }
+}
+
+public struct Progress { public let state: abi.ThreadState; public let code: UInt64; public let ran: UInt64 }
+
+public unique struct Thread {
+    public let handle: Handle
+    /// It starts at `entry` with `argument` in the first register of a C call.
+    public static func create(
+        _ d: Domain, _ c: Context, entry: UInt64, stack: UInt64, argument: UInt64, tls: UInt64 = 0
+    ) throws(Status) -> Thread {
+        let r = try call(.threadCreate, d.handle.name, c.handle.name, entry, stack, argument, tls)
+        Thread(handle: Handle(name: r[0]))
+    }
+    public func start() throws(Status) { _ = try call(.threadStart, self.handle.name) }
+    public func progress() throws(Status) -> Progress {
+        let r = try call(.threadInfo, self.handle.name)
+        Progress(state: abi.ThreadState.from(raw: r[0].toWrapping[UInt32]()) ?? .created, code: r[1], ran: r[2])
+    }
+}
+
+public func yield_() { _ = raw(abi.Op.yield.rawValue, [0; 6]) }
+public func threadSelf() -> UInt64 { raw(abi.Op.threadSelf.rawValue, [0; 6]).values[0] }
+public func setTls(_ at: UInt64) throws(Status) { _ = try call(.threadSetTls, at) }
+public func exitThread(_ code: UInt64) -> Never {
+    while true { _ = raw(abi.Op.threadExit.rawValue, [code, 0, 0, 0, 0, 0]) }
+}
+@nopanic public func exitDomain(_ code: UInt64) -> Never {
+    while true { _ = raw(abi.Op.domainExit.rawValue, [code, 0, 0, 0, 0, 0]) }
+}
+@nopanic public func log(_ level: UInt64, _ bytes: Span[UInt8]) {
+    _ = raw(
+        abi.Op.logWrite.rawValue,
+        [level, bytes.baseAddress.toWrapping[UInt64](), bytes.count.min(abi.LOG_TEXT).toWrapping[UInt64](), 0, 0, 0]
+    )
+}
+public func random(_ out: sink MutSpan[UInt8]) throws(Status) {
+    let n = out.count.to[UInt64]()
+    _ = try call(.randomRead, out.pointer.address.to[UInt64](), n)
+}

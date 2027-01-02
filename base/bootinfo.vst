@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The one record the boot stage gives the kernel (platform §3.3). Both come from
+// the same slot and are built with this file; a kernel that is given a record
+// whose size or stamp it does not expect stops.
+module base.handoff
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.digest
+
+public const MAGIC: UInt64 = 0x31_544F_4F42_5856 // "VXBOOT1"
+public const CPUS: Int = 256
+public const ECAMS: Int = 64
+public const STAMP: UInt64 = digest.fnv1a(SOURCE.span())
+const SOURCE: [embedSize("bootinfo.vst")]UInt8 = embedBytes("bootinfo.vst")
+
+// The kernel region: 8 MiB, 2 MiB aligned, within one GiB (kernel §3.12). The
+// last 64 KiB hold the panic record (kernel §4.5): no boot clears them.
+public const REGION_SIZE: UInt64 = 8 << 20
+public const REGION_BOOTINFO: UInt64 = 0x10000
+public const REGION_RANGES: UInt64 = 0x20000
+public const REGION_IMAGE: UInt64 = 0x80000
+public const REGION_PANIC_SIZE: UInt64 = 0x10000
+public const REGION_PANIC: UInt64 = REGION_SIZE - REGION_PANIC_SIZE
+
+/// Where the kernel region appears once the kernel runs.
+public const KERNEL_BASE_ARM64: UInt64 = 0xFFFF_FFC0_0000_0000
+public const KERNEL_BASE_AMD64: UInt64 = 0xFFFF_FFFF_8000_0000
+
+public enum Arch: UInt16 {
+    case arm64 = 1
+    case amd64 = 2
+}
+derive(Eq) for Arch
+
+public enum MemoryKind: UInt32 {
+    case free = 0
+    case reserved = 1
+    case acpiReclaim = 2
+    case acpiNvs = 3
+    case firmwareRuntime = 4
+    case mmio = 5
+    case persistent = 6
+    case unusable = 7
+    case kernel = 8
+    case bootfs = 9 // the images handed to the kernel
+}
+derive(Eq) for MemoryKind
+
+@repr(C) public struct MemoryRange {
+    public var base: UInt64
+    public var size: UInt64
+    public var kind: MemoryKind
+    public var reserved: UInt32
+
+    public func end() -> UInt64 { self.base + self.size }
+}
+
+public enum ConsoleKind: UInt32 {
+    case none = 0
+    case pl011 = 1
+    case ns16550Mmio = 2
+    case ns16550Pio = 3
+}
+derive(Eq) for ConsoleKind
+
+@repr(C) public struct Console {
+    public var kind: ConsoleKind
+    public var stride: UInt32 // bytes between registers
+    public var width: UInt32 // and per access
+    public var reserved: UInt32
+    public var base: UInt64
+
+    public const NONE: Console = Console(kind: .none, stride: 0, width: 0, reserved: 0, base: 0)
+}
+
+@repr(C) public struct Extent {
+    public var address: UInt64
+    public var size: UInt64
+
+    public const EMPTY: Extent = Extent(address: 0, size: 0)
+}
+
+@repr(C) public struct Ecam {
+    public var base: UInt64
+    public var segment: UInt16
+    public var firstBus: UInt8
+    public var lastBus: UInt8
+    public var reserved: UInt32
+
+    public const NONE: Ecam = Ecam(base: 0, segment: 0, firstBus: 0, lastBus: 0, reserved: 0)
+}
+
+@repr(C) public struct Framebuffer {
+    public var base: UInt64
+    public var size: UInt64
+    public var width: UInt32
+    public var height: UInt32
+    public var stride: UInt32
+    public var format: UInt32 // 1 BGRX, 2 RGBX
+}
+
+@repr(C) public struct BootInfo {
+    public var magic: UInt64
+    public var size: UInt32
+    public var arch: UInt32
+    public var stamp: UInt64
+
+    public var ranges: UInt64 // the address of `rangeCount` sorted `MemoryRange`s
+    public var rangeCount: UInt32
+    public var reserved0: UInt32
+    public var kernelRegion: UInt64
+    public var kernelImageSize: UInt64
+
+    public var bootfs: Extent
+    public var commandLine: Extent
+    public var nodeFiles: Extent
+
+    public var rsdp: UInt64
+    public var ecam: [ECAMS]Ecam
+    public var ecams: UInt32
+    public var reserved1: UInt32
+    public var framebuffer: Framebuffer
+    public var iort: Extent
+    public var console: Console
+
+    public var counterHz: UInt64
+    public var utcSeconds: UInt64
+    public var counterAtUtc: UInt64
+    public var entropyBytes: UInt32
+    public var reserved2: UInt32
+    public var entropy: [32]UInt8
+
+    public var slot: UInt32
+    public var trial: UInt32
+    public var warmBoots: UInt32
+    public var reserved3: UInt32
+    public var bootPartition: [16]UInt8
+    public var loaderBuild: UInt64
+
+    public var cpu: [CPUS]UInt64 // boot core first: MPIDR or APIC id
+    public var cpus: UInt32
+    public var cpusLeftOut: UInt32
+
+    // arm64
+    public var gicd: UInt64
+    public var gicr: UInt64
+    public var gicrLength: UInt64
+    public var its: UInt64
+    public var watchdogControl: UInt64
+    public var watchdogRefresh: UInt64
+    public var psciHvc: UInt32
+    public var hasPsci: UInt32
+    // amd64
+    public var lapic: UInt64
+    public var ioapic: UInt64
+    public var pm1aControl: UInt32
+    public var s5Type: UInt32
+    public var startPage: UInt64 // below 1 MiB, for starting cores
+
+    public const EMPTY: BootInfo = BootInfo(
+        magic: 0, size: 0, arch: 0, stamp: 0, ranges: 0, rangeCount: 0, reserved0: 0, kernelRegion: 0,
+        kernelImageSize: 0, bootfs: Extent.EMPTY, commandLine: Extent.EMPTY, nodeFiles: Extent.EMPTY, rsdp: 0,
+        ecam: [Ecam.NONE; ECAMS], ecams: 0, reserved1: 0,
+        framebuffer: Framebuffer(base: 0, size: 0, width: 0, height: 0, stride: 0, format: 0), iort: Extent.EMPTY,
+        console: Console.NONE, counterHz: 0, utcSeconds: 0, counterAtUtc: 0, entropyBytes: 0, reserved2: 0,
+        entropy: [0; 32], slot: 0, trial: 0, warmBoots: 0, reserved3: 0, bootPartition: [0; 16], loaderBuild: 0,
+        cpu: [0; CPUS], cpus: 0, cpusLeftOut: 0, gicd: 0, gicr: 0, gicrLength: 0, its: 0, watchdogControl: 0,
+        watchdogRefresh: 0, psciHvc: 0, hasPsci: 0, lapic: 0, ioapic: 0, pm1aControl: 0, s5Type: 0, startPage: 0
+    )
+}
+
+comptime {
+    assert(Type.of(MemoryRange).size == 24, "memory range")
+    assert(Type.of(BootInfo).field("ranges").offset == 24, "boot info")
+    assert(Type.of(BootInfo).size < 0x10000, "the boot info overlaps the ranges")
+}

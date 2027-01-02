@@ -1,0 +1,15 @@
+[package]
+name = "stagereturn"
+targets = ["aarch64-uefi", "x86_64-uefi"]
+
+[modules]
+"stagereturn" = ["stagereturn.vst"]
+
+[dependencies]
+std = { toolchain = true }
+base = { path = "../../base" }
+
+[[image]]
+name = "stagereturn"
+kind = "program"
+entry = "efi_main"

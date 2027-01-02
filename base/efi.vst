@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The parts of UEFI that the loader and the boot stage call, behind functions that need
+// no capability: pages and files are values that give back what they hold.
+@when(cfg.os == .uefi)
+module base.efi
+forbid Mmio, Asm
+
+import std.mem
+
+public const SUCCESS: UInt64 = 0
+public const LOAD_ERROR: UInt64 = 1 << 63 | 1
+public const PAGE: Int = 4096
+
+/// The system table, once `start` has been called.
+static SYSTEM: Atomic[UInt64] = Atomic(0)
+
+@repr(C) public struct Guid { let a: UInt32; let b: UInt16; let c: UInt16; let d: [8]UInt8 }
+derive(Eq) for Guid
+static LOADED_IMAGE: Guid = Guid(a: 0x5b1b31a1, b: 0x9562, c: 0x11d2, d: [0x8e, 0x3f, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b])
+static FILE_SYSTEM: Guid = Guid(a: 0x964e5b22, b: 0x6459, c: 0x11d2, d: [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b])
+static DEVICE_PATH: Guid = Guid(a: 0x09576e91, b: 0x6d3f, c: 0x11d2, d: [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b])
+static GRAPHICS: Guid = Guid(a: 0x9042a9de, b: 0x23dc, c: 0x4a38, d: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a])
+static RNG: Guid = Guid(a: 0x3152bca5, b: 0xeade, c: 0x433d, d: [0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44])
+static ACPI: Guid = Guid(a: 0x8868e871, b: 0xe4f1, c: 0x11d3, d: [0xbc, 0x22, 0, 0x80, 0xc7, 0x3c, 0x88, 0x81])
+static GLOBAL: Guid = Guid(a: 0x8be4df61, b: 0x93ca, c: 0x11d2, d: [0xaa, 0x0d, 0, 0xe0, 0x98, 0x03, 0x2b, 0x8c])
+
+@nopanic func load[T: Trivial](_ at: UInt64) -> T {
+    // Safety: each caller gives the address of a field of a table or protocol of the
+    // firmware's, as the specification lays it out.
+    with RawMemory { Ptr[T].fromAddress(at.toWrapping[UInt]()).load() }
+}
+
+/// Calls the function whose address is at `table + offset`. Both calling conventions of
+/// UEFI pass integers and pointers alike, and let a caller pass more than is taken.
+@nopanic func call(
+    _ table: UInt64, _ offset: UInt64, _ a: UInt64 = 0, _ b: UInt64 = 0, _ c: UInt64 = 0, _ d: UInt64 = 0,
+    _ e: UInt64 = 0, _ f: UInt64 = 0
+) -> UInt64 {
+    let at: UInt64 = load(table &+ offset)
+    // Safety: each caller passes what the specification says for this function; what it
+    // points to lives until the call is over.
+    with RawMemory, Extern {
+        let entry = Ptr[UInt8].fromAddress(at.toWrapping[UInt]())
+        entry.asFunction[
+            @nopanic @extern("efiapi") fn(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) using Extern -> UInt64
+        ]()(a, b, c, d, e, f)
+    }
+}
+@nopanic func at[T](_ v: MutSpan[T]) -> UInt64 { v.pointer.address.to[UInt64]() }
+func boot() -> UInt64 { load(SYSTEM.load(order: .relaxed) + 96) }
+func runtime() -> UInt64 { load(SYSTEM.load(order: .relaxed) + 88) }
+func guid(_ g: Ptr[Guid]) -> UInt64 { g.address.to[UInt64]() }
+
+/// The first thing a program does, with what the firmware gave it.
+public func start(_ system: UInt64) {
+    SYSTEM.store(system, order: .relaxed)
+    setWatchdog(0)
+}
+
+// ---- messages ----
+
+@nopanic func put(_ byte: UInt8) {
+    var wide: [2]UInt16 = [byte.to[UInt16](), 0]
+    let out: UInt64 = load(SYSTEM.load(order: .relaxed) &+ 64)
+    _ = call(out, 8, out, at(wide.mutSpan()))
+}
+@nopanic public func text(_ bytes: Span[UInt8]) {
+    for b in bytes {
+        if b == 10 { put(13) }
+        put(b)
+    }
+}
+@nopanic public func say(_ s: Str) { text(s.bytes()) }
+@nopanic public func number(_ v: UInt64) {
+    if v >= 10 { number(v / 10) }
+    put(48 &+ (v % 10).toWrapping[UInt8]())
+}
+@nopanic public func hex(_ v: UInt64) {
+    if v >= 16 { hex(v / 16) }
+    let d = (v % 16).toWrapping[UInt8]()
+    put(if d < 10 { 48 &+ d } else { 87 &+ d })
+}
+
+// ---- services ----
+
+/// The firmware resets the machine unless the program is done in time; 0 for never.
+public func setWatchdog(_ seconds: UInt64) { _ = call(boot(), 256, seconds) }
+public func stall(_ microseconds: UInt64) { _ = call(boot(), 248, microseconds) }
+@nopanic public func resetCold() {
+    _ = call(load(SYSTEM.load(order: .relaxed) &+ 88), 104)
+}
+/// Has the firmware start this `Boot####` next.
+public func setBootNext(_ entry: UInt16) -> Bool {
+    var name: [9]UInt16 = [66, 111, 111, 116, 78, 101, 120, 116, 0] // BootNext
+    var value: [1]UInt16 = [entry]
+    // Non-volatile, boot and runtime access.
+    call(runtime(), 88, at(name.mutSpan()), guid(addr(GLOBAL)), 7, 2, at(value.mutSpan())) == SUCCESS
+}
+
+/// Pages of the firmware's, given back with the value.
+public unique struct Pages {
+    public let address: UInt64
+    public let count: UInt64
+    deinit { if self.count != 0 { _ = call(boot(), 48, self.address, self.count) } }
+    public const NONE: Pages = Pages(address: 0, count: 0)
+
+    /// The pages stay when the program is over, or go with boot services.
+    public sink func keep() -> UInt64 {
+        let Pages(address: address, count: _) = self
+        address
+    }
+    public func bytes() -> Span[UInt8] {
+        if self.count == 0 { return b"".span() }
+        // Safety: the pages are this value's. They are zeroed when they are allocated.
+        with RawMemory { Span.raw(Ptr[UInt8].fromAddress(self.address.to[UInt]()), count: self.count.to[Int]() * PAGE) }
+    }
+    public inout func mutBytes() -> MutSpan[UInt8] {
+        // Safety: as above, and whoever has `self` by `inout` has it alone.
+        with RawMemory {
+            MutSpan.raw(MutPtr[UInt8].fromAddress(self.address.to[UInt]()), count: self.count.to[Int]() * PAGE)
+        }
+    }
+}
+public enum Where { case anywhere; case below(UInt64); case exactly(UInt64) }
+
+/// Zeroed unless they are to be at an exact place.
+public func allocate(_ bytes: Int, _ where_: Where, code: Bool = false) -> Pages? {
+    let count = ((bytes + PAGE - 1) / PAGE).to[UInt64]()
+    let (kind, wanted): (UInt64, UInt64) = match where_ {
+        case .anywhere: (0, 0)
+        case .below(let most): (1, most)
+        case .exactly(let place): (2, place)
+    }
+    var place: [1]UInt64 = [wanted]
+    if call(boot(), 40, kind, if code { 1 } else { 2 }, count, at(place.mutSpan())) != SUCCESS { return nil }
+    var p = Pages(address: place[0], count: count)
+    if kind != 2 { mem.fill(p.mutBytes(), repeating: 0) }
+    p
+}
+
+// ---- files ----
+
+func protocolOf(_ handle: UInt64, _ g: Ptr[Guid]) -> UInt64? {
+    var out: [1]UInt64 = [0]
+    if call(boot(), 152, handle, guid(g), at(out.mutSpan())) == SUCCESS { out[0] } else { nil }
+}
+func locate(_ g: Ptr[Guid]) -> UInt64? {
+    var out: [1]UInt64 = [0]
+    if call(boot(), 320, guid(g), 0, at(out.mutSpan())) == SUCCESS { out[0] } else { nil }
+}
+
+public unique struct File {
+    let handle: UInt64
+    deinit { _ = call(self.handle, 16, self.handle) }
+
+    /// A path from this directory, with backslashes.
+    public func open(_ path: Span[UInt8], writable: Bool = false) -> File? {
+        var wide: [128]UInt16 = [0; 128]
+        if path.count > 127 { return nil }
+        for i in 0..<path.count { wide[i] = path[i].to[UInt16]() }
+        var out: [1]UInt64 = [0]
+        let status = call(self.handle, 8, self.handle, at(out.mutSpan()), at(wide.mutSpan()), if writable { 3 } else { 1 })
+        if status == SUCCESS { File(handle: out[0]) } else { nil }
+    }
+    /// The next bytes: none at the end, `nil` on a failure.
+    func readOnce(_ out: inout MutSpan[UInt8]) -> Int? {
+        var n: [1]UInt64 = [out.count.to[UInt64]()]
+        if call(self.handle, 32, self.handle, at(n.mutSpan()), out.pointer.address.to[UInt64]()) != SUCCESS { return nil }
+        n[0].to[Int]().min(out.count)
+    }
+    /// Fills the front of `out` and gives how much; `nil` on a failure, or if there is
+    /// more than fits.
+    public func read(_ out: inout MutSpan[UInt8]) -> Int? {
+        var total = 0
+        while total < out.count {
+            let end = out.count
+            var rest = out.slice(from: total, to: end)!
+            let n = if let n = self.readOnce(&rest) { n } else { return nil }
+            if n == 0 { return total }
+            total += n
+        }
+        var extra: [1]UInt8 = [0]
+        var one = extra.mutSpan()
+        if self.readOnce(&one) == 0 { total } else { nil }
+    }
+    /// Writes all of it, and has it on the medium when it returns.
+    public func write(_ data: Span[UInt8]) -> Bool {
+        var n: [1]UInt64 = [data.count.to[UInt64]()]
+        let status = call(self.handle, 40, self.handle, at(n.mutSpan()), data.baseAddress.to[UInt64]())
+        status == SUCCESS && n[0] == data.count.to[UInt64]() && call(self.handle, 80, self.handle) == SUCCESS
+    }
+    /// The next plain file of a directory: its size, with the name's length in `name`.
+    /// One whose name is not ASCII or too long is passed over.
+    public func nextFile(_ name: inout MutSpan[UInt8]) -> (Int, UInt64)? {
+        for _ in 0..<64 {
+            // size, file size, physical size, three times of 16 bytes, attributes, name
+            var entry: [75]UInt64 = [0; 75]
+            var n: [1]UInt64 = [600]
+            if call(self.handle, 32, self.handle, at(n.mutSpan()), at(entry.mutSpan())) != SUCCESS { return nil }
+            if n[0] == 0 { return nil }
+            if entry[9] & 0x10 != 0 { continue } // a directory
+            var k = 0
+            var fits = false
+            while k < name.count {
+                let c = entry[10 + k / 4] >> (k % 4 * 16) & 0xFFFF
+                if c == 0 {
+                    fits = true
+                    break
+                }
+                if c >= 127 { break }
+                name[k] = c.to[UInt8]()
+                k += 1
+            }
+            if fits && k != 0 { return (k, entry[1]) }
+        }
+        nil
+    }
+}
+
+/// An image that the firmware has loaded.
+public struct Image {
+    public let handle: UInt64
+    let info: UInt64
+
+    public static func of(_ handle: UInt64) -> Image? {
+        if let info = protocolOf(handle, addr(LOADED_IMAGE)) { Image(handle: handle, info: info) } else { nil }
+    }
+    /// The root of the volume that it came from.
+    public func volume() -> File? {
+        let fs = if let fs = protocolOf(load(self.info + 24), addr(FILE_SYSTEM)) { fs } else { return nil }
+        var out: [1]UInt64 = [0]
+        if call(fs, 8, fs, at(out.mutSpan())) == SUCCESS { File(handle: out[0]) } else { nil }
+    }
+    /// The GUID of the partition that it came from, or zeroes.
+    public func partition() -> [16]UInt8 {
+        var node = if let p = protocolOf(load(self.info + 24), addr(DEVICE_PATH)) { p } else { return [0; 16] }
+        for _ in 0..<32 {
+            let head: [4]UInt8 = load(node)
+            let length = head[2].to[UInt64]() | head[3].to[UInt64]() << 8
+            if head[0] == 0x7F || length < 4 { break }
+            // Media, hard drive, with a GUID signature.
+            if head[0] == 4 && head[1] == 1 && length >= 42 {
+                let kind: UInt8 = load(node + 41)
+                if kind == 2 { return load(node + 24) }
+            }
+            node += length
+        }
+        [0; 16]
+    }
+    /// What its starter left for it, if it has the size of a `T`.
+    public func options[T: Trivial]() -> T? {
+        let size: UInt32 = load(self.info + 48)
+        if size.to[Int]() != Type.of(T).size { return nil }
+        // Typed, or what is loaded would be a `T?`.
+        let value: T = load(load(self.info + 56))
+        value
+    }
+
+    /// Loads another image from memory, gives it `options` and runs it. Gives what it
+    /// returned with, or `nil` if it cannot be loaded.
+    public func run[T: Trivial](_ file: Span[UInt8], _ options: Span[T], seconds: UInt64) -> UInt64? {
+        var out: [1]UInt64 = [0]
+        let size = file.count.to[UInt64]()
+        let status = call(boot(), 200, 0, self.handle, 0, file.baseAddress.to[UInt64](), size, at(out.mutSpan()))
+        if status != SUCCESS { return nil }
+        let child = if let i = Image.of(out[0]) { i } else { return nil }
+        // Safety: the fields of the loaded-image protocol that are the starter's to set.
+        // `options` lives until the image has returned.
+        with RawMemory {
+            MutPtr[UInt32].fromAddress((child.info + 48).to[UInt]()).store((options.count * Type.of(T).size).to[UInt32]())
+            MutPtr[UInt64].fromAddress((child.info + 56).to[UInt]()).store(options.baseAddress.to[UInt64]())
+        }
+        setWatchdog(seconds)
+        let result = call(boot(), 208, child.handle)
+        setWatchdog(0)
+        result
+    }
+}
+
+// ---- what the boot stage asks ----
+
+public func findAcpi() -> UInt64 {
+    let system = SYSTEM.load(order: .relaxed)
+    let (count, tables): (UInt64, UInt64) = (load(system + 104), load(system + 112))
+    for i in 0..<count {
+        let g: Guid = load(tables + i * 24)
+        if g == ACPI { return load(tables + i * 24 + 16) }
+    }
+    0
+}
+
+@repr(C) struct Time {
+    let year: UInt16
+    let month: UInt8
+    let day: UInt8
+    let hour: UInt8
+    let minute: UInt8
+    let second: UInt8
+    let pad1: UInt8
+    let nanosecond: UInt32
+    let zone: Int16 // minutes from UTC, 2047 if unspecified
+    let daylight: UInt8
+    let pad2: UInt8
+}
+
+/// Seconds since 1970, or `nil` without a clock that is set.
+public func clock() -> UInt64? {
+    var words: [2]UInt64 = [0; 2]
+    if call(runtime(), 24, at(words.mutSpan())) != SUCCESS { return nil }
+    let t: Time = load(at(words.mutSpan()))
+    if t.year < 1970 || t.month < 1 || t.month > 12 || t.day < 1 || t.day > 31 { return nil }
+    let (month, day) = (t.month.to[Int](), t.day.to[Int]())
+    // Days since 1970 of a calendar date, with years that begin in March.
+    let y = t.year.to[Int]() - (if month <= 2 { 1 } else { 0 })
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (month + (if month > 2 { 0 - 3 } else { 9 })) + 2) / 5 + day - 1
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+    var s = days * 86_400 + t.hour.to[Int]() * 3600 + t.minute.to[Int]() * 60 + t.second.to[Int]()
+    if t.zone != 2047 { s -= t.zone.to[Int]() * 60 }
+    if s < 0 { nil } else { s.to[UInt64]() }
+}
+
+public func random(_ out: sink MutSpan[UInt8]) -> Bool {
+    let rng = if let p = locate(addr(RNG)) { p } else { return false }
+    let n = out.count.to[UInt64]()
+    call(rng, 8, rng, 0, n, out.pointer.address.to[UInt64]()) == SUCCESS
+}
+
+public struct Screen {
+    public let base: UInt64
+    public let size: UInt64
+    public let width: UInt32
+    public let height: UInt32
+    public let stride: UInt32 // in pixels
+    public let isRgb: Bool // else BGR
+}
+public func screen() -> Screen? {
+    let gop = if let p = locate(addr(GRAPHICS)) { p } else { return nil }
+    let mode: UInt64 = load(gop + 24)
+    if mode == 0 { return nil }
+    let info: UInt64 = load(mode + 8)
+    if info == 0 { return nil }
+    let format: UInt32 = load(info + 12)
+    if format >= 2 { return nil }
+    Screen(
+        base: load(mode + 24), size: load(mode + 32), width: load(info + 4), height: load(info + 8),
+        stride: load(info + 32), isRgb: format == 0
+    )
+}
+
+public struct Descriptor {
+    public let type: UInt32
+    public let base: UInt64
+    public let pages: UInt64
+}
+
+/// The firmware's memory map, as it was when it was read.
+public unique struct Map {
+    var words: Pages
+    var size: Int
+    var entry: Int
+    var key: UInt64
+
+    public static func empty() -> Map? {
+        if let p = allocate(64 * 1024, .anywhere) { Map(words: p, size: 0, entry: 0, key: 0) } else { nil }
+    }
+    /// Allocates nothing, so that the key stays good.
+    public inout func read() -> Bool {
+        var out: [4]UInt64 = [self.words.count * PAGE.to[UInt64](), 0, 0, 0] // size, key, entry, version
+        let o = at(out.mutSpan())
+        if call(boot(), 56, o, self.words.address, o + 8, o + 16, o + 24) != SUCCESS { return false }
+        self.size = out[0].to[Int]()
+        self.key = out[1]
+        self.entry = out[2].to[Int]()
+        self.entry >= 40
+    }
+    public func count() -> Int { self.size / self.entry }
+    public func at(_ i: Int) -> Descriptor {
+        let b = self.words.bytes()
+        let k = i * self.entry
+        Descriptor(
+            type: b.loadAs[UInt32](at: k)!, base: b.loadAs[UInt64](at: k + 8)!, pages: b.loadAs[UInt64](at: k + 24)!
+        )
+    }
+    /// Leaves the firmware for good. Afterwards nothing here may be called but `at`, and
+    /// nothing that gives memory back may end: the caller never returns.
+    public inout func exitBootServices(_ self_: Image) -> Bool {
+        for _ in 0..<2 {
+            if !self.read() { return false }
+            if call(boot(), 232, self_.handle, self.key) == SUCCESS { return true }
+        }
+        false
+    }
+}

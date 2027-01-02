@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The slot record and the loader's decisions (platform §3.1, §4.2). Pure: bytes
+// in, decision and record out. Used by the loader, by `update` and by the tests.
+module base.slot
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.bytes
+import base.digest
+
+public const SECTOR: Int = 512
+public const NO_OTHER: UInt16 = 0xFFFF
+
+public enum Slot: UInt8 {
+    case a = 0
+    case b = 1
+
+    public func other() -> Slot { match self { case .a: .b; case .b: .a } }
+    func bit() -> UInt8 { match self { case .a: 1; case .b: 2 } }
+}
+derive(Eq) for Slot
+
+public enum State: UInt8 {
+    case committed = 0
+    case trial = 1
+    case failed = 2
+}
+derive(Eq) for State
+
+public enum Mode: UInt8 {
+    case confirmed = 0
+    case automatic = 1
+    case manual = 2
+}
+derive(Eq) for Mode
+
+@repr(C) struct Raw {
+    let magic: UInt32
+    let version: UInt16
+    let size: UInt16
+    let seq: UInt64
+    let active: UInt8
+    let good: UInt8
+    let state: UInt8
+    let tries: UInt8
+    let spare: UInt8
+    let mode: UInt8
+    let other: UInt16
+    let zero: UInt32
+    let crc: UInt32
+}
+comptime { assert(Type.of(Raw).size == 32, "slot record") }
+
+const MAGIC: UInt32 = 0x4C53_5856 // "VXSL"
+
+public enum Refusal {
+    case trialRunning
+    case badTries
+    case notATrial
+    case notRunning
+    case noSpare
+}
+derive(Eq) for Refusal
+
+public struct Record {
+    public var seq: UInt64
+    public var active: Slot
+    public var good: Slot
+    public var state: State
+    public var tries: UInt8
+    /// The slot that is not good holds the previous system, whole.
+    public var spare: Bool
+    public var mode: Mode
+    /// A UEFI `Boot####` to start once, or `NO_OTHER`.
+    public var other: UInt16
+
+    public static func committed(_ slot: Slot, seq: UInt64) -> Record {
+        Record(
+            seq: seq, active: slot, good: slot, state: .committed, tries: 0, spare: false, mode: .confirmed,
+            other: NO_OTHER
+        )
+    }
+
+    public static func decode(_ data: Span[UInt8]) -> Record? {
+        let r = if let r = data.loadAs[Raw](at: 0) { r } else { return nil }
+        if r.magic != MAGIC || r.version != 1 || r.size != 32 || r.zero != 0 { return nil }
+        if r.crc != digest.crc32(data.slice(from: 0, to: 28)!) || r.tries > 9 || r.spare > 1 { return nil }
+        if let active = Slot.from(raw: r.active) {
+            if let good = Slot.from(raw: r.good) {
+                if let state = State.from(raw: r.state) {
+                    if let mode = Mode.from(raw: r.mode) {
+                        return Record(
+                            seq: r.seq, active: active, good: good, state: state, tries: r.tries,
+                            spare: r.spare == 1, mode: mode, other: r.other
+                        )
+                    }
+                }
+            }
+        }
+        nil
+    }
+
+    public func encode() -> [SECTOR]UInt8 {
+        var sector: [SECTOR]UInt8 = [0; SECTOR]
+        var w = bytes.Writer.over(sector.mutSpan())
+        w.u32(MAGIC)
+        w.u16(1)
+        w.u16(32)
+        w.u64(self.seq)
+        w.u8(self.active.rawValue)
+        w.u8(self.good.rawValue)
+        w.u8(self.state.rawValue)
+        w.u8(self.tries)
+        w.u8(if self.spare { 1 } else { 0 })
+        w.u8(self.mode.rawValue)
+        w.u16(self.other)
+        w.u32(0)
+        let crc = digest.crc32(w.written())
+        w.u32(crc)
+        sector
+    }
+
+    /// Both slots' states collapse onto `slot`, which is what now works.
+    inout func fallBack(to slot: Slot) {
+        self.active = slot
+        self.good = slot
+        self.state = .failed
+        self.tries = 0
+        self.spare = false
+    }
+
+    // What `update` does to a record (M5).
+
+    /// The slot that may be written while `running` runs.
+    public func inactive(_ running: Slot) throws(Refusal) -> Slot {
+        if self.state == .trial && self.active == running { throw .trialRunning }
+        running.other()
+    }
+
+    /// The inactive slot is about to be overwritten. A trial staged there ends.
+    public inout func writing(_ running: Slot) throws(Refusal) {
+        let target = try self.inactive(running)
+        self.spare = false
+        if self.active == target {
+            self.active = running
+            self.good = running
+            self.state = .committed
+            self.tries = 0
+        }
+    }
+
+    public inout func stage(_ written: Slot, tries: Int, _ mode: Mode) throws(Refusal) {
+        if tries < 1 || tries > 9 { throw .badTries }
+        self.active = written
+        self.good = written.other()
+        self.state = .trial
+        self.tries = tries.to[UInt8]()
+        self.mode = mode
+        self.spare = false
+    }
+
+    public inout func commit(_ running: Slot) throws(Refusal) {
+        if self.state != .trial { throw .notATrial }
+        if self.active != running { throw .notRunning }
+        self.good = running
+        self.state = .committed
+        self.tries = 0
+        self.spare = true
+    }
+
+    public inout func rollBack(_ running: Slot) throws(Refusal) {
+        if self.state == .trial {
+            // One that runs has failed; one that is only staged is cancelled.
+            self.state = if self.active == running { .failed } else { .committed }
+            self.active = self.good
+            self.tries = 0
+            self.spare = false
+        } else if self.spare {
+            self.active = self.good.other()
+            self.good = self.active
+            self.state = .committed
+        } else {
+            throw .noSpare
+        }
+    }
+}
+
+/// The record in force, of its two copies, and which copy to write next. Without
+/// a valid copy there is none, and copy 0 is next.
+public func newer(_ copy0: Span[UInt8], _ copy1: Span[UInt8]) -> (Record?, Int) {
+    let a = Record.decode(copy0)
+    let b = Record.decode(copy1)
+    if let first = a {
+        if let second = b {
+            if second.seq > first.seq { return (second, 0) }
+        }
+        return (first, 1)
+    }
+    (b, 0)
+}
+
+public struct World {
+    public var record: Record?
+    /// The manifests' build numbers, 0 if unreadable.
+    public var build: [2]UInt64
+    /// Writing the record has failed.
+    public var unwritable: Bool
+    /// A bit for each slot that did not verify or start.
+    private var broken: UInt8
+
+    public static func of(_ record: Record?, build: [2]UInt64) -> World {
+        World(record: record, build: build, unwritable: false, broken: 0)
+    }
+
+    private func whole(_ s: Slot) -> Bool { self.broken & s.bit() == 0 }
+
+    /// The newest slot that has not been given up.
+    private func newest() -> Slot? {
+        if self.whole(.a) && self.whole(.b) { return if self.build[1] > self.build[0] { .b } else { .a } }
+        if self.whole(.a) { .a } else if self.whole(.b) { .b } else { nil }
+    }
+
+    public func choose() -> Plan? {
+        let r = if let r = self.record { r } else {
+            if let s = self.newest() { return Plan(slot: s, trial: false, write: nil) }
+            return nil
+        }
+        var next = r
+        if r.state == .trial {
+            // A try that cannot be counted is not started.
+            if r.tries > 0 && self.whole(r.active) && !self.unwritable {
+                next.tries -= 1
+                return Plan(slot: r.active, trial: true, write: next)
+            }
+        } else if self.whole(r.active) {
+            return Plan(slot: r.active, trial: false, write: nil)
+        }
+        let back = if r.state == .trial { r.good } else { r.active.other() }
+        let slot: Slot? = if self.whole(back) { back } else if r.state == .trial { self.newest() } else { nil }
+        if let s = slot {
+            next.fallBack(to: s)
+            let write: Record? = if self.unwritable { nil } else { next }
+            return Plan(slot: s, trial: false, write: write)
+        }
+        nil
+    }
+
+    /// The boot stage of `slot` returned, or its files did not verify. The next
+    /// `choose` moves on. `true` if the record changed and must be written.
+    public inout func giveUp(_ slot: Slot) -> Bool {
+        self.broken = self.broken | slot.bit()
+        var r = if let r = self.record { r } else { return false }
+        if self.unwritable || r.state != .trial || r.active != slot { return false }
+        let good = if self.whole(r.good) { r.good } else if let s = self.newest() { s } else { return false }
+        r.fallBack(to: good)
+        self.record = r
+        true
+    }
+}
+
+public struct Plan {
+    public let slot: Slot
+    public let trial: Bool
+    /// Stored, with `seq` one higher, before the slot is read.
+    public let write: Record?
+}

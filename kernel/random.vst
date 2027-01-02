@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The kernel's generator (M01-4 §4.9): ChaCha20 under a leaf lock, rekeyed after every
+// draw. Reads need a real source to have seeded it.
+module kernel.random
+forbid RawMemory, Mmio, Asm, Extern
+
+import kernel.lock
+
+struct State {
+    var key: [8]UInt32
+    var ready: Bool
+
+    /// Replaces the key with the generator's next output.
+    inout func rekey() {
+        let next = block(self.key, 0, [1, 0, 0])
+        for i in 0..<8 { self.key[i] = next[i] }
+    }
+}
+static STATE: lock.Lock[State, lock.LEAF] = lock.Lock.of(State(key: [0; 8], ready: false))
+
+func rotate(_ v: UInt32, _ n: Int) -> UInt32 {
+    let rest = 32 - n
+    v << n | v >> rest
+}
+
+func quarter(_ w: inout [16]UInt32, _ a: Int, _ b: Int, _ c: Int, _ d: Int) {
+    w[a] = w[a] &+ w[b]
+    w[d] = rotate(w[d] ^ w[a], 16)
+    w[c] = w[c] &+ w[d]
+    w[b] = rotate(w[b] ^ w[c], 12)
+    w[a] = w[a] &+ w[b]
+    w[d] = rotate(w[d] ^ w[a], 8)
+    w[c] = w[c] &+ w[d]
+    w[b] = rotate(w[b] ^ w[c], 7)
+}
+
+/// One block of ChaCha20 (RFC 8439), as its little-endian words.
+public func block(_ key: [8]UInt32, _ counter: UInt32, _ nonce: [3]UInt32) -> [16]UInt32 {
+    let start: [16]UInt32 = [
+        0x6170_7865, 0x3320_646E, 0x7962_2D32, 0x6B20_6574, key[0], key[1], key[2], key[3], key[4], key[5], key[6],
+        key[7], counter, nonce[0], nonce[1], nonce[2],
+    ]
+    var w = copy start
+    for _ in 0..<10 {
+        for i in 0..<4 { quarter(&w, i, 4 + i, 8 + i, 12 + i) }
+        for i in 0..<4 { quarter(&w, i, 4 + (i + 1) % 4, 8 + (i + 2) % 4, 12 + (i + 3) % 4) }
+    }
+    for i in 0..<16 { w[i] = w[i] &+ start[i] }
+    w
+}
+
+/// Mixes in bytes. A seed from a real source makes the generator ready.
+public func add(_ bytes: Span[UInt8], real: Bool, _ k: inout lock.Held[0]) {
+    STATE.hold(&k, { s, _ =>
+        // A key's worth at a time, rekeyed between: nothing that is added can take away
+        // what was there.
+        var at = 0
+        while at < bytes.count {
+            let n = (bytes.count - at).min(32)
+            for i in 0..<n {
+                let byte = bytes[at + i].to[UInt32]()
+                s.key[i / 4] ^= byte << (i % 4 * 8)
+            }
+            s.rekey()
+            at += n
+        }
+        if real { s.ready = true }
+    })
+}
+
+public func isReady(_ k: inout lock.Held[0]) -> Bool { STATE.hold(&k, { s, _ => s.ready }) }
+
+public func read(_ out: sink MutSpan[UInt8], _ k: inout lock.Held[0]) {
+    STATE.hold(&k, { s, _ =>
+        for i in 0..<(out.count + 63) / 64 {
+            let w = block(s.key, i.to[UInt32](), [0, 0, 0])
+            for j in 0..<(out.count - i * 64).min(64) {
+                out[i * 64 + j] = (w[j / 4] >> (j % 4 * 8) & 0xFF).to[UInt8]()
+            }
+        }
+        s.rekey()
+    })
+}

@@ -1,0 +1,692 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The first program of the M1 boot tests (M01 exit criteria): it makes domains and
+// threads, maps and protects memory, exhausts a budget, faults, sees everything reaped,
+// and reports one line for each check.
+module userboot
+forbid RawMemory, Mmio, Asm
+
+import base.abi
+import base.bootimg
+import base.sys
+import std.fmt
+import std.text
+import userboot.machine
+
+typealias Status = abi.Status
+const PAGE: UInt64 = abi.PAGE64
+const RW: UInt32 = abi.READ | abi.WRITE
+const RX: UInt32 = abi.READ | abi.EXEC
+
+// Where a child has its things.
+const CHILD_STACK: UInt64 = 0x4000_0000
+const CHILD_REPORT: UInt64 = 0x4100_0000
+const HAMMERED: UInt64 = 0x4300_0000
+const KERNEL: UInt64 = 0xFFFF_FFC0_0008_0000 // where the kernel is on arm64, and nothing on amd64
+const HIGH: UInt64 = 0xFFFF_8000_0000_0000
+
+// ---- reporting ----
+
+typealias Line = text.FixedText[abi.LOG_TEXT]
+
+func say(_ parts: Span[StrConst]) {
+    var l = Line.empty()
+    for p in parts { _ = l.append(p.str().bytes()) }
+    sys.log(1, l.bytes())
+}
+func sayNumbers(_ a: Str, _ x: UInt64, _ b: Str, _ y: UInt64? = nil, _ c: Str = "") {
+    var l = Line.empty()
+    _ = l.append(a.bytes())
+    _ = fmt.decimal(&l, x.to[UInt]())
+    _ = l.append(b.bytes())
+    if let v = y { _ = fmt.decimal(&l, v.to[UInt]()) }
+    _ = l.append(c.bytes())
+    sys.log(1, l.bytes())
+}
+
+@panic_handler @nopanic func onPanic(_ file: StrConst, _ line: UInt32) -> Never {
+    sys.log(0, file.str().bytes())
+    let digits: [5]UInt8 = [
+        digit(line / 10_000), digit(line / 1000), digit(line / 100), digit(line / 10), digit(line),
+    ]
+    sys.log(0, digits.span())
+    sys.exitDomain(99)
+}
+
+@nopanic func digit(_ n: UInt32) -> UInt8 { 48 &+ (n % 10).toWrapping[UInt8]() }
+
+static FAILED: Atomic[UInt32] = Atomic(0)
+
+func expect(_ ok: Bool, _ what: StrConst) {
+    if !ok {
+        say(["userboot: failed: ", what].span())
+        FAILED.store(1)
+    }
+}
+/// That a call is refused, and why.
+func expectRefused[T: Discardable](_ want: Status, _ what: StrConst, _ body: nonescaping () throws(Status) -> T) {
+    do {
+        _ = try body()
+        expect(false, what)
+    } catch let e { expect(e == want, what) }
+}
+
+// ---- time ----
+
+func support(_ word: Int) -> UInt64 { machine.peek(abi.SUPPORT_PAGE + word.to[UInt64]() * 8) }
+
+struct Deadline {
+    let end: UInt64
+    static func after(ms: UInt64) -> Deadline {
+        Deadline(end: machine.counter() + support(abi.support.COUNTER_HZ) / 1000 * ms)
+    }
+    func passed() -> Bool { machine.counter() > self.end }
+}
+/// Yields until it is so, or for too long.
+func wait(ms: UInt64, _ until: nonescaping () -> Bool) -> Bool {
+    let d = Deadline.after(ms: ms)
+    while !until() {
+        if d.passed() { return false }
+        sys.yield_()
+    }
+    true
+}
+
+// ---- threads ----
+
+/// What a thread does. It is the top byte of its argument; the rest is a number, which
+/// keeps its sign.
+enum Role: UInt8 {
+    case exhausts = 1
+    case faults = 2
+    case spins = 3
+    case steps = 4
+    case hostile = 5
+    case hammers = 6
+    case asks = 7
+    case counts = 8
+    case meets = 9
+    case registers = 10
+    case leaves = 11
+    case ports = 12
+}
+
+// Safety: where `threadEntry` goes, with the argument that `start` made.
+@extern("C") public func run(_ argument: UInt64) -> Never {
+    let low = argument & 0xFF_FFFF_FFFF_FFFF
+    let n = if low >> 55 & 1 != 0 { low | 0xFF << 56 } else { low }
+    let role = Role.from(raw: (argument >> 56).to[UInt8]())
+    if let r = role {
+        match r {
+            case .exhausts: exhausts()
+            case .faults: machine.poke(n, 1)
+            case .spins: while true { machine.add(CHILD_REPORT + VALUE, 1) }
+            case .steps: {
+                machine.step()
+                sys.exitDomain(8)
+            }
+            case .hostile: hostile(n)
+            case .hammers: hammers(n)
+            case .asks: machine.askTables()
+            case .ports: machine.readPort()
+            case .counts: {
+                while STOP.load() == 0 { _ = SPINS.fetchAdd(1) }
+                sys.exitThread(7)
+            }
+            case .meets: meets(n.to[Int]())
+            case .registers: keepsRegisters(n)
+            case .leaves: {
+                for _ in 0..<(n % 5).to[Int]() { sys.yield_() }
+                sys.exitThread(n)
+            }
+        }
+    }
+    sys.exitDomain(0)
+}
+
+func start(_ d: sys.Domain, _ c: sys.Context, _ role: Role, _ n: UInt64, stack: UInt64) throws(Status) -> sys.Thread {
+    let argument = role.rawValue.to[UInt64]() << 56 | n & 0xFF_FFFF_FFFF_FFFF
+    let t = try sys.Thread.create(d, c, entry: machine.entry(), stack: stack, argument: argument)
+    try t.start()
+    t
+}
+
+func waitExit(_ t: sys.Thread, _ code: UInt64) throws(Status) {
+    let d = Deadline.after(ms: 10_000)
+    var p = try t.progress()
+    while p.state != .exited && !d.passed() {
+        sys.yield_()
+        p = try t.progress()
+    }
+    expect(p.state == .exited && p.code == code, "a thread exits with its code")
+}
+
+// ---- a child domain that runs this same program ----
+
+// The words of a report.
+const DONE: UInt64 = 0
+const VALUE: UInt64 = 8
+
+/// What the checks have in common.
+unique struct Bench {
+    let me: sys.Domain
+    /// The top of 32 KiB of stacks.
+    let stacks: UInt64
+    let reportMemory: sys.Memory
+    let report: UInt64
+
+    func clear() {
+        machine.poke(self.report + DONE, 0)
+        machine.poke(self.report + VALUE, 0)
+    }
+    func done() -> UInt64 { machine.peek(self.report + DONE) }
+    func value() -> UInt64 { machine.peek(self.report + VALUE) }
+
+    /// A domain with a copy of this image at the same addresses, so that the code runs
+    /// there unchanged, a stack and the report.
+    func child(pages: UInt64 = 512) throws(Status) -> sys.Domain {
+        let d = try sys.Domain.create(authority: abi.AUTH_LOG, priority: 8, pages: pages)
+        for p in machine.parts() {
+            let n = (p.to - p.from) / PAGE
+            if n == 0 { continue }
+            let m = try sys.Memory.create(pages: n, flags: if p.access & abi.EXEC != 0 { abi.MEM_EXEC } else { 0 })
+            if true {
+                let here = try self.me.map(m, pages: n, RW)
+                machine.copyWords(from: p.from, to: here.address, bytes: n * PAGE)
+            }
+            _ = (try d.map(m, pages: n, at: p.from, p.access)).keep()
+        }
+        let stack = try sys.Memory.create(pages: 4)
+        _ = (try d.map(stack, pages: 4, at: CHILD_STACK, RW)).keep()
+        _ = (try d.map(self.reportMemory, pages: 1, at: CHILD_REPORT, RW)).keep()
+        d
+    }
+    func childWith(_ role: Role, _ n: UInt64 = 0) throws(Status) -> sys.Domain {
+        let d = try self.child()
+        try startIn(d, role, n)
+        d
+    }
+}
+func startIn(_ d: sys.Domain, _ role: Role, _ n: UInt64) throws(Status) {
+    let c = try sys.Context.create(abi.TIMESHARE)
+    _ = try start(d, c, role, n, stack: CHILD_STACK + 4 * PAGE)
+}
+
+/// Waits for the domain to be dead, and says why it is.
+func waitDead(_ d: sys.Domain) throws(Status) -> sys.Life {
+    let end = Deadline.after(ms: 10_000)
+    while true {
+        let l = try d.life()
+        if l.cause != .live || end.passed() { return l }
+        sys.yield_()
+    }
+}
+func expectDead(_ d: sys.Domain, _ cause: abi.Cause, _ code: UInt64?, _ what: StrConst) throws(Status) {
+    let l = try waitDead(d)
+    expect(l.cause == cause && l.code == (code ?? l.code), what)
+}
+const UNMAPPED: UInt64 = abi.END_FAULT | 1 // abi.Fault.unmapped
+
+// ---- what runs in a child ----
+
+func exhausts() -> Never {
+    machine.poke(CHILD_REPORT + VALUE, 0) // its page tables are paid for while there is budget
+    var made: UInt64 = 0
+    var why: UInt64 = 0
+    while made < 10_000 {
+        // The raw call: these handles stay open.
+        let r = sys.raw(abi.Op.memCreate.rawValue, [0, 0, 16, abi.MEM_EAGER.to[UInt64](), 0, 0])
+        if r.status != 0 {
+            why = r.status.to[UInt64]()
+            break
+        }
+        made += 1
+    }
+    machine.poke(CHILD_REPORT + VALUE, made)
+    machine.poke(CHILD_REPORT + DONE, why)
+    sys.exitDomain(5)
+}
+
+/// Reads one address for as long as it may. `DONE` counts values that were not the one
+/// that it was given.
+func hammers(_ at: UInt64) -> Never {
+    while true {
+        if machine.peek(at) != 1 { machine.add(CHILD_REPORT + DONE, 1) }
+        machine.add(CHILD_REPORT + VALUE, 1)
+    }
+}
+
+func next(_ seed: inout UInt64) -> UInt64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seed
+}
+
+const ODD: [14]UInt64 = [
+    0, 1, 8, 4095, 4096, 0xFFFF_FFFF, UInt64.max, UInt64.max - 7, CHILD_REPORT, CHILD_REPORT + PAGE - 3,
+    abi.SUPPORT_PAGE, abi.USER_HIGH - 1, KERNEL, HIGH,
+]
+
+/// Calls with whatever comes, from a domain that may break only itself.
+func hostile(_ from: UInt64) -> Never {
+    var seed = from
+    for _ in 0..<20_000 {
+        let op = (next(&seed) % (abi.OPS + 4).to[UInt64]()).to[UInt32]()
+        if op == abi.Op.threadExit.rawValue || op == abi.Op.domainExit.rawValue || op == abi.Op.yield.rawValue { continue }
+        var a: [6]UInt64 = [0; 6]
+        for k in 0..<6 {
+            let n = next(&seed)
+            a[k] = match n % 3 { case 0: n % 64; case 1: ODD[(n / 3 % 14).to[Int]()]; case _: n }
+        }
+        // A new thread would start somewhere arbitrary and end the run early.
+        if op == abi.Op.threadCreate.rawValue { a[2] = 0 }
+        _ = sys.raw(op, a)
+    }
+    machine.poke(CHILD_REPORT + DONE, 1)
+    sys.exitDomain(6)
+}
+
+// ---- what runs in threads here ----
+
+static STOP: Atomic[UInt32] = Atomic(0)
+static SPINS: Atomic[UInt64] = Atomic(0)
+static ARRIVED: [2]Atomic[UInt32] = [Atomic(0); 2]
+static MET: Atomic[UInt32] = Atomic(0)
+static LOST: Atomic[UInt32] = Atomic(0)
+
+/// Two fixed threads of one priority wait for each other: only on two cores at once can
+/// both arrive.
+func meets(_ i: Int) -> Never {
+    ARRIVED[i].store(1)
+    let d = Deadline.after(ms: 2000)
+    while ARRIVED[1 - i].load() == 0 && !d.passed() {}
+    if ARRIVED[1 - i].load() != 0 { _ = MET.fetchAdd(1) }
+    sys.exitThread(0)
+}
+
+/// Its own values in every register, many times, while others do the same.
+func keepsRegisters(_ seed: UInt64) -> Never {
+    var given: [machine.WORDS]UInt64 = [0; machine.WORDS]
+    for round in 0..<200 {
+        for i in 0..<machine.WORDS {
+            given[i] = (seed << 56) + (round.to[UInt64]() << 32) + i.to[UInt64]() * 0x0101_0101 + 1
+        }
+        var got: [machine.WORDS]UInt64 = [0; machine.WORDS]
+        machine.probe(given, &got)
+        for i in 0..<machine.WORDS { if machine.isKept(i) && given[i] != got[i] { _ = LOST.fetchAdd(1) } }
+    }
+    sys.exitThread(0)
+}
+
+// ---- the checks ----
+
+func handles(_ b: Bench) throws(Status) {
+    var old: UInt64 = 0
+    if true {
+        let m = try sys.Memory.create(pages: 4)
+        old = m.handle.name
+        let i = try m.handle.info()
+        expect(i.kind == abi.Kind.memory.rawValue.to[UInt32]() && i.size == 4, "info of a memory")
+        let weak = try m.handle.duplicate(rights: abi.rights.INSPECT)
+        let r = sys.raw(abi.Op.map.rawValue, [b.me.handle.name, weak.name, 0, PAGE, 0, abi.READ.to[UInt64]()])
+        expect(r.status == Status.noRights.rawValue, "a weak handle maps nothing")
+    }
+    let r = sys.raw(abi.Op.info.rawValue, [old, 0, 0, 0, 0, 0])
+    expect(r.status == Status.badHandle.rawValue, "a closed handle is gone")
+}
+
+func memory(_ b: Bench) throws(Status) {
+    if true {
+        let m = try sys.Memory.create(pages: 64)
+        expectRefused(.invalid, "writable code", { => _ = try b.me.map(m, pages: 1, RW | abi.EXEC) })
+        let p = try b.me.map(m, pages: 64, RW)
+        for i in 0..<64 {
+            let at = p.address + i.to[UInt64]() * PAGE
+            expect(machine.peek(at) == 0, "new memory is zero")
+            machine.poke(at, i.to[UInt64]())
+        }
+        try b.me.protect(p.address, pages: 64, abi.READ)
+        for i in 0..<64 {
+            expect(machine.peek(p.address + i.to[UInt64]() * PAGE) == i.to[UInt64](), "protected memory stays")
+        }
+        try b.me.protect(p.address, pages: 1, RW)
+        machine.poke(p.address, 200)
+    }
+    if true {
+        let grows = try sys.Memory.create(pages: 0, flags: abi.MEM_RESIZABLE, most: 4096)
+        _ = try grows.resize(1000)
+        let p = try b.me.map(grows, pages: 4096, RW)
+        var i: UInt64 = 0
+        while i < 1000 {
+            machine.poke(p.address + i * PAGE, 1)
+            i += 7
+        }
+        expect((try grows.resize(2)) == 1000, "resize gives the old size")
+        expect(machine.peek(p.address) == 1, "what is left stays")
+    }
+    _ = try sys.Memory.create(pages: 600, flags: abi.MEM_EAGER)
+}
+
+/// Code written through one mapping runs through another.
+func code(_ b: Bench) throws(Status) {
+    let m = try sys.Memory.create(pages: 1, flags: abi.MEM_EXEC)
+    let w = try b.me.map(m, pages: 1, RW)
+    machine.poke(w.address, machine.CODE[1].to[UInt64]() << 32 | machine.CODE[0].to[UInt64]())
+    let x = try b.me.map(m, pages: 1, RX)
+    expect(machine.callCode(x.address) == 42, "the code runs")
+}
+
+func supportPage(_ b: Bench) throws(Status) {
+    var bytes: [16]UInt8 = [0; 16]
+    try sys.random(bytes.mutSpan())
+    var any: UInt8 = 0
+    for x in bytes { any |= x }
+    expect(any != 0, "random bytes")
+    expect(support(abi.support.ABI_STAMP) == abi.STAMP, "the kernel has this interface")
+    expect(support(abi.support.COUNTER_KIND) == machine.COUNTER_KIND, "the kind of counter")
+    let time = support(abi.support.FRAMES_TIME)
+    expect(time != 0 && time <= machine.counter(), "the time of the frame counts")
+    var busy: UInt64 = 0
+    for i in 0..<support(abi.support.CORES).to[Int]() {
+        let core = abi.support.CORE + i * abi.support.CORE_WORDS
+        while true {
+            let before = support(core + abi.support.SEQUENCE)
+            let ns = support(core + abi.support.BUSY_NS) + support(core + abi.support.RUNNING)
+            if before % 2 == 0 && before == support(core + abi.support.SEQUENCE) {
+                busy += ns
+                break
+            }
+        }
+    }
+    expect(busy != 0, "some core was busy")
+    expectRefused(.invalid, "the support page is not writable", { => try b.me.protect(abi.SUPPORT_PAGE, pages: 1, RW) })
+    expectRefused(.invalid, "the support page stays", { => try b.me.unmap(abi.SUPPORT_PAGE, pages: 1) })
+}
+
+func threadsRun(_ b: Bench) throws(Status) {
+    STOP.store(0)
+    let c = try sys.Context.create(abi.TIMESHARE)
+    let t = try start(b.me, c, .counts, 0, stack: b.stacks)
+    expect(wait(ms: 5000, { => SPINS.load() != 0 }), "a second thread runs")
+    STOP.store(1)
+    try waitExit(t, 7)
+}
+
+func registers(_ b: Bench) throws(Status) {
+    let (c0, c1) = (try sys.Context.create(abi.TIMESHARE), try sys.Context.create(abi.TIMESHARE))
+    let x = try start(b.me, c0, .registers, 1, stack: b.stacks)
+    let y = try start(b.me, c1, .registers, 2, stack: b.stacks - 4 * PAGE)
+    try waitExit(x, 0)
+    try waitExit(y, 0)
+    expect(LOST.load() == 0, "every register is kept")
+}
+
+/// Nothing privileged can be asked for as the state that a thread returns to.
+func returnState(_ b: Bench) throws(Status) {
+    if true {
+        let c = try sys.Context.create(abi.TIMESHARE)
+        let entry = machine.entry()
+        for bad in [KERNEL, HIGH, 0x8000_0000_0000, abi.USER_HIGH, UInt64.max] {
+            let at = bad & ~15
+            expectRefused(.invalid, "a bad entry", { =>
+                _ = try sys.Thread.create(b.me, c, entry: at, stack: b.stacks, argument: 0)
+            })
+            expectRefused(.invalid, "a bad stack", { =>
+                _ = try sys.Thread.create(b.me, c, entry: entry, stack: at, argument: 0)
+            })
+            expectRefused(.invalid, "a bad thread pointer", { =>
+                _ = try sys.Thread.create(b.me, c, entry: entry, stack: b.stacks, argument: 0, tls: bad)
+            })
+            expectRefused(.invalid, "a bad own thread pointer", { => try sys.setTls(bad) })
+        }
+    }
+    let d = try b.childWith(.steps)
+    try expectDead(d, .exit, 8, "a call with the trap flag set")
+}
+
+func cores(_ b: Bench) throws(Status) {
+    expect(support(abi.support.CORES) >= 2, "several cores")
+    let (c0, c1) = (try sys.Context.create(abi.FIXED), try sys.Context.create(abi.FIXED))
+    let x = try start(b.me, c0, .meets, 0, stack: b.stacks)
+    let y = try start(b.me, c1, .meets, 1, stack: b.stacks - 4 * PAGE)
+    try waitExit(x, 0)
+    try waitExit(y, 0)
+    expect(MET.load() == 2, "two threads run at once")
+}
+
+func throttle(_ b: Bench) throws(Status) {
+    STOP.store(0)
+    let c = try sys.Context.create(abi.TIMESHARE, budget: 1000, period: 40_000)
+    let t = try start(b.me, c, .counts, 0, stack: b.stacks)
+    let begin = machine.counter()
+    let d = Deadline.after(ms: 400)
+    var seen = false
+    while !d.passed() {
+        if (try t.progress()).state == .throttled { seen = true }
+        sys.yield_()
+    }
+    expect(seen, "a thread is throttled")
+    // Reported, not judged: no timing decides a run under emulation (F-platform-24).
+    let ran = (try t.progress()).ran
+    let elapsed = (machine.counter() - begin) / (support(abi.support.COUNTER_HZ) / 1_000_000)
+    sayNumbers("userboot: a 1 ms in 40 ms budget used ", ran / 1000, " of ", elapsed, " us")
+    STOP.store(1)
+    try waitExit(t, 7)
+}
+
+/// As many threads as there is memory for wait for their budgets at once: the kernel
+/// keeps them in order however many they are, and ends them all.
+func manyThrottled(_ b: Bench) throws(Status) {
+    b.clear()
+    let d = try b.child(pages: 40_000)
+    for _ in 0..<3000 {
+        let c = try sys.Context.create(abi.TIMESHARE, budget: 100, period: 1_000_000)
+        _ = try start(d, c, .spins, 0, stack: CHILD_STACK + 4 * PAGE)
+    }
+    expect(wait(ms: 20_000, { => b.value() != 0 }), "they run")
+    try d.kill(4)
+    try expectDead(d, .killed, 4, "a domain with 3000 throttled threads ends")
+}
+
+func budget(_ b: Bench) throws(Status) {
+    b.clear()
+    let d = try b.childWith(.exhausts)
+    try expectDead(d, .exit, 5, "a domain without budget goes on")
+    expect(b.done() == Status.budget.rawValue.to[UInt64]() && b.value() > 0 && b.value() < 32, "the budget ends")
+}
+
+func faults(_ b: Bench) throws(Status) {
+    let d = try b.childWith(.faults, 0x6000_0000)
+    try expectDead(d, .fault, UNMAPPED, "a write to nothing")
+    let e = try b.childWith(.faults, KERNEL)
+    try expectDead(e, .fault, nil, "a write to the kernel")
+}
+
+/// A child that spins, killed: its threads end wherever they are.
+func kills(_ b: Bench) throws(Status) {
+    for i in 0..<12 {
+        b.clear()
+        let d = try b.child()
+        for _ in 0..<6 { try startIn(d, .spins, 0) }
+        if i % 3 == 0 { expect(wait(ms: 5000, { => b.value() != 0 }), "a child spins") }
+        try d.kill(3)
+        try expectDead(d, .killed, 3, "a killed domain")
+    }
+}
+
+func hostileArguments(_ b: Bench) throws(Status) {
+    let places: [5]UInt64 = [0, abi.SUPPORT_PAGE + 3 * PAGE, KERNEL, HIGH, UInt64.max - 3]
+    for bad in places {
+        let l = sys.raw(abi.Op.logWrite.rawValue, [1, bad, 8, 0, 0, 0])
+        let r = sys.raw(abi.Op.randomRead.rawValue, [bad, 8, 0, 0, 0, 0])
+        expect(l.status == Status.invalid.rawValue && r.status == Status.invalid.rawValue, "a bad address")
+    }
+    b.clear()
+    let d = try b.childWith(.hostile, 0x79_B97F_4A7C_15)
+    try expectDead(d, .exit, 6, "a hostile domain ends itself")
+    expect(b.done() == 1, "a hostile domain gets to its end")
+}
+
+/// Threads made, run and ended on every core at once.
+func churn(_ b: Bench) throws(Status) {
+    for round in 0..<40 {
+        var made: [6]sys.Thread? = [nil; 6]
+        for i in 0..<6 {
+            let c = try sys.Context.create(abi.TIMESHARE)
+            made[i] = try start(b.me, c, .leaves, (round + i).to[UInt64](), stack: b.stacks - i.to[UInt64]() * PAGE)
+        }
+        for i in 0..<6 { if let t = sink made[i].take() { try waitExit(t, (round + i).to[UInt64]()) } }
+    }
+}
+
+/// Unmapped under a reader on another core, then the frame used again: the reader faults
+/// and never sees the new contents.
+func shootdown(_ b: Bench) throws(Status) {
+    for _ in 0..<8 {
+        b.clear()
+        let d = try b.child()
+        if true {
+            let m = try sys.Memory.create(pages: 1)
+            if true {
+                let here = try b.me.map(m, pages: 1, RW)
+                machine.poke(here.address, 1)
+            }
+            _ = (try d.map(m, pages: 1, at: HAMMERED, abi.READ)).keep()
+            try startIn(d, .hammers, HAMMERED)
+            expect(wait(ms: 5000, { => b.value() >= 1000 }), "a reader reads")
+            try d.unmap(HAMMERED, pages: 1)
+        }
+        let next = try sys.Memory.create(pages: 1, flags: abi.MEM_EAGER)
+        let here = try b.me.map(next, pages: 1, RW)
+        machine.poke(here.address, 2)
+        try expectDead(d, .fault, UNMAPPED, "the reader faults")
+        expect(b.done() == 0, "the reader saw nothing else")
+    }
+}
+
+/// What must be bounded however much there is (F-kernel-12): a domain with its mapping and
+/// handle tables filled, unmapped in one call and then killed. The kernel reports the
+/// longest that it stayed masked.
+func fullTables(_ b: Bench) throws(Status) {
+    b.clear()
+    let d = try b.child(pages: 4096)
+    try startIn(d, .spins, 0)
+    let m = try sys.Memory.create(pages: 1, flags: abi.MEM_EAGER)
+    let at: UInt64 = 0x6000_0000
+    for i in 0..<4096 { _ = (try d.map(m, pages: 1, at: at + 2 * i.to[UInt64]() * PAGE, abi.READ)).keep() }
+    for _ in 0..<8000 { _ = try m.handle.give(d, rights: abi.rights.INSPECT) }
+    try d.unmap(at, pages: 2 * 4096)
+    try d.kill(2)
+    try expectDead(d, .killed, 2, "a full domain ends")
+    _ = try sys.Memory.create(pages: 8192, flags: abi.MEM_EAGER)
+}
+
+func umip(_ b: Bench) throws(Status) {
+    let d = try b.childWith(.asks)
+    try expectDead(d, .fault, nil, "user mode asks for the tables")
+}
+
+func ports(_ b: Bench) throws(Status) {
+    let d = try b.childWith(.ports)
+    try expectDead(d, .fault, nil, "user mode reads a port")
+}
+
+/// Every frame that a domain used comes back.
+func reap(_ b: Bench) throws(Status) {
+    var before: UInt64 = 0
+    for round in 0..<3 {
+        if true {
+            let d = try b.childWith(.exhausts)
+            _ = try waitDead(d)
+        }
+        // The first round lets the pools grow and the ones before it go.
+        if round == 0 {
+            _ = wait(ms: 500, { => false })
+            before = support(abi.support.FRAMES_FREE)
+        } else {
+            expect(wait(ms: 10_000, { => support(abi.support.FRAMES_FREE) >= before }), "every frame comes back")
+        }
+    }
+}
+
+/// The record that a previous boot left.
+func panicRecord(_ b: Bench, _ m: sys.Memory) throws(Status) {
+    let p = try b.me.map(m, pages: 16, RW)
+    expect(machine.peek(p.address) & 0xFFFF_FFFF == 0x5250_5856, "a panic record") // "VXPR"
+}
+
+/// What the loader found beside the slots, packed by the boot stage.
+func nodeFiles(_ b: Bench, _ m: sys.Memory) throws(Status) {
+    let p = try b.me.map(m, pages: (try m.handle.info()).size, abi.READ)
+    if let image = bootimg.Image.open(machine.bytes(p)) {
+        let name = image.find(b"hostname".span()) ?? b"".span()
+        expect(text.equal(name, b"vectra-test\n".span()), "a node file")
+        expect(image.find(b"empty".span()) != nil, "an empty node file")
+    } else { expect(false, "the node files are an image") }
+}
+
+/// The cheapest call: in, look up the thread, out.
+func benchNullCall() {
+    var best = UInt64.max
+    for _ in 0..<8 {
+        let begin = machine.counter()
+        for _ in 0..<10_000 { _ = sys.threadSelf() }
+        best = best.min(machine.counter() - begin)
+    }
+    sayNumbers("vx-bench: kernel.null_call ", best * 100_000 / support(abi.support.COUNTER_HZ), " ns")
+}
+
+func check(_ name: StrConst, _ b: Bench, _ body: fn(Bench) throws(Status) -> Unit) {
+    do { try body(b) } catch let e { sayNumbers("userboot: failed: a call gave ", e.rawValue.to[UInt64](), ""); FAILED.store(1) }
+    verdict(name)
+}
+func verdict(_ name: StrConst) {
+    say(["vx-check: ", name, if FAILED.exchange(0) != 0 { " fail" } else { " pass" }].span())
+}
+
+func bench(_ me: sink sys.Domain) throws(Status) -> Bench {
+    let stacks = try sys.Memory.create(pages: 8)
+    let top = (try me.map(stacks, pages: 8, RW)).keep() + 8 * PAGE
+    let m = try sys.Memory.create(pages: 1)
+    let report = (try me.map(m, pages: 1, RW)).keep()
+    Bench(me: me, stacks: top, reportMemory: m, report: report)
+}
+
+// Safety: where `_start` goes, with the address of what the kernel gives the program.
+@extern("C") public func main(_ given: UInt64) -> Never {
+    sayNumbers("userboot: up on ", support(abi.support.CORES), " cores")
+    let made = try? bench(sys.Domain.own(machine.peek(given)))
+    if let b = made {
+        if let m = sys.Memory.given(machine.peek(given + 48)) {
+            do { try panicRecord(b, m) } catch { expect(false, "the panic record can be mapped") }
+            verdict("panic.record-handed-on")
+        }
+        if let m = sys.Memory.given(machine.peek(given + 32)) {
+            do { try nodeFiles(b, m) } catch { expect(false, "the node files can be mapped") }
+        } else { expect(false, "there are node files") }
+        verdict("boot.node-files")
+        check("abi.handles", b, handles)
+        benchNullCall()
+        check("memory.map-protect-resize", b, memory)
+        check("memory.publish-code", b, code)
+        check("abi.support-and-random", b, supportPage)
+        check("threads.run", b, threadsRun)
+        check("abi.registers", b, registers)
+        check("threads.return-state", b, returnState)
+        check("sched.several-cores", b, cores)
+        check("sched.budget-throttles", b, throttle)
+        check("domain.budget", b, budget)
+        check("domain.fault", b, faults)
+        check("domain.kill", b, kills)
+        check("abi.hostile-arguments", b, hostileArguments)
+        check("sched.create-yield-exit", b, churn)
+        check("sched.many-throttled", b, manyThrottled)
+        check("memory.shootdown", b, shootdown)
+        check("kernel.full-tables", b, fullTables)
+        if machine.HAS_PORTS { check("cpu.ports", b, ports) }
+        if machine.hasUmip() { check("cpu.umip", b, umip) }
+        check("domain.reap-returns-all", b, reap)
+        sys.exitDomain(0)
+    }
+    panic("no memory to begin with")
+}

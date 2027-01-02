@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// amd64: the ways into the kernel and out of it: from the boot stage, from a program,
+// from a started core.
+@when(cfg.arch == .x86_64 && cfg.os == .freestanding)
+module kernel.entry
+
+import base.abi
+import base.handoff
+import kernel.calls
+import kernel.console
+import kernel.facts
+import kernel.field
+import kernel.lock
+import kernel.machine
+import kernel.main
+import kernel.panic
+import kernel.sched
+import kernel.stacks
+import kernel.thread
+import kernel.trace
+
+const REGS: Int = Type.of(machine.Cpu).field("regs").offset
+const STACK: Int = Type.of(machine.Cpu).field("stack").offset
+const SCRATCH: Int = Type.of(machine.Cpu).field("scratch").offset
+
+// Selectors.
+const KERNEL_CODE: Int = 0x08
+const KERNEL_DATA: Int = 0x10
+const USER_DATA: Int = 0x1B
+const USER_CODE: Int = 0x23
+const TSS: Int = 0x28
+
+// ---- the first instructions ----
+
+const DIRECTORIES: Int = 64
+@noinit @repr(align(4096)) static ROOT: [512]UInt64
+@noinit @repr(align(4096)) static LOW: [512]UInt64
+@noinit @repr(align(4096)) static TOP: [512]UInt64
+@noinit @repr(align(4096)) static KERNEL: [512]UInt64
+@noinit @repr(align(4096)) static BLOCKS: [512 * DIRECTORIES]UInt64
+
+// Safety: entry from the boot stage (platform §3.3): long mode on the firmware's identity
+// map, interrupts off, rdi = BootInfo at region + 64 KiB. Nothing before the jump to the
+// high map reads a `static` that holds an address.
+@naked @section(".text.boot") @extern("C") func _start() {
+    // Safety: as said above.
+    with Asm {
+        asm(sym: [stack: stacks.BOOT, tables: earlyTables, main: startHigh]) {
+            """
+            cli
+            cld
+            mov r15, rdi
+            lea rsp, [rip + {stack} + 16384]
+            call {tables}
+            mov cr3, rax
+            lea r14, [r15 - 0x10000]        // the region
+            movabs r13, 0xffffffff80000000  // KERNEL_BASE
+            lea rax, [rip + 2f]
+            sub rax, r14
+            add rax, r13
+            jmp rax
+            2: lea rsp, [rip + {stack} + 16384]
+            xor ebp, ebp
+            call {main}
+            """
+        }
+    }
+}
+@extern("C") func startHigh() -> Never {
+    // Supervisor code obeys read-only entries, and no-execute ones are honoured.
+    machine.writeMsr(machine.msr.EFER, machine.readMsr(machine.msr.EFER) | 1 << 11)
+    machine.setControl["cr0"](machine.control["cr0"]() | 1 << 16)
+    main.start()
+}
+
+const PRESENT_WRITE: UInt64 = 3
+const LARGE: UInt64 = 0x80
+const GIB: UInt64 = 1 << 30
+
+/// The low 4 GiB and every GiB that holds memory, both at their own addresses and in the
+/// direct map, and the region at its link address, in 2 MiB pages. `kmap` replaces them.
+/// Gives the root.
+@extern("C") func earlyTables(_ at: UInt64) -> UInt64 {
+    // Safety: called once, before anything else uses the tables.
+    with RawMemory {
+        let info = Span.raw(Ptr[handoff.BootInfo].fromAddress(at.to[UInt]()), count: 1)
+        let p = Ptr[handoff.MemoryRange].fromAddress(info[0].ranges.to[UInt]())
+        let ranges = Span.raw(p, count: info[0].rangeCount.to[Int]())
+        let (root, low, top, kernel) = (addr(ROOT[0]), addr(LOW[0]), addr(TOP[0]), addr(KERNEL[0]))
+        for i in 0..<512 {
+            root.offset(by: i).store(0)
+            low.offset(by: i).store(0)
+            top.offset(by: i).store(0)
+            let offset = i.to[UInt64]() << 21
+            let e = if offset < handoff.REGION_SIZE { info[0].kernelRegion + offset | PRESENT_WRITE | LARGE } else { 0 }
+            kernel.offset(by: i).store(e)
+        }
+        var used = 0
+        for g in 0..<512 {
+            let gib = g.to[UInt64]()
+            if used == DIRECTORIES || g >= 4 && !hasMemory(ranges, gib) { continue }
+            let d = addr(BLOCKS[0]).offset(by: used * 512)
+            for i in 0..<512 { d.offset(by: i).store(gib * GIB + (i.to[UInt64]() << 21) | PRESENT_WRITE | LARGE) }
+            low.offset(by: g).store(d.address.to[UInt64]() | PRESENT_WRITE)
+            used += 1
+        }
+        top.offset(by: 510).store(kernel.address.to[UInt64]() | PRESENT_WRITE)
+        root.store(low.address.to[UInt64]() | PRESENT_WRITE)
+        root.offset(by: 256).store(low.address.to[UInt64]() | PRESENT_WRITE)
+        root.offset(by: 511).store(top.address.to[UInt64]() | PRESENT_WRITE)
+        root.address.to[UInt64]()
+    }
+}
+
+/// Is any of the GiB memory that the firmware listed as RAM?
+func hasMemory(_ ranges: Span[handoff.MemoryRange], _ gib: UInt64) -> Bool {
+    for r in ranges {
+        if r.kind == .mmio || r.kind == .reserved { continue }
+        if r.base < (gib + 1) * GIB && r.base + r.size > gib * GIB { return true }
+    }
+    false
+}
+
+// ---- traps ----
+
+// Safety: stub n is at `interrupt_stubs` + 16 n: an error code (0 where the processor
+// pushes none) and the vector, then the common entry. There, on the stack: 0 vector,
+// 8 error, 16 rip, 24 cs, 32 rflags, 40 rsp, 48 ss. From user mode every register goes
+// into the running thread's, and on from there on the empty stack of this core.
+asm(const: [regs: REGS, stack: STACK, scratch: SCRATCH], sym: [user: onUser, kernel: onKernel, call: onCall]) {
+    """
+    .att_syntax
+    .text
+    .balign 16
+    .global interrupt_stubs
+    interrupt_stubs:
+    .set vector, 0
+    .rept 256
+    .balign 16
+    .if !(vector == 8 || (vector >= 10 && vector <= 14) || vector == 17 || vector == 21 || vector == 29 || vector == 30)
+    pushq $0
+    .endif
+    pushq $vector
+    jmp .Lcommon
+    .set vector, vector + 1
+    .endr
+
+    .Lcommon:
+    // Every flag cleared: an interrupt leaves the program's DF and AC set, and AC would
+    // lift SMAP. (CLAC is not in the baseline.)
+    pushq $2
+    popfq
+    testb $3, 24(%rsp)
+    jz .Lkernel
+    swapgs
+    pushq %rax
+    movq %gs:{regs}, %rax
+    movq %rbx, 8(%rax)
+    movq %rcx, 16(%rax)
+    movq %rdx, 24(%rax)
+    movq %rsi, 32(%rax)
+    movq %rdi, 40(%rax)
+    movq %rbp, 48(%rax)
+    movq %r8, 56(%rax)
+    movq %r9, 64(%rax)
+    movq %r10, 72(%rax)
+    movq %r11, 80(%rax)
+    movq %r12, 88(%rax)
+    movq %r13, 96(%rax)
+    movq %r14, 104(%rax)
+    movq %r15, 112(%rax)
+    popq %rbx
+    movq %rbx, 0(%rax)
+    movq 40(%rsp), %rbx
+    movq %rbx, 120(%rax)
+    movq 16(%rsp), %rbx
+    movq %rbx, 128(%rax)
+    movq 32(%rsp), %rbx
+    movq %rbx, 136(%rax)
+    movq 0(%rsp), %rdi
+    movq 8(%rsp), %rsi
+    movq %cr2, %rdx
+    movq %gs:{stack}, %rsp
+    xorl %ebp, %ebp
+    call {user}
+
+    // In the kernel: an interrupt that ends a wait, or a bug.
+    .Lkernel:
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    movq 72(%rsp), %rdi
+    movq 80(%rsp), %rsi
+    movq 88(%rsp), %rdx
+    movq %cr2, %rcx
+    movq 112(%rsp), %r8
+    call {kernel}
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    addq $16, %rsp
+    iretq
+
+    // SYSCALL: rcx holds the return address and r11 the flags.
+    .balign 16
+    .global syscall_entry
+    syscall_entry:
+    swapgs
+    movq %rsp, %gs:{scratch}
+    movq %gs:{regs}, %rsp
+    movq %rax, 0(%rsp)
+    movq %rbx, 8(%rsp)
+    movq %rcx, 16(%rsp)
+    movq %rdx, 24(%rsp)
+    movq %rsi, 32(%rsp)
+    movq %rdi, 40(%rsp)
+    movq %rbp, 48(%rsp)
+    movq %r8, 56(%rsp)
+    movq %r9, 64(%rsp)
+    movq %r10, 72(%rsp)
+    movq %r11, 80(%rsp)
+    movq %r12, 88(%rsp)
+    movq %r13, 96(%rsp)
+    movq %r14, 104(%rsp)
+    movq %r15, 112(%rsp)
+    movq %gs:{scratch}, %rax
+    movq %rax, 120(%rsp)
+    movq %rcx, 128(%rsp)
+    movq %r11, 136(%rsp)
+    movq %gs:{stack}, %rsp
+    xorl %ebp, %ebp
+    call {call}
+    .intel_syntax noprefix
+    """
+}
+// Safety: the code above. Only the addresses are used.
+@extern("C") static interrupt_stubs: UInt8
+@extern("C") static syscall_entry: UInt8
+
+static GATES: [512]field.F64 = [field.F64.of(0); 512]
+
+/// Exceptions are handled from here on: on the kernel's stack, but for those that may
+/// find it unusable.
+public func startTraps() {
+    for i in 0..<256 {
+        let at = addr(interrupt_stubs).address.to[UInt64]() + 16 * i.to[UInt64]()
+        let own: UInt64 = if i == 1 || i == 2 || i == 8 || i == 18 { 1 } else { 0 }
+        let low = at & 0xFFFF | KERNEL_CODE.to[UInt64]() << 16 | own << 32 | 0x8E << 40 | (at >> 16 & 0xFFFF) << 48
+        GATES[2 * i].set(low)
+        GATES[2 * i + 1].set(at >> 32)
+    }
+    loadTables()
+}
+
+const CODE: UInt64 = 0x00AF_9A00_0000_FFFF
+const DATA: UInt64 = 0x00CF_9200_0000_FFFF
+const FOR_USER: UInt64 = 3 << 45
+
+/// This core's descriptors: its segments, its task state with the stack for what is
+/// fatal, and the gates.
+func loadTables() {
+    let core = machine.core()
+    let c = Span.of(machine.CPUS[core])
+    let tss = addr(machine.CPUS[core]).address.to[UInt64]() + Type.of(machine.Cpu).field("tss").offset.to[UInt64]()
+    c[0].tss[25].set(104 << 16) // no map of ports
+    let words: [7]UInt64 = [
+        0, CODE, DATA, DATA | FOR_USER, CODE | FOR_USER,
+        103 | (tss & 0xFF_FFFF) << 16 | 0x89 << 40 | (tss >> 24 & 0xFF) << 56, tss >> 32,
+    ]
+    for i in 0..<7 { c[0].gdt[i].set(words[i]) }
+    let gdt = tableAt(c[0].gdt.span().baseAddress, 55)
+    let idt = tableAt(addr(GATES[0]).address, 4095)
+    // Safety: the tables are this core's for good. Loading GS clears its base, which is
+    // set again before anything needs it. The far return reloads CS.
+    with Asm {
+        asm(in: [g: gdt.span().baseAddress, i: idt.span().baseAddress], const: [
+            code: KERNEL_CODE, data: KERNEL_DATA, task: TSS,
+        ], clobbers: ["rax"]) {
+            """
+            lgdt [{g} + 6]
+            lidt [{i} + 6]
+            push {code}
+            lea rax, [rip + 2f]
+            push rax
+            retfq
+            2: mov ax, {data}
+            mov ds, ax
+            mov es, ax
+            mov ss, ax
+            mov fs, ax
+            mov gs, ax
+            mov ax, {task}
+            ltr ax
+            """
+        }
+    }
+    machine.loadGs(core)
+}
+/// A limit of 16 bits at byte 6, and the address after it.
+func tableAt(_ address: UInt, _ limit: UInt64) -> [2]UInt64 { [limit << 48, address.to[UInt64]()] }
+
+/// An interrupt or exception in the kernel. One that ends `idle` returns.
+@extern("C") func onKernel(_ vector: UInt64, _ error: UInt64, _ at: UInt64, _ address: UInt64, _ sp: UInt64) {
+    if vector >= 32 {
+        var k = lock.nothing() // `idle` holds nothing, and only there are they on
+        interrupt(vector, &k)
+        return
+    }
+    if vector == 2 { machine.parkIfStopped() }
+    var l = console.Line.of("exception ")
+    l.number(vector)
+    l.add(", error ")
+    l.hex(error)
+    l.add(" at ")
+    l.hex(at)
+    l.add(", address ")
+    l.hex(address)
+    panic.stopAt(sp, l)
+}
+
+@extern("C") func onUser(_ vector: UInt64, _ error: UInt64, _ address: UInt64) -> Never {
+    main.entered()
+    var k = lock.nothing()
+    let t = sched.current()!
+    let pc = machine.programCounter(Span.of(t.at()[0].registers))
+    if vector >= 32 { interrupt(vector, &k) } else if vector == 2 || vector == 8 || vector == 18 {
+        if vector == 2 { machine.parkIfStopped() }
+        var l = console.Line.of("exception from user mode: ")
+        l.number(vector)
+        panic.stop(l)
+    } else if vector == 14 {
+        let access = if error & 16 != 0 { abi.EXEC } else if error & 2 != 0 { abi.WRITE } else { abi.READ }
+        main.faulted(address, if error & 8 != 0 { 0 } else { access }, pc, &k)
+    } else { main.faulted(pc, 0, pc, &k) }
+    main.run(&k)
+}
+
+@extern("C") func onCall() -> Never {
+    main.entered()
+    var k = lock.nothing()
+    calls.enter(&k)
+    main.run(&k)
+}
+
+func interrupt(_ vector: UInt64, _ k: inout lock.Held[0]) {
+    if vector == machine.SPURIOUS { return }
+    trace.event(.interrupt, 0, vector, 0)
+    if vector == machine.TIMER { sched.timer(&k) } else if vector == machine.FLUSH { machine.serve() }
+    machine.endInterrupt()
+}
+
+/// Waits for an interrupt, and handles it.
+public func idle(_ k: inout lock.Held[0]) {
+    // Safety: nothing is held. STI lets an interrupt in only after HLT has begun.
+    with Asm { asm { "sti\nhlt\ncli" } }
+}
+
+/// Goes on with the thread in user mode.
+public func enter(_ t: thread.Thread, _ k: inout lock.Held[0]) -> Never {
+    // A flush asked while we chose: it unloaded the root.
+    machine.serve()
+    let s = t.domain().space()
+    let tag = s.tag()
+    if !machine.isEntered(tag) { machine.enterSpace(tag, &k) }
+    let r = Span.of(t.at()[0].registers)
+    machine.tame(r)
+    let c = Span.of(machine.CPUS[machine.core()])
+    c[0].regs.set(r.baseAddress.to[UInt64]())
+    leave(r.baseAddress, c[0].stack.get())
+}
+
+// Safety: into user mode, on an empty stack for the next entry. The registers are a
+// thread's, which this core runs, made harmless by `tame`.
+@naked @extern("C") func leave(_ registers: UInt, _ stack: UInt64) -> Never {
+    // Safety: as said above.
+    with Asm {
+        asm(const: [data: USER_DATA, code: USER_CODE]) {
+            """
+            cli
+            mov rsp, rsi
+            push {data}
+            push qword ptr [rdi + 120]
+            push qword ptr [rdi + 136]
+            push {code}
+            push qword ptr [rdi + 128]
+            mov rax, [rdi]
+            mov rbx, [rdi + 8]
+            mov rcx, [rdi + 16]
+            mov rdx, [rdi + 24]
+            mov rsi, [rdi + 32]
+            mov rbp, [rdi + 48]
+            mov r8, [rdi + 56]
+            mov r9, [rdi + 64]
+            mov r10, [rdi + 72]
+            mov r11, [rdi + 80]
+            mov r12, [rdi + 88]
+            mov r13, [rdi + 96]
+            mov r14, [rdi + 104]
+            mov r15, [rdi + 112]
+            mov rdi, [rdi + 40]
+            swapgs
+            iretq
+            """
+        }
+    }
+}
+
+// ---- cores ----
+
+/// Onto this core's own stack, and into the loop for good.
+public func startRunning() -> Never {
+    let top = machine.CPUS[machine.core()].stack.get()
+    // Safety: nothing on the old stack is used again.
+    with Asm { asm(in: [s: top], sym: [run: loop], options: [noreturn]) { "mov rsp, {s}\nxor ebp, ebp\ncall {run}" } }
+}
+@extern("C") func loop() -> Never {
+    var k = lock.nothing()
+    main.run(&k)
+}
+
+/// This core's interrupts, timer and floating point, once the kernel's tables are there.
+public func startCore(_ core: Int) {
+    machine.setStack(core, stacks.top(core))
+    machine.setFatalStack(core, stacks.fatalTop(core))
+
+    let features = machine.cpuid(7)
+    // Floating point on: MP, NE; no EM, TS.
+    machine.setControl["cr0"](machine.control["cr0"]() & ~0xC | 0x22 | 1 << 16)
+    // FXSAVE, SIMD exceptions, XSAVE.
+    var cr4 = machine.control["cr4"]() | 1 << 9 | 1 << 10 | 1 << 18
+    if features[1] >> 7 & 1 != 0 { cr4 |= 1 << 20 } // SMEP
+    // Not in the baseline: on where the processor has them.
+    if features[1] >> 20 & 1 != 0 { cr4 |= 1 << 21 } // SMAP
+    if features[2] >> 2 & 1 != 0 { cr4 |= 1 << 11 } // UMIP
+    machine.setControl["cr4"](cr4)
+    let (all, none, zero): (UInt32, UInt32, UInt32) = (7, 0, 0)
+    // Safety: XCR0: x87, SSE and AVX state (kernel §6.2). The boot stage required them.
+    with Asm { asm(in: ["eax": all, "edx": none, "ecx": zero]) { "xsetbv" } }
+
+    machine.writeMsr(machine.msr.EFER, machine.readMsr(machine.msr.EFER) | 1 | 1 << 11)
+    machine.writeMsr(machine.msr.STAR, KERNEL_CODE.to[UInt64]() << 32)
+    machine.writeMsr(machine.msr.LSTAR, addr(syscall_entry).address.to[UInt64]())
+    machine.writeMsr(machine.msr.SFMASK, 0x4_4700) // IF, TF, DF, AC, NT
+    machine.startInterrupts(facts.info())
+}
+
+// Safety: copied to the start page: a core enters it in real mode at its first byte, with
+// cs holding the page. It goes to long mode on the early tables. At 0xf00 the boot core
+// leaves the early root, the kernel's root, the stack, the index and where to go.
+asm(const: [code: KERNEL_CODE, data: KERNEL_DATA]) {
+    """
+    .att_syntax
+    .section .rodata.trampoline, "a"
+    .balign 16
+    .global trampoline_start
+    .global trampoline_end
+    .code16
+    trampoline_start:
+    cli
+    cld
+    movw %cs, %ax
+    movw %ax, %ds
+    movzwl %ax, %ebx
+    shll $4, %ebx
+    leal (.Lgdt - trampoline_start)(%ebx), %eax
+    movl %eax, (.Lgdtr - trampoline_start + 2)
+    leal (.Llong - trampoline_start)(%ebx), %eax
+    movl %eax, (.Lfar - trampoline_start)
+    lgdtl (.Lgdtr - trampoline_start)
+    movl $0x620, %eax               // PAE, OSFXSR, OSXMMEXCPT
+    movl %eax, %cr4
+    movl (0xf00), %eax
+    movl %eax, %cr3
+    movl $0xc0000080, %ecx          // EFER: long mode, no-execute
+    rdmsr
+    orl $0x900, %eax
+    wrmsr
+    movl $0x80010023, %eax          // paging, write protect, NE, MP, protection
+    movl %eax, %cr0
+    ljmpl *(.Lfar - trampoline_start)
+    .code64
+    .Llong:
+    movw ${data}, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl %ebx, %ebx
+    movq 0xf08(%rbx), %rsi
+    movq 0xf10(%rbx), %rdx
+    movq 0xf18(%rbx), %rdi
+    movq 0xf20(%rbx), %rax
+    jmpq *%rax
+    .balign 8
+    .Lgdt:
+    .quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff
+    .Lgdtr:
+    .word 23
+    .long 0
+    .Lfar:
+    .long 0
+    .word {code}
+    trampoline_end:
+    .text
+    .intel_syntax noprefix
+    """
+}
+// Safety: the code above, which is read as bytes.
+@extern("C") static trampoline_start: UInt8
+@extern("C") static trampoline_end: UInt8
+
+// Safety: a started core, from the trampoline: rdi its index, rsi the kernel's root, rdx
+// its stack, which only that root maps.
+@naked @extern("C") func secondEntry() {
+    // Safety: as said above.
+    with Asm { asm(sym: [second: second]) { "mov cr3, rsi\nmov rsp, rdx\nxor ebp, ebp\ncall {second}" } }
+}
+
+/// 0 waiting, 1 came, 2 given up.
+static CLAIMS: [abi.CORES_MAX]Atomic[UInt32] = [Atomic(0); abi.CORES_MAX]
+// The counter check: the boot core raises `ASKED`, the new core answers.
+static ASKED: Atomic[UInt32] = Atomic(0)
+static ANSWERED: Atomic[UInt32] = Atomic(0)
+static ANSWER: Atomic[UInt64] = Atomic(0)
+const ROUNDS: UInt32 = 16
+
+@extern("C") func second(_ index: UInt64) -> Never {
+    let core = index.to[Int]()
+    let (came, _) = CLAIMS[core].compareExchange(expected: 0, desired: 1, success: .acqRel, failure: .acquire)
+    if !came { machine.halt() }
+    for i in 1..<ROUNDS + 1 {
+        while ASKED.load(order: .acquire) != i {}
+        ANSWER.store(machine.ticks(), order: .release)
+        ANSWERED.store(i, order: .release)
+    }
+    machine.startCpu(core, fatal: stacks.fatalTop(core))
+    loadTables()
+    startCore(core)
+    main.second()
+}
+
+/// Whether the new core's counter agrees with this one's in some round.
+func countersAgree() -> Bool {
+    let slack = facts.info()[0].counterHz / 100_000 // 10 µs
+    var agree = false
+    for i in 1..<ROUNDS + 1 {
+        let before = machine.ticks()
+        ASKED.store(i, order: .release)
+        while ANSWERED.load(order: .acquire) != i {}
+        let after = machine.ticks()
+        let theirs = ANSWER.load(order: .acquire)
+        agree = agree || theirs + slack >= before && theirs <= after + slack
+    }
+    agree
+}
+
+/// Starts a core on its stacks; it goes to `main.second`. `false` if it did not come.
+public func bootCore(_ core: Int) -> Bool {
+    let info = facts.info()
+    let page = info[0].startPage
+    let root = machine.physicalOf(addr(ROOT[0]).address)
+    if page == 0 || info[0].cpu[core] > 0xFE || root > UInt32.max.to[UInt64]() { return false }
+    let words: [5]UInt64 = [
+        root, machine.kernelRoot(), stacks.top(core), core.to[UInt64](), addr(secondEntry).address.to[UInt64](),
+    ]
+    // Safety: the boot stage set the page aside for this, and no core is starting now.
+    with RawMemory {
+        let from = addr(trampoline_start)
+        let to = machine.phys(page)
+        for i in 0..<(addr(trampoline_end).address - from.address).to[Int]() {
+            to.offset(by: i).store(from.offset(by: i).load())
+        }
+        for i in 0..<5 { to.offset(by: 0xF00 + 8 * i).cast[UInt64]().store(words[i]) }
+    }
+    ASKED.store(0, order: .seqCst)
+    ANSWERED.store(0, order: .seqCst)
+    let id = info[0].cpu[core].to[UInt32]()
+    machine.CPUS[core].apic.set(id)
+    machine.command(id, 0x4500) // INIT
+    machine.wait(10_000_000)
+    for _ in 0..<2 {
+        if CLAIMS[core].load(order: .acquire) != 0 { break }
+        machine.command(id, 0x4600 | (page >> 12).to[UInt32]()) // start-up
+        machine.wait(200_000)
+    }
+    let end = machine.now() + 5_000_000_000
+    while CLAIMS[core].load(order: .acquire) == 0 {
+        if machine.now() <= end { continue }
+        let (gone, _) = CLAIMS[core].compareExchange(expected: 0, desired: 2, success: .acqRel, failure: .acquire)
+        if gone { return false }
+    }
+    if !countersAgree() { return false }
+    machine.setRunning(core + 1)
+    true
+}

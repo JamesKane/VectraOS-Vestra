@@ -1,0 +1,601 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Threads, the scheduler and the system calls on the host's machine (M01-4 §7).
+module tests.threads
+
+import base.abi
+import kernel.asid
+import kernel.calls
+import kernel.context
+import kernel.domain
+import kernel.frames
+import kernel.lock
+import kernel.log
+import kernel.machine
+import kernel.object
+import kernel.random
+import kernel.record
+import kernel.sched
+import kernel.thread
+import kernel.trace
+import std.endian
+import tests.core
+import tests.harness
+import tests.kernel
+
+public func all(_ r: inout harness.Runner) {
+    r.run("threads.order", { => order() })
+    r.run("threads.budget", { => budget() })
+    r.run("threads.cores", { => cores() })
+    r.run("threads.many-throttled", { => manyThrottled() })
+    r.run("threads.random", { => randomly() })
+    r.run("threads.ends", { => ends() })
+    r.run("threads.bind", { => binds() })
+    r.run("calls", { => systemCalls() })
+    r.run("calls.resumed", { => resumed() })
+    r.run("asid", { => identifiers() })
+    r.run("trace", { => traces() })
+    r.run("log", { => logs() })
+    r.run("record", { => records() })
+    r.run("random", { => generator() })
+}
+
+typealias Key = kernel.Key
+typealias Thread = thread.Thread
+const MS: UInt64 = 1_000_000
+const MIB: UInt64 = 1 << 20
+const PAGE: UInt64 = abi.PAGE64
+const ENTRY: UInt64 = abi.USER_LOW
+
+func pass(_ ns: UInt64) { _ = machine.NOW.fetchAdd(ns, order: .relaxed) }
+func timerOf(_ core: Int) -> UInt64 { machine.TIMER[core].load(order: .relaxed) }
+
+/// A created thread with a context of its own. Its ref is kept by name.
+func spawn(_ d: domain.Domain, _ priority: UInt32, _ budget: UInt64, _ period: UInt64, _ k: inout Key) -> Thread {
+    let t = context.Terms(priority: priority, quantum: 2 * MS, budget: budget, period: period)
+    let c = try! context.Context.create(d.account(), fixed: false, t, &k)
+    let made = try! Thread.create(d, context.Context.named(c.name), entry: ENTRY, sp: ENTRY + MIB, arg: 0, tls: 0, &k)
+    Thread.named(made.keep())
+}
+func contextOf(_ t: Thread, _ k: inout Key) -> context.Context { t.withContext(&k, { c, _ => c })! }
+
+/// What a core runs when it leaves the kernel.
+func on(_ core: Int, _ k: inout Key) -> UInt32? {
+    machine.become(core)
+    if let t = sched.next(&k) { t.index } else { nil }
+}
+func quit(_ core: Int, _ code: UInt64) {
+    machine.become(core)
+    sched.exit(code)
+}
+
+func order() {
+    var k = kernel.boot()
+    let d = core.first(&k)
+    let low = spawn(d, 3, 0, 0, &k)
+    let a = spawn(d, 5, 0, 0, &k)
+    let b = spawn(d, 5, 0, 0, &k)
+    harness.check(sched.start(low, &k) && sched.start(a, &k) && sched.start(b, &k), "started")
+    harness.check(!sched.start(a, &k), "once")
+    harness.check(on(0, &k) == a.index, "the highest, the first")
+    harness.check(machine.LOADED[0].load(order: .relaxed) == d.space().tag()[0].root.get(), "in its space")
+    harness.check(on(0, &k) == a.index && timerOf(0) == machine.now() + 2 * MS, "its slice lasts")
+    pass(2 * MS)
+    harness.check(on(0, &k) == b.index, "the quantum is used")
+    sched.giveWay()
+    harness.check(on(0, &k) == a.index, "b gave way")
+    let clock = Span.of(a.at()[0].cpu)
+    harness.check(clock[0].read({ => machine.now() }) == 2 * MS, "its time")
+    pass(MS)
+    harness.check(clock[0].read({ => machine.now() }) == 3 * MS, "the time so far counts")
+    let high = spawn(d, 9, 0, 0, &k)
+    _ = sched.start(high, &k)
+    harness.check(on(0, &k) == high.index, "outranked")
+    quit(0, 0)
+    harness.check(on(0, &k) == a.index, "a kept its turn")
+    quit(0, 0)
+    harness.check(on(0, &k) == b.index, "then b")
+    quit(0, 0)
+    harness.check(on(0, &k) == low.index, "then the low one")
+    harness.check(d.at()[0].cpu.get() == 3 * MS, "the domain's time")
+}
+
+func budget() {
+    var k = kernel.boot()
+    let d = core.first(&k)
+    let spinner = spawn(d, 5, MS, 10 * MS, &k)
+    let other = spawn(d, 3, 0, 0, &k)
+    _ = sched.start(spinner, &k)
+    _ = sched.start(other, &k)
+    harness.check(on(0, &k) == spinner.index, "the higher one")
+    harness.check(timerOf(0) == machine.now() + MS, "the budget ends before the slice")
+    pass(MS)
+    harness.check(on(0, &k) == other.index && spinner.state() == .throttled, "throttled")
+    pass(9 * MS)
+    sched.timer(&k)
+    harness.check(spinner.state() == .ready && on(0, &k) == spinner.index, "the next period")
+    // Late by several periods: one budget, not several.
+    pass(MS)
+    harness.check(on(0, &k) == other.index, "throttled again")
+    pass(55 * MS)
+    sched.timer(&k)
+    harness.check(on(0, &k) == spinner.index && timerOf(0) == machine.now() + MS, "one budget")
+    pass(MS)
+    harness.check(on(0, &k) == other.index, "and again")
+    let c = contextOf(spinner, &k)
+    c.configure(context.Terms(priority: 5, quantum: 2 * MS, budget: 0, period: 0), &k)
+    harness.check(on(0, &k) == spinner.index, "unlimited: ready at once")
+    c.configure(context.Terms(priority: 5, quantum: 2 * MS, budget: MS / 2, period: 10 * MS), &k)
+    pass(2 * MS)
+    harness.check(on(0, &k) == other.index && spinner.state() == .throttled, "limited again")
+    spinner.kill(&k)
+    harness.check(spinner.state() == .exited, "killed without running")
+}
+
+func cores() {
+    var k = kernel.boot()
+    let d = core.first(&k)
+    sched.reset(4, &k)
+    for _ in 0..<6 { _ = sched.start(spawn(d, 5, 0, 0, &k), &k) }
+    var runs: [4]UInt32 = [0; 4]
+    for c in 0..<4 {
+        runs[c] = on(c, &k)!
+        for other in 0..<c { harness.check(runs[other] != runs[c], "a thread on two cores") }
+    }
+    // A core with nothing of its own takes from the busiest.
+    quit(2, 0)
+    harness.check(on(2, &k) != nil, "the fifth")
+    quit(2, 0)
+    harness.check(on(2, &k) != nil, "the sixth")
+    let kicks = machine.KICKS[1].load(order: .relaxed)
+    machine.become(0)
+    Thread(index: runs[1]).kill(&k)
+    harness.check(machine.KICKS[1].load(order: .relaxed) == kicks + 1, "its core is told")
+    harness.check(on(1, &k) != runs[1] && Thread(index: runs[1]).state() == .exited, "and drops it")
+}
+
+const N: Int = 3000
+
+/// Checks a heap's order, links and ranks, on which the kernel's use of its stack depends.
+/// Goes round the tree by its links. Gives how many threads it holds.
+func heapSize(_ core: Int, _ k: inout Key) -> Int {
+    var at = sched.heapOf(core, &k)
+    var from: UInt32 = 0
+    var n = 0
+    while at != 0 {
+        let b = thread.POOL.at(at - 1)
+        let (up, left, right) = (b[0].heapUp.get(), b[0].heapLeft.get(), b[0].heapRight.get())
+        let before = from
+        from = at
+        if before == up {
+            n += 1
+            harness.check(b[0].heapRank.get() == rankOf(right) + 1 && rankOf(left) >= rankOf(right), "a rank")
+            for child in [left, right] {
+                if child == 0 { continue }
+                let c = thread.POOL.at(child - 1)
+                harness.check(c[0].heapUp.get() == at && c[0].wakeAt.get() >= b[0].wakeAt.get(), "a link")
+            }
+            at = if left != 0 { left } else if right != 0 { right } else { up }
+        } else { at = if before == left && right != 0 { right } else { up } }
+    }
+    n
+}
+func rankOf(_ link: UInt32) -> UInt32 { if link == 0 { 0 } else { thread.POOL.at(link - 1)[0].heapRank.get() } }
+
+/// The heap may be as deep as it has threads; removing from its end must not need a
+/// stack for that.
+func manyThrottled() {
+    var k = kernel.boot()
+    let d = core.first(&k)
+    var t: [N]UInt32 = [0; N]
+    for i in 0..<N {
+        // Each deadline is earlier than the last: the heap is one long spine.
+        let x = spawn(d, 5, MS / 10, (N - i).to[UInt64]() * 100 * MS, &k)
+        t[i] = x.index
+        _ = sched.start(x, &k)
+        harness.check(on(0, &k) == x.index, "it runs")
+        pass(MS / 10)
+        harness.check(on(0, &k) == nil && x.state() == .throttled, "throttled")
+    }
+    harness.check(heapSize(0, &k) == N, "all are in the heap")
+    for i in 0..<N / 2 { Thread(index: t[i]).kill(&k) }
+    harness.check(heapSize(0, &k) == N - N / 2, "half of them")
+    for i in N / 2..<N { Thread(index: t[i]).unthrottle(&k) }
+    for i in 0..<N {
+        harness.check(Thread(index: t[i]).state() == (if i < N / 2 { .exited } else { .ready }), "where it belongs")
+    }
+}
+
+/// Random events on three cores: no thread is lost or is in two places, and a killed
+/// domain ends.
+func randomly() {
+    var k = kernel.boot()
+    let d = core.first(&k)
+    sched.reset(3, &k)
+    var r = harness.Random.seeded(11)
+    for round in 0..<30 {
+        let made = try! d.child(authorities: 0, maxPriority: 200, budget: 4 * MIB, &k)
+        let c = domain.Domain.named(made.name)
+        var t: [20]Thread = [Thread(index: 0); 20]
+        for i in 0..<20 {
+            let limited = r.below(2) == 0
+            let spent = if limited { 200_000 } else { 0 }
+            t[i] = spawn(c, r.below(200).to[UInt32](), spent.to[UInt64](), if limited { 5 * MS } else { 0 }, &k)
+            _ = sched.start(t[i], &k)
+        }
+        for _ in 0..<500 {
+            machine.become(r.below(3))
+            pass(r.below(300_000).to[UInt64]())
+            let x = t[r.below(20)]
+            match r.below(12) {
+                case 0: sched.timer(&k)
+                case 1: sched.giveWay()
+                case 2: if r.below(20) == 0 { x.kill(&k) }
+                case 3: if let now = x.withContext(&k, { n, s => (n, s.terms) }) {
+                    let (n, terms) = now
+                    var other = terms
+                    other.priority = r.below(200).to[UInt32]()
+                    n.configure(other, &k)
+                }
+                case 4: x.unthrottle(&k)
+                case _: ()
+            }
+            _ = sched.next(&k)
+            _ = heapSize(machine.core(), &k)
+            var running: [3]UInt32 = [0; 3]
+            let mine = machine.core()
+            for i in 0..<3 {
+                machine.become(i)
+                if let now = sched.current() { running[i] = now.index + 1 }
+            }
+            machine.become(mine)
+            harness.check(running[0] == 0 || running[0] != running[1] && running[0] != running[2], "on two cores")
+            harness.check(running[1] == 0 || running[1] != running[2], "on two cores")
+        }
+        c.kill(.killed, round.to[UInt64]())
+        for i in 0..<300 {
+            machine.become(i % 3)
+            pass(MS)
+            sched.timer(&k)
+            _ = sched.next(&k)
+        }
+        harness.check(c.isDead() && c.info().code == round.to[UInt64](), "the domain has been reaped")
+        for i in 0..<20 {
+            harness.check(t[i].state() == .exited, "every thread has ended")
+            t[i].name().drop()
+        }
+        for i in 0..<30 {
+            machine.become(i % 3)
+            pass(MS)
+            _ = sched.next(&k)
+        }
+    }
+    machine.become(0)
+}
+
+/// The last thread out ends its domain with its code; a fault ends it too.
+func ends() {
+    var k = kernel.boot()
+    let d = core.first(&k)
+    _ = sched.start(spawn(d, 5, 0, 0, &k), &k)
+    _ = on(0, &k)
+    let first = try! d.child(authorities: 0, maxPriority: 5, budget: MIB, &k)
+    let a = domain.Domain.named(first.name)
+    let t = spawn(a, 7, 0, 0, &k)
+    harness.check(t.at()[0].priority.load(order: .relaxed) == 5, "the domain's ceiling")
+    _ = sched.start(t, &k)
+    sched.giveWay()
+    harness.check(on(0, &k) == t.index, "it runs")
+    quit(0, 11)
+    harness.check(on(0, &k) != t.index, "it has gone")
+    core.drain(&k)
+    harness.check(a.info().cause == .exit && a.info().code == 11, "with its code")
+
+    let second = try! d.child(authorities: 0, maxPriority: 5, budget: MIB, &k)
+    let b = domain.Domain.named(second.name)
+    let x = spawn(b, 5, 0, 0, &k)
+    let y = spawn(b, 5, 0, 0, &k)
+    _ = sched.start(x, &k)
+    _ = sched.start(y, &k)
+    sched.giveWay()
+    harness.check(on(0, &k) == x.index, "x runs")
+    harness.check(calls.fault(0x123_4000, abi.READ, ENTRY, &k)!.kind == .unmapped, "a fault")
+    core.drain(&k) // the walk ends y, which is queued, and marks x, which runs
+    harness.check(!b.isDead() && y.state() == .exited, "x is still there")
+    harness.check(on(0, &k) != x.index, "until it leaves")
+    core.drain(&k)
+    harness.check(b.info().cause == .fault, "by a fault")
+    harness.check(b.info().code == abi.END_FAULT | abi.Fault.unmapped.rawValue.to[UInt64](), "and which")
+}
+
+func binds() {
+    var k = kernel.boot()
+    let d = core.first(&k)
+    let a = spawn(d, 5, 0, 0, &k)
+    let b = spawn(d, 6, 0, 0, &k)
+    let ca = contextOf(a, &k)
+    harness.check(kernel.status({ => try b.bind(ca, &k) }) == .busy, "a context has one thread")
+    try! a.bind(ca, &k)
+    let terms = context.Terms(priority: 9, quantum: 2 * MS, budget: 0, period: 0)
+    let made = try! context.Context.create(d.account(), fixed: true, terms, &k)
+    let c = context.Context.named(made.name)
+    try! a.bind(c, &k)
+    harness.check(a.at()[0].priority.load(order: .relaxed) == 9, "the new priority")
+    core.drain(&k)
+    harness.check(ca.name().isDead(), "the old one went with its last ref")
+    a.kill(&k)
+    try! a.bind(c, &k) // nothing happens: it has ended
+    try! b.bind(c, &k)
+    harness.check(b.at()[0].priority.load(order: .relaxed) == 9, "free again")
+}
+
+// ---- through the system calls ----
+
+struct Got {
+    let status: UInt32
+    let r: [4]UInt64
+    let rewinds: UInt64
+}
+
+/// A call of the current thread, to its end.
+func call(_ number: UInt64, _ a: [6]UInt64, _ k: inout Key) -> Got {
+    let runs = sched.current()!
+    let s = Span.of(runs.at()[0].registers)
+    s[0].r[0].store(number, order: .relaxed)
+    for i in 0..<6 { s[0].r[1 + i].store(a[i], order: .relaxed) }
+    s[0].r[7].store(999, order: .relaxed)
+    s[0].r[12].store(0, order: .relaxed)
+    for turn in 0..<100_000 {
+        let before = s[0].r[12].load(order: .relaxed)
+        calls.enter(&k)
+        if s[0].r[12].load(order: .relaxed) == before { break }
+        // As on the way out of the kernel: it may wait for what is queued.
+        _ = object.work(steps: 8, reclaims: 1, &k)
+        harness.check(turn < 99_999, "a call ends")
+    }
+    var out: [4]UInt64 = [0; 4]
+    for i in 0..<4 { out[i] = s[0].r[8 + i].load(order: .relaxed) }
+    Got(status: s[0].r[7].load(order: .relaxed).to[UInt32](), r: out, rewinds: s[0].r[12].load(order: .relaxed))
+}
+
+func ask(_ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) -> Got { call(op.rawValue.to[UInt64](), a, &k) }
+
+/// The results of a call that must succeed.
+func ok(_ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) -> [4]UInt64 {
+    let g = ask(op, a, &k)
+    harness.check(g.status == 0, "a call that must succeed")
+    g.r
+}
+
+func refuses(_ op: abi.Op, _ a: [6]UInt64, _ why: abi.Status, _ what: StrConst, _ k: inout Key) {
+    let g = ask(op, a, &k)
+    harness.check(g.status == why.rawValue && g.r == [0; 4], what)
+}
+
+/// The first domain with a thread that runs, and a handle to itself.
+func running(_ k: inout Key) -> (domain.Domain, UInt64) {
+    let d = core.first(&k)
+    _ = sched.start(spawn(d, 5, 0, 0, &k), &k)
+    _ = on(0, &k)
+    let all = abi.rights.GRANT | abi.rights.INSPECT | abi.rights.MANAGE | 7 << 8
+    (d, try! d.handles().install(d.name().hold()!, all, &k))
+}
+
+func systemCalls() {
+    var k = kernel.boot()
+    let (d, me) = running(&k)
+    let rw: UInt64 = 3
+    harness.check(ok(.threadSelf, [0; 6], &k)[0] == sched.current()!.at()[0].id.get(), "itself")
+    harness.check(call(0, [0; 6], &k).status == abi.Status.invalid.rawValue, "no number")
+    harness.check(call(1000, [0; 6], &k).status == abi.Status.invalid.rawValue, "past the last")
+    harness.check(call(1 << 32 | 1, [0; 6], &k).status == abi.Status.invalid.rawValue, "a number is 64 bits")
+    refuses(.endpointCreate, [0; 6], .unsupported, "M2", &k)
+
+    // Handles: the order of the checks.
+    refuses(.info, [12345, 0, 0, 0, 0, 0], .badHandle, "no handle", &k)
+    let m = ok(.memCreate, [0, 0, 16, 0, 0, 0], &k)[0]
+    let about = ok(.info, [m, 0, 0, 0, 0, 0], &k)
+    harness.check(about[0] == abi.Kind.memory.rawValue.to[UInt64]() && about[2] == 16, "what it is")
+    refuses(.domainInfo, [m, 0, 0, 0, 0, 0], .badHandle, "another kind", &k)
+    let weak = ok(.duplicate, [m, abi.rights.INSPECT.to[UInt64](), 0, 0, 0, 0], &k)[0]
+    refuses(.map, [me, weak, 0, PAGE, 0, 1], .noRights, "may not be mapped", &k)
+    refuses(.attenuate, [weak, 1, 0, 0, 0, 0], .invalid, "rights only go down", &k)
+    _ = ok(.attenuate, [weak, 0, 0, 0, 0, 0], &k)
+    refuses(.info, [weak, 0, 0, 0, 0, 0], .noRights, "not any more", &k)
+    _ = ok(.close, [weak, 0, 0, 0, 0, 0], &k)
+    refuses(.close, [weak, 0, 0, 0, 0, 0], .badHandle, "closed once", &k)
+
+    // Memory.
+    var va = ok(.map, [me, m, 0, 16 * PAGE, 0, rw], &k)[0]
+    refuses(.map, [me, m, 1, PAGE, 0, 1], .invalid, "not a page", &k)
+    refuses(.map, [me, m, 0, PAGE, 0, 5], .noRights, "no code", &k)
+    harness.check(calls.fault(va, abi.WRITE, 0, &k) == nil, "filled on demand")
+    _ = ok(.protect, [me, va, 16 * PAGE, 1, 0, 0], &k)
+    let x: [1]UInt8 = [1]
+    harness.check(kernel.status({ => try d.space().copyOut(va, x.span(), &k) }) == .invalid, "read-only")
+    refuses(.unmap, [me, va, 100, 0, 0, 0], .invalid, "not a page", &k)
+    _ = ok(.unmap, [me, va, 16 * PAGE, 0, 0, 0], &k)
+
+    // Long work runs again until it is whole.
+    let eager = ask(.memCreate, [0, 0, 500, abi.MEM_EAGER.to[UInt64](), 0, 0], &k)
+    harness.check(eager.status == 0 && eager.rewinds >= 7, "in steps")
+    va = ok(.map, [me, eager.r[0], 0, 500 * PAGE, 0, 1], &k)[0]
+    _ = ok(.unmap, [me, va, 500 * PAGE, 0, 0, 0], &k)
+    let grows = ok(.memCreate, [0, 0, 0, abi.MEM_RESIZABLE.to[UInt64](), 1000, 0], &k)[0]
+    harness.check(ok(.memResize, [grows, 700, 0, 0, 0, 0], &k)[0] == 0, "from nothing")
+    harness.check(ok(.memResize, [grows, 3, 0, 0, 0, 0], &k)[0] == 700, "and back")
+    refuses(.memCreate, [0, 0, 1 << 20, abi.MEM_EAGER.to[UInt64](), 0, 0], .budget, "too much", &k)
+    harness.check(sched.current()!.at()[0].pending.number.get() == 0, "nothing is pending")
+
+    // Scheduling arguments.
+    refuses(.schedCreate, [3, 5, 2000, 0, 0, 0], .invalid, "no such kind", &k)
+    refuses(.schedCreate, [2, 5, 999, 0, 0, 0], .invalid, "too short a quantum", &k)
+    refuses(.schedCreate, [2, 5, 2000, 2000, 1000, 0], .invalid, "a budget over its period", &k)
+    let c = ok(.schedCreate, [2, 4, 2000, 0, 0, 0], &k)[0]
+    let terms = ok(.schedInfo, [c, 0, 0, 0, 0, 0], &k)
+    harness.check(terms[0] == 2 | 4 << 32 && terms[1] == 2000, "as it was made")
+
+    // A thread: made, started once, seen.
+    refuses(.threadCreate, [me, c, ENTRY, ENTRY + 8, 0, 0], .invalid, "an odd stack", &k)
+    let t = ok(.threadCreate, [me, c, ENTRY, ENTRY + 64, 7, 0], &k)[0]
+    refuses(.threadCreate, [me, c, ENTRY, ENTRY + 64, 7, 0], .busy, "the context is taken", &k)
+    harness.check(ok(.threadInfo, [t, 0, 0, 0, 0, 0], &k)[0] == 0, "created")
+    _ = ok(.threadStart, [t, 0, 0, 0, 0, 0], &k)
+    refuses(.threadStart, [t, 0, 0, 0, 0, 0], .busy, "once", &k)
+    harness.check(ok(.threadInfo, [t, 0, 0, 0, 0, 0], &k)[0] == 1, "ready")
+
+    // A child: its budget, its end.
+    refuses(.domainCreate, [0, 256, 100, 0, 0, 0], .invalid, "no such priority", &k)
+    refuses(.domainCreate, [0, 5, 1 << 20, 0, 0, 0], .budget, "more than there is", &k)
+    let child = ok(.domainCreate, [0, 4, 256, 0, 0, 0], &k)[0]
+    let alive = ok(.domainInfo, [child, 0, 0, 0, 0, 0], &k)
+    harness.check(alive[1] == 0 && alive[3] > 0, "alive")
+    _ = ok(.domainKill, [child, 42, 0, 0, 0, 0], &k)
+    core.drain(&k)
+    let dead = ok(.domainInfo, [child, 0, 0, 0, 0, 0], &k)
+    harness.check(dead[0] == 42 && dead[1] == abi.Cause.killed.rawValue.to[UInt64](), "killed")
+    refuses(.map, [child, m, 0, PAGE, 0, 1], .revoked, "nothing is added to it", &k)
+    _ = ok(.close, [child, 0, 0, 0, 0, 0], &k)
+
+    // Log and randomness.
+    va = ok(.map, [me, m, 0, PAGE, 0, rw], &k)[0]
+    _ = ok(.logWrite, [1, va, 5, 0, 0, 0], &k)
+    refuses(.logWrite, [1, va, 161, 0, 0, 0], .invalid, "too long", &k)
+    refuses(.logWrite, [1, 0, 5, 0, 0, 0], .invalid, "not its memory", &k)
+    _ = ok(.randomAdd, [va, 16, 0, 0, 0, 0], &k)
+    _ = ok(.randomRead, [va, 256, 0, 0, 0, 0], &k)
+    refuses(.randomRead, [va, 257, 0, 0, 0, 0], .invalid, "too much", &k)
+
+    _ = ok(.domainExit, [3, 0, 0, 0, 0, 0], &k)
+    harness.check(on(0, &k) == nil, "nothing is left to run")
+    core.drain(&k)
+    let end = domain.firstEnded()!
+    harness.check(end.cause == abi.Cause.exit.rawValue && end.code == 3, "the first domain has ended")
+}
+
+/// A call that is not finished is given up when the thread comes with another one.
+func resumed() {
+    var k = kernel.boot()
+    let (d, _) = running(&k)
+    core.drain(&k)
+    let used = d.account().used()
+    let runs = sched.current()!
+    let s = Span.of(runs.at()[0].registers)
+    let args: [6]UInt64 = [0, 0, 500, abi.MEM_EAGER.to[UInt64](), 0, 0]
+    s[0].r[0].store(abi.Op.memCreate.rawValue.to[UInt64](), order: .relaxed)
+    for i in 0..<6 { s[0].r[1 + i].store(args[i], order: .relaxed) }
+    calls.enter(&k)
+    calls.enter(&k)
+    harness.check(d.account().used() > used + 100 * PAGE, "two steps are filled")
+    _ = ok(.threadSelf, [0; 6], &k)
+    core.drain(&k)
+    harness.check(d.account().used() == used, "given back")
+    // A resize that is given up is finished by the kernel.
+    let m = ok(.memCreate, [0, 0, 0, abi.MEM_RESIZABLE.to[UInt64](), 1000, 0], &k)[0]
+    _ = ok(.memResize, [m, 700, 0, 0, 0, 0], &k)
+    s[0].r[0].store(abi.Op.memResize.rawValue.to[UInt64](), order: .relaxed)
+    s[0].r[1].store(m, order: .relaxed)
+    s[0].r[2].store(5, order: .relaxed)
+    calls.enter(&k)
+    // The same call with another size: it waits for the first one.
+    let g = ask(.memResize, [m, 9, 0, 0, 0, 0], &k)
+    harness.check(g.status == 0 || sched.current()!.at()[0].pending.number.get() != 0, "no failure")
+    harness.check(ok(.info, [m, 0, 0, 0, 0, 0], &k)[2] == 9, "the second size")
+}
+
+static TAGS: [5]asid.Tag = [asid.noTag(); 5]
+
+/// A tiny set of ids rolls over: they are reused only after every core has flushed.
+func identifiers() {
+    var k = kernel.boot()
+    asid.start(4)
+    // Uses up whatever generation there is.
+    for i in 0..<5 { TAGS[i].reset(0) }
+    let before = machine.ALL_FLUSHED.load(order: .relaxed)
+    while machine.ALL_FLUSHED.load(order: .relaxed) == before {
+        TAGS[4].reset(0)
+        _ = TAGS[4].get(&k)
+    }
+    let b = TAGS[1].get(&k)
+    let c = TAGS[2].get(&k)
+    harness.check(b == 2 && c == 3 && TAGS[1].get(&k) == 2, "in turn, and kept")
+    let flushed = machine.ALL_FLUSHED.load(order: .relaxed)
+    harness.check(TAGS[3].get(&k) == 1, "from the start again")
+    harness.check(machine.ALL_FLUSHED.load(order: .relaxed) == flushed + 1, "after a flush")
+    harness.check(TAGS[1].current() == nil && TAGS[1].get(&k) == 2, "an old one is given anew")
+    asid.start(256)
+}
+
+func traces() {
+    var k = kernel.boot()
+    harness.check(trace.start(0, &k), "a ring")
+    var out: [4][trace.WORDS]UInt64 = [[0; trace.WORDS]; 4]
+    var view = out.mutSpan()
+    trace.event(.interrupt, 1, 27, 0)
+    harness.check(trace.last(0, &view) == 0, "masked off")
+    trace.setMask(1 << trace.Event.interrupt.rawValue)
+    for i in 0..<1034 { trace.event(.interrupt, 1, i.to[UInt64](), 0) }
+    trace.setMask(0)
+    harness.check(trace.last(0, &view) == 4, "the last four")
+    harness.check(out[0][2] == 1030 && out[3][2] == 1033 && out[0][1] & 0xFFFF == 5, "in order")
+}
+
+func logs() {
+    var k = kernel.boot()
+    let d = core.first(&k)
+    try! log.start(d.account(), &k)
+    for i in 0..<600 { log.write(2, 7, (if i == 599 { "the last" } else { "another" }).str().bytes(), &k) }
+    var out: [3][log.WORDS]UInt64 = [[0; log.WORDS]; 3]
+    var view = out.mutSpan()
+    harness.check(log.last(&view) == 3, "the last three")
+    harness.check(out[2][1] == 2 << 16 | 8 << 24 | 7 << 32, "severity, length and domain")
+    let first = out[2][2]
+    harness.check(first & 0xFF == 0x74 && first >> 56 == 0x74, "its text")
+    harness.check(log.share() != nil, "a handle can be made")
+}
+
+func records() {
+    var range: [4096]UInt8 = [0xFF; 4096]
+    let about = record.About(sequence: 7, core: 2, arch: 1, time: 5, image: 6, linkBase: 0)
+    let big: [1024]UInt64 = [0; 1024]
+    if true {
+        var w = record.Writer.begin(range.mutSpan())!
+        w.text(.message, "boom".str().bytes())
+        w.words(.log, big.span()) // cut to what fits
+        w.words(.trace, big.span()) // no room left
+        w.end(about)
+    }
+    let ok = record.Reader.open(range.span())
+    harness.check(ok != nil, "valid")
+    if let found = sink ok {
+        var r = found
+        let (tag, data) = r.next()!
+        harness.check(tag == 1 && data.count == 4 && data[0] == 0x62, "the message")
+        let (second, rest) = r.next()!
+        harness.check(second == 4 && rest.count > 3000, "the log, cut")
+        harness.check(r.next() == nil, "no more")
+    }
+    range[60] ^= 1
+    harness.check(record.Reader.open(range.span()) == nil, "a flipped bit")
+    range[60] ^= 1
+    range[6] = 2 // shown: not covered by the checksum
+    harness.check(record.Reader.open(range.span()) != nil, "shown")
+    range[10] = 16
+    harness.check(record.Reader.open(range.span()) == nil, "longer than the range")
+}
+
+/// RFC 8439 §2.3.2, and the generator over it.
+func generator() {
+    let key: [8]UInt32 = [
+        0x0302_0100, 0x0706_0504, 0x0B0A_0908, 0x0F0E_0D0C, 0x1312_1110, 0x1716_1514, 0x1B1A_1918, 0x1F1E_1D1C,
+    ]
+    let w = random.block(key, 1, [0x0900_0000, 0x4A00_0000, 0])
+    harness.check(w[0] == 0xE4E7_F110 && w[1] == 0x1559_3BD1 && w[2] == 0x1FDD_0F50, "the first words")
+    harness.check(w[15] == 0x4E3C_50A2, "the last")
+    var k = lock.nothing()
+    random.add("seed".str().bytes(), real: true, &k)
+    var a: [100]UInt8 = [0; 100]
+    var b: [100]UInt8 = [0; 100]
+    random.read(a.mutSpan(), &k)
+    random.read(b.mutSpan(), &k)
+    harness.check(random.isReady(&k) && a != b, "never the same again")
+}

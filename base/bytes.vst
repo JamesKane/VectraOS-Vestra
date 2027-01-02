@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Names in fixed fields, and little-endian words written one after another.
+module base.bytes
+forbid RawMemory, Mmio, Asm, Extern
+
+/// What comes before the first zero byte.
+@nopanic public func untilZero(_ field: Span[UInt8]) -> Span[UInt8] {
+    for i in 0..<field.count {
+        if (field.get(i) ?? 0) == 0 { return field.slice(from: 0, to: i) ?? field }
+    }
+    field
+}
+
+/// A name in a field of `N` bytes, zeroes after it. Cut where it does not fit.
+public comptime func field[const N: Int](_ name: Span[UInt8]) -> [N]UInt8 {
+    var out: [N]UInt8 = [0; N]
+    for i in 0..<N { if i < name.count { out[i] = name[i] } }
+    out
+}
+
+/// Writes from the front of a span onwards. Writing past its end traps.
+public nonescaping struct Writer {
+    private var out: MutSpan[UInt8]
+    public var at: Int
+
+    public static func over(_ out: sink MutSpan[UInt8]) -> Writer { Writer(out: out, at: 0) }
+
+    private inout func little(_ value: UInt64, _ bytes: Int) {
+        for i in 0..<bytes { self.out[self.at + i] = (value >> (i * 8)).toWrapping[UInt8]() }
+        self.at += bytes
+    }
+
+    public inout func u8(_ value: UInt8) { self.little(value.to[UInt64](), 1) }
+    public inout func u16(_ value: UInt16) { self.little(value.to[UInt64](), 2) }
+    public inout func u32(_ value: UInt32) { self.little(value.to[UInt64](), 4) }
+    public inout func u64(_ value: UInt64) { self.little(value, 8) }
+    public inout func bytes(_ data: Span[UInt8]) {
+        for byte in data { self.u8(byte) }
+    }
+    public inout func zeroes(_ count: Int) {
+        for _ in 0..<count { self.u8(0) }
+    }
+    /// What has been written so far.
+    public func written() -> Span[UInt8] { self.out.slice(from: 0, to: self.at)! }
+}

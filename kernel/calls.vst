@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The system calls (M01-1): the common checks from the interface's table, then the
+// operation.
+module kernel.calls
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.context
+import kernel.domain
+import kernel.handle
+import kernel.lock
+import kernel.log
+import kernel.machine
+import kernel.memory
+import kernel.object
+import kernel.random
+import kernel.sched
+import kernel.space
+import kernel.thread
+import kernel.trace
+
+typealias Status = abi.Status
+typealias rights = abi.rights
+typealias Key = lock.Held[0]
+typealias Results = [4]UInt64
+
+const NOTHING: Results = [0; 4]
+func one(_ v: UInt64) -> Results { [v, 0, 0, 0] }
+
+/// What an operation came to.
+enum Done {
+    case results(Results)
+    /// There is more to do: the instruction runs again.
+    case again
+}
+
+/// A call in progress. What its handles name is pinned while it runs.
+unique struct Call {
+    let thread: thread.Thread
+    let domain: domain.Domain
+    let a: [6]UInt64
+    var found: [3]handle.Found?
+
+    /// For an argument that the table says is a handle.
+    func object(_ i: Int) -> object.Name {
+        if let f = self.found[i] { f.pin.name } else { panic("calls: no such handle") }
+    }
+    func rights(_ i: Int) -> UInt32 { if let f = self.found[i] { f.rights } else { 0 } }
+    func has(_ i: Int) -> Bool { self.found[i] != nil }
+}
+
+func give(_ c: inout Call, _ made: sink object.Hold, _ r: UInt32, _ k: inout Key) throws(Status) -> Done {
+    return .results(one(try c.domain.handles().install(made, r, &k)))
+}
+
+// ---- handles ----
+
+/// The low half of an argument that must be a part of the rights `has`.
+func part(_ wanted: UInt64, of has: UInt32) throws(Status) -> UInt32 {
+    if wanted & ~has.to[UInt64]() != 0 { throw .invalid }
+    wanted.to[UInt32]()
+}
+
+func duplicate(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let r = try part(c.a[1], of: c.rights(0))
+    let to = if c.has(2) { domain.Domain.named(c.object(2)) } else { c.domain }
+    if let ref = c.object(0).hold() { return .results(one(try to.handles().install(ref, r, &k))) }
+    throw .revoked
+}
+
+func info(_ c: inout Call, _ k: inout Key) -> Done {
+    let n = c.object(0)
+    var r = NOTHING
+    r[0] = n.kind.rawValue.to[UInt64]()
+    r[1] = c.rights(0).to[UInt64]()
+    match n.kind {
+        case .memory: {
+            let m = memory.Memory.named(n)
+            r[2] = m.at()[0].state.hold(&k, { s, _ => s.pages })
+            r[3] = m.flags().to[UInt64]()
+        }
+        case .domain: r[2] = domain.Domain.named(n).at()[0].id.get()
+        case .thread: r[2] = thread.Thread.named(n).at()[0].id.get()
+        case _: ()
+    }
+    return .results(r)
+}
+
+// ---- memory ----
+
+func memoryRights(_ flags: UInt32) -> UInt32 {
+    var r = rights.GRANT | rights.INSPECT | rights.MEMORY_MAP_READ | rights.MEMORY_MAP_WRITE
+    if flags & abi.MEM_EXEC != 0 { r |= rights.MEMORY_MAP_EXEC }
+    if flags & abi.MEM_RESIZABLE != 0 { r |= rights.MEMORY_RESIZE }
+    r
+}
+
+/// Keeps the call's arguments, to know it when it runs again.
+func remember(_ c: inout Call, _ op: abi.Op, _ held: sink object.Hold) {
+    let p = Span.of(c.thread.at()[0].pending)
+    for i in 0..<6 { p[0].args[i].set(c.a[i]) }
+    p[0].memory.set(held.keep().index + 1)
+    p[0].number.set(op.rawValue)
+}
+
+/// The memory of a call that runs again.
+func remembered(_ c: inout Call) -> memory.Memory? {
+    let held = c.thread.at()[0].pending.memory.get()
+    if held == 0 { nil } else { memory.Memory(index: held - 1) }
+}
+
+/// Fills one step of an eager memory. Only when it is whole does it get a handle.
+func fill(_ c: inout Call, _ m: memory.Memory, _ k: inout Key) throws(Status) -> Done {
+    let next = Span.of(c.thread.at()[0].pending.value)
+    var page = next[0].get()
+    let whole = do { try m.fill(&page, steps: space.STEP, &k) } catch let why {
+        c.thread.releasePending(&k)
+        throw why
+    }
+    next[0].set(page)
+    if !whole { return .again }
+    let ref = m.name().hold()!
+    c.thread.releasePending(&k)
+    try give(&c, ref, memoryRights(m.flags()), &k)
+}
+
+func memCreate(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    if let m = remembered(&c) { return try fill(&c, m, &k) }
+    let pages = c.a[2]
+    if c.a[3] > UInt32.max.to[UInt64]() { throw .invalid }
+    let flags = c.a[3].to[UInt32]()
+    // Pagers are M2, and a contiguous memory needs a stream: M4.
+    if flags & (abi.MEM_PAGED | abi.MEM_CONTIGUOUS) != 0 { throw .unsupported }
+    if c.a[0] != 0 || c.a[1] != 0 { throw .invalid }
+    if flags & abi.MEM_EXEC != 0 && !c.domain.has(abi.AUTH_MINT_EXEC) { throw .noRights }
+    let payer = c.domain.account()
+    // What could never fit is refused before it takes what there is.
+    if flags & (abi.MEM_EAGER | abi.MEM_UNCACHED) != 0 {
+        if pages > (payer.limit() - payer.used()) / abi.PAGE64 { throw .budget }
+    }
+    let made = try memory.Memory.create(payer, pages: pages, flags: flags, most: c.a[4], &k)
+    let m = memory.Memory.named(made.name)
+    if !m.has(abi.MEM_EAGER) { return try give(&c, made, memoryRights(m.flags()), &k) }
+    remember(&c, .memCreate, made)
+    try fill(&c, m, &k)
+}
+
+func memResize(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let m = memory.Memory.named(c.object(0))
+    if remembered(&c) == nil {
+        if let ref = m.name().hold() { remember(&c, .memResize, ref) } else { throw .revoked }
+    }
+    let p = Span.of(c.thread.at()[0].pending)
+    if !p[0].begun.get() {
+        let old = do { try space.startResize(m, pages: c.a[1], &k) } catch let why {
+            c.thread.releasePending(&k)
+            throw why
+        }
+        if let pages = old {
+            p[0].value.set(pages)
+            p[0].begun.set(true)
+        }
+        return .again
+    }
+    if !space.stepResize(m, &k) { return .again }
+    let old = p[0].value.get()
+    p[0].begun.set(false) // it is done, and not abandoned
+    c.thread.releasePending(&k)
+    return .results(one(old))
+}
+
+func map(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let n = c.object(1)
+    if n.kind != .memory { throw .unsupported } // windows are M4
+    if c.a[5] > 7 || c.a[5] & 1 == 0 || c.a[5] & 6 == 6 { throw .invalid }
+    let access = c.a[5].to[UInt32]()
+    // The rights to map are the accesses, in the same order.
+    let ceiling = c.rights(1) / rights.MEMORY_MAP_READ & 7
+    if access & ~ceiling != 0 { throw .noRights }
+    if c.a[2] % abi.PAGE64 != 0 || c.a[3] % abi.PAGE64 != 0 || c.a[3] == 0 { throw .invalid }
+    let d = domain.Domain.named(c.object(0))
+    let va = try d.space().map(
+        memory.Memory.named(n), offset: c.a[2] / abi.PAGE64, pages: c.a[3] / abi.PAGE64, hint: c.a[4], access: access,
+        ceiling: ceiling, &k
+    )
+    return .results(one(va))
+}
+
+/// One step of a call over a range, which then runs again with what is left.
+func ranged(_ c: inout Call, _ left: space.Range) -> Done {
+    if left.pages == 0 { return .results(NOTHING) }
+    let r = Span.of(c.thread.at()[0].registers)
+    machine.setArgument(r, 1, left.va)
+    machine.setArgument(r, 2, left.pages * abi.PAGE64)
+    return .again
+}
+
+func rangeOf(_ c: inout Call) throws(Status) -> space.Range {
+    if c.a[2] % abi.PAGE64 != 0 { throw .invalid }
+    space.Range(va: c.a[1], pages: c.a[2] / abi.PAGE64)
+}
+
+// ---- domains ----
+
+func domainCreate(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let (authorities, priority, pages) = (c.a[0], c.a[1], c.a[2])
+    if authorities & ~c.domain.at()[0].authorities.get().to[UInt64]() != 0 { throw .noRights }
+    if priority >= abi.PRIORITIES.to[UInt64]() { throw .invalid }
+    if priority > c.domain.maxPriority().to[UInt64]() { throw .noRights }
+    if pages > UInt64.max / abi.PAGE64 { throw .budget }
+    let made = try c.domain.child(
+        authorities: authorities.to[UInt32](), maxPriority: priority.to[UInt32](), budget: pages * abi.PAGE64, &k
+    )
+    let d = domain.Domain.named(made.name)
+    let all = rights.GRANT | rights.INSPECT | rights.MANAGE | rights.DOMAIN_KILL | rights.DOMAIN_MAP
+    do { return try give(&c, made, all | rights.DOMAIN_SPAWN, &k) } catch let why {
+        // Without its handle it would live on its own. It holds itself, so it is there.
+        d.kill(.killed, abi.END_ABANDONED)
+        throw why
+    }
+}
+
+func domainInfo(_ c: inout Call) -> Done {
+    let i = domain.Domain.named(c.object(0)).info()
+    return .results([i.code, i.cause.rawValue.to[UInt64](), i.cpu, i.pages])
+}
+
+// ---- threads and scheduling ----
+
+func isUserAddress(_ va: UInt64) -> Bool { va >= abi.USER_LOW && va < abi.USER_HIGH }
+
+func threadCreate(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let (entry, sp, tls) = (c.a[2], c.a[3], c.a[5])
+    if !isUserAddress(entry) || !isUserAddress(sp) || sp % 16 != 0 { throw .invalid }
+    if tls != 0 && !isUserAddress(tls) { throw .invalid }
+    let made = try thread.Thread.create(
+        domain.Domain.named(c.object(0)), context.Context.named(c.object(1)), entry: entry, sp: sp, arg: c.a[4],
+        tls: tls, &k
+    )
+    let id = thread.Thread.named(made.name).at()[0].id.get()
+    let all = rights.GRANT | rights.INSPECT | rights.DEBUG | rights.MANAGE | rights.THREAD_START
+    return .results([try c.domain.handles().install(made, all, &k), id, 0, 0])
+}
+
+func threadExit(_ c: inout Call, _ k: inout Key) -> Done {
+    let clear = c.a[1]
+    if clear != 0 && clear % 4 == 0 {
+        let zero: [4]UInt8 = [0; 4]
+        do { try c.domain.space().copyOut(clear, zero.span(), &k) } catch {} // if it is writable
+    }
+    sched.exit(c.a[0])
+    return .results(NOTHING)
+}
+
+func setTls(_ c: inout Call) throws(Status) -> Done {
+    if c.a[0] != 0 && !isUserAddress(c.a[0]) { throw .invalid }
+    c.thread.at()[0].tls.set(c.a[0])
+    machine.loadTls(c.a[0])
+    return .results(NOTHING)
+}
+
+func threadInfo(_ c: inout Call) -> Done {
+    let t = thread.Thread.named(c.object(0))
+    let state = t.state()
+    let code = if state == .exited { t.at()[0].exitCode.get() } else { 0 }
+    let ran = t.at()[0].cpu.read({ => machine.now() })
+    return .results([state.rawValue.to[UInt64](), code, ran, t.at()[0].id.get()])
+}
+
+/// Arguments 1 to 4: priority, and quantum, budget and period in microseconds.
+func terms(_ c: inout Call) throws(Status) -> context.Terms {
+    let (priority, quantum, budget, period) = (c.a[1], c.a[2], c.a[3], c.a[4])
+    if priority >= abi.PRIORITIES.to[UInt64]() || quantum < 1000 || quantum > 100_000 { throw .invalid }
+    if budget != 0 || period != 0 {
+        if budget < 100 || budget > period || period < 1000 || period > UInt32.max.to[UInt64]() { throw .invalid }
+    }
+    if priority > c.domain.maxPriority().to[UInt64]() { throw .noRights }
+    context.Terms(
+        priority: priority.to[UInt32](), quantum: quantum * 1000, budget: budget * 1000, period: period * 1000
+    )
+}
+
+func schedCreate(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let kind = c.a[0]
+    if kind != abi.TIMESHARE.to[UInt64]() && kind != abi.FIXED.to[UInt64]() { throw .invalid }
+    let t = try terms(&c)
+    let made = try context.Context.create(c.domain.account(), fixed: kind == abi.FIXED.to[UInt64](), t, &k)
+    try give(&c, made, rights.GRANT | rights.INSPECT | rights.MANAGE | rights.SCHED_BIND, &k)
+}
+
+func schedInfo(_ c: inout Call, _ k: inout Key) -> Done {
+    context.Context.named(c.object(0)).at()[0].state.hold(&k, { s, _ =>
+        let kind = if s.fixed { abi.FIXED } else { abi.TIMESHARE }
+        let first = kind.to[UInt64]() | s.terms.priority.to[UInt64]() << 32
+        return .results([first, s.terms.quantum / 1000, s.terms.budget / 1000, s.terms.period / 1000])
+    })
+}
+
+// ---- log and randomness ----
+
+func logWrite(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    if !c.domain.has(abi.AUTH_LOG) { throw .noRights }
+    if c.a[0] > 255 || c.a[2] > abi.LOG_TEXT.to[UInt64]() { throw .invalid }
+    var text: [abi.LOG_TEXT]UInt8 = [0; abi.LOG_TEXT]
+    let n = c.a[2].to[Int]()
+    try c.domain.space().copyIn(text.mutSpan().slice(from: 0, to: n)!, from: c.a[1], &k)
+    log.write(c.a[0].to[UInt8](), c.domain.at()[0].id.get(), text.span().slice(from: 0, to: n)!, &k)
+    return .results(NOTHING)
+}
+
+func randomLength(_ n: UInt64) throws(Status) -> Int {
+    if n > abi.RANDOM_MAX.to[UInt64]() { throw .invalid }
+    n.to[Int]()
+}
+
+func randomRead(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let n = try randomLength(c.a[1])
+    if !random.isReady(&k) { throw .wouldBlock } // waiting for a seed comes with waits (M2)
+    var out: [abi.RANDOM_MAX]UInt8 = [0; abi.RANDOM_MAX]
+    random.read(out.mutSpan().slice(from: 0, to: n)!, &k)
+    try c.domain.space().copyOut(c.a[0], out.span().slice(from: 0, to: n)!, &k)
+    return .results(NOTHING)
+}
+
+func randomAdd(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    if !c.domain.has(abi.AUTH_HARDWARE) { throw .noRights }
+    let n = try randomLength(c.a[1])
+    var bytes: [abi.RANDOM_MAX]UInt8 = [0; abi.RANDOM_MAX]
+    try c.domain.space().copyIn(bytes.mutSpan().slice(from: 0, to: n)!, from: c.a[0], &k)
+    random.add(bytes.span().slice(from: 0, to: n)!, real: true, &k)
+    return .results(NOTHING)
+}
+
+// ---- the entry ----
+
+/// Steps 1 to 3 of the check order (M01-1 §3.3), from the table.
+func check(_ c: inout Call, _ op: abi.Op, _ k: inout Key) throws(Status) {
+    let forms = Span.of(abi.FORMS[op.rawValue.to[Int]()])
+    for i in 0..<3 {
+        if !forms[0][i].handle || forms[0][i].optional && c.a[i] == 0 { continue }
+        c.found[i] = try c.domain.handles().get(c.a[i], kinds: forms[0][i].kinds, &k)
+    }
+    for i in 0..<3 {
+        if !c.has(i) { continue }
+        if forms[0][i].needs(c.object(i).kind) & ~c.rights(i) != 0 { throw .noRights }
+    }
+}
+
+func perform(_ c: inout Call, _ op: abi.Op, _ k: inout Key) throws(Status) -> Done {
+    match op {
+        case .close: {
+            // No checks: the handle of an object that has ended must be closable.
+            try c.domain.handles().close(c.a[0], &k)
+            return .results(NOTHING)
+        }
+        case .attenuate | .duplicate | .info | .memCreate | .memResize | .map | .unmap | .protect | .domainCreate
+            | .domainKill | .domainInfo | .domainExit | .threadCreate | .threadStart | .threadExit | .threadSelf
+            | .threadSetTls | .threadInfo | .schedCreate | .schedConfigure | .schedInfo | .schedBind | .yield
+            | .logWrite | .randomRead | .randomAdd: try check(&c, op, &k)
+        case _: throw .unsupported
+    }
+    match op {
+        case .attenuate: try c.domain.handles().attenuate(c.a[0], try part(c.a[1], of: c.rights(0)), &k)
+        case .duplicate: return try duplicate(&c, &k)
+        case .info: return info(&c, &k)
+        case .memCreate: return try memCreate(&c, &k)
+        case .memResize: return try memResize(&c, &k)
+        case .map: return try map(&c, &k)
+        case .unmap: {
+            let left = try domain.Domain.named(c.object(0)).space().unmap(try rangeOf(&c), &k)
+            return ranged(&c, left)
+        }
+        case .protect: {
+            let access = c.a[3].min(8).to[UInt32]()
+            let left = try domain.Domain.named(c.object(0)).space().protect(try rangeOf(&c), access: access, &k)
+            return ranged(&c, left)
+        }
+        case .domainCreate: return try domainCreate(&c, &k)
+        case .domainKill: domain.Domain.named(c.object(0)).kill(.killed, c.a[1])
+        case .domainInfo: return domainInfo(&c)
+        case .domainExit: c.domain.kill(.exit, c.a[0])
+        case .threadCreate: return try threadCreate(&c, &k)
+        case .threadStart: if !sched.start(thread.Thread.named(c.object(0)), &k) { throw .busy }
+        case .threadExit: return threadExit(&c, &k)
+        case .threadSelf: return .results(one(c.thread.at()[0].id.get()))
+        case .threadSetTls: return try setTls(&c)
+        case .threadInfo: return threadInfo(&c)
+        case .schedCreate: return try schedCreate(&c, &k)
+        case .schedConfigure: context.Context.named(c.object(0)).configure(try terms(&c), &k)
+        case .schedInfo: return schedInfo(&c, &k)
+        case .schedBind: try thread.Thread.named(c.object(0)).bind(context.Context.named(c.object(1)), &k)
+        case .yield: sched.giveWay()
+        case .logWrite: return try logWrite(&c, &k)
+        case .randomRead: return try randomRead(&c, &k)
+        case .randomAdd: return try randomAdd(&c, &k)
+        case _: throw .unsupported
+    }
+    return .results(NOTHING)
+}
+
+/// Is this the call that the thread has not finished?
+func continues(_ t: thread.Thread, _ number: UInt64, _ a: [6]UInt64) -> Bool {
+    let p = Span.of(t.at()[0].pending)
+    if p[0].number.get().to[UInt64]() != number { return false }
+    for i in 0..<6 { if p[0].args[i].get() != a[i] { return false } }
+    true
+}
+
+/// The current thread's registers hold a call. Its results are written there, or its
+/// program counter is backed up so that it runs again.
+public func enter(_ k: inout Key) {
+    let t = if let found = sched.current() { found } else { panic("calls: a call from no thread") }
+    // A thread of an ending domain does nothing more.
+    if t.at()[0].kill.isSet() { return }
+    let r = Span.of(t.at()[0].registers)
+    let number = machine.callNumber(r)
+    var a: [6]UInt64 = [0; 6]
+    for i in 0..<6 { a[i] = machine.callArgument(r, i) }
+    // What an earlier call left is released when another one comes.
+    if t.at()[0].pending.number.get() != 0 && !continues(t, number, a) { t.releasePending(&k) }
+
+    var c = Call(thread: t, domain: t.domain(), a: a, found: [nil, nil, nil])
+    do {
+        if number > UInt32.max.to[UInt64]() { throw Status.invalid }
+        let op = if let known = abi.Op.from(raw: number.to[UInt32]()) { known } else { throw Status.invalid }
+        match try perform(&c, op, &k) {
+            case .results(let out): machine.setResult(r, 0, out)
+            case .again: machine.rewind(r)
+        }
+    } catch let why { machine.setResult(r, why.rawValue, NOTHING) }
+}
+
+/// A fault that could not be mended.
+public struct Fault {
+    public let thread: UInt64
+    public let kind: abi.Fault
+}
+
+/// The current thread touched `va` and wanted `access`, one of `abi.READ`, `WRITE` and
+/// `EXEC`; or 0 for something that is no page fault. Ends its domain unless it is mended,
+/// and then says why.
+public func fault(_ va: UInt64, _ access: UInt32, _ pc: UInt64, _ k: inout Key) -> Fault? {
+    let t = if let found = sched.current() { found } else { panic("calls: a fault of no thread") }
+    let id = t.at()[0].id.get()
+    trace.event(.fault, id, va, pc)
+    var kind = abi.Fault.permission
+    if access != 0 {
+        match t.domain().space().fault(va, access, &k) {
+            case .mended: return nil
+            case .failed(let why): kind = why
+        }
+    }
+    // With no fault endpoint (M2) a fault ends the domain.
+    t.domain().kill(.fault, abi.END_FAULT | kind.rawValue.to[UInt64]())
+    Fault(thread: id, kind: kind)
+}

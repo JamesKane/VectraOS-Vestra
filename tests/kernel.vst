@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The portable core on the host's model of a machine (M01-2 §7, M01-3 §7).
+module tests.kernel
+
+import base.abi
+import base.handoff
+import kernel.account
+import kernel.context
+import kernel.domain
+import kernel.frames
+import kernel.lock
+import kernel.machine
+import kernel.memory
+import kernel.object
+import kernel.sched
+import kernel.space
+import kernel.thread
+import tests.harness
+
+public func all(_ r: inout harness.Runner) {
+    r.run("kernel.frames", { => frameLists() })
+    r.run("kernel.frames-random", { => framesRandom() })
+    r.run("kernel.accounts", { => accounts() })
+}
+
+public typealias Key = lock.Held[0]
+
+/// Fresh physical memory, full of old bytes, and nothing made yet.
+public func boot() -> Key {
+    var k = lock.nothing()
+    machine.reset()
+    account.forget(&k)
+    memory.POOL.forget(&k)
+    domain.POOL.forget(&k)
+    thread.POOL.forget(&k)
+    context.POOL.forget(&k)
+    space.RECORDS.forget(&k)
+    object.reset()
+    sched.reset(1, &k)
+    let ranges: [2]handoff.MemoryRange = [
+        handoff.MemoryRange(base: 0, size: 3 << 20, kind: .free, reserved: 0),
+        handoff.MemoryRange(base: 4 << 20, size: machine.MEMORY_BYTES - (4 << 20), kind: .free, reserved: 0),
+    ]
+    harness.check(frames.MEMORY.start(ranges.span(), &k), "the frames start")
+    k
+}
+
+func frameLists() {
+    var k = boot()
+    let m = Span.of(frames.MEMORY)
+    let free = m[0].freeCount()
+    harness.check(free == m[0].totalCount() && free > 15000, "nearly all of it is free")
+    // All of them, linked through their own first words.
+    var n: UInt64 = 0
+    var last: UInt64 = 0
+    while let pa = m[0].alloc(0, &k) {
+        let w = m[0].words(pa)
+        harness.check(w[0].load(order: .relaxed) == 0 && w[511].load(order: .relaxed) == 0, "zeroed")
+        w[0].store(last, order: .relaxed)
+        last = pa
+        n += 1
+    }
+    harness.check(n == free && m[0].freeCount() == 0, "every frame, once")
+    while last != 0 {
+        let next = m[0].words(last)[0].load(order: .relaxed)
+        m[0].give(back: last, 0, &k)
+        last = next
+    }
+    harness.check(m[0].freeCount() == free, "all given back")
+    // Merged again: a large run is there.
+    let run = m[0].alloc(frames.ORDER_MAX, &k)!
+    harness.check(run % (abi.PAGE64 << frames.ORDER_MAX) == 0, "a run is aligned to its size")
+    m[0].give(back: run, frames.ORDER_MAX, &k)
+    harness.check(m[0].alloc(frames.ORDER_MAX + 1, &k) == nil, "a run that is too long")
+
+    let pa = m[0].alloc(0, &k)!
+    m[0].pin(pa)
+    m[0].pin(pa)
+    m[0].release(pa, &k)
+    harness.check(m[0].freeCount() == free - 1, "a pinned frame outlives its release")
+    m[0].unpin(pa, &k)
+    harness.check(m[0].freeCount() == free - 1, "until the last unpin")
+    m[0].unpin(pa, &k)
+    harness.check(m[0].freeCount() == free, "which frees it")
+}
+
+/// Allocations of all sizes on two cores never overlap, and all come back.
+func framesRandom() {
+    var k = boot()
+    var r = harness.Random.seeded(7)
+    let m = Span.of(frames.MEMORY)
+    let free = m[0].freeCount()
+    var held: [200](UInt64, Int) = [(0, 0); 200]
+    for step in 0..<20000 {
+        machine.become(r.below(2))
+        let i = r.below(200)
+        let (pa, order) = held[i]
+        if pa != 0 {
+            // Its first and last words still say whose it is.
+            let end = pa + (abi.PAGE64 << order) - abi.PAGE64
+            harness.check(m[0].words(pa)[0].load(order: .relaxed) == pa, "overlapping runs")
+            harness.check(m[0].words(end)[511].load(order: .relaxed) == pa, "overlapping ends")
+            m[0].give(back: pa, order, &k)
+            held[i] = (0, 0)
+        } else {
+            let size = r.below(6)
+            if let new = m[0].alloc(size, &k) {
+                m[0].words(new)[0].store(new, order: .relaxed)
+                m[0].words(new + (abi.PAGE64 << size) - abi.PAGE64)[511].store(new, order: .relaxed)
+                held[i] = (new, size)
+            }
+        }
+        _ = step
+    }
+    for i in 0..<200 {
+        let (pa, order) = held[i]
+        if pa != 0 { m[0].give(back: pa, order, &k) }
+    }
+    machine.become(0)
+    harness.check(m[0].freeCount() == free, "all given back")
+}
+
+public func status[T: Discardable & Escapable](_ body: sink nonescaping linear () throws(abi.Status) -> T) -> abi.Status? {
+    do {
+        _ = try body()
+        return nil
+    } catch let e { return e }
+}
+
+func accounts() {
+    var k = boot()
+    let root = try! account.Account.root(limit: 1000, &k)
+    let a = try! root.child(limit: 600, &k)
+    harness.check(root.used() == 600, "a child's limit is charged to its parent")
+    harness.check(status({ => try root.child(limit: 401, &k) }) == .budget, "past the parent's limit")
+    try! a.charge(600, &k)
+    harness.check(status({ => try a.charge(1, &k) }) == .budget, "past its own")
+    let b = try! root.child(limit: 100, &k)
+    a.uncharge(200, &k)
+    // The end gives the unused part back; the rest follows as it is uncharged.
+    a.end(&k)
+    harness.check(root.used() == 500, "400 still used, and b")
+    harness.check(status({ => try a.charge(1, &k) }) == .budget, "an ended account takes nothing")
+    a.uncharge(400, &k)
+    harness.check(root.used() == 100, "all of a has come back")
+    harness.check(account.count(&k) == 2, "and its record has gone")
+    // A child keeps its dead parent's record.
+    let c = try! b.child(limit: 50, &k)
+    b.end(&k)
+    harness.check(root.used() == 50 && account.count(&k) == 3, "only c's limit is left")
+    c.end(&k)
+    harness.check(root.used() == 0 && account.count(&k) == 1, "both have gone")
+    // The nesting limit.
+    var at = copy root
+    var depth = 1
+    while depth < 32 {
+        at = try! at.child(limit: 500, &k)
+        depth += 1
+    }
+    harness.check(status({ => try at.child(limit: 1, &k) }) == .limit, "32 levels")
+}

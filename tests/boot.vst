@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Slots, manifest, boot image and the memory map.
+module tests.boot
+
+import base.bootimg
+import base.digest
+import base.handoff
+import base.manifest
+import base.slot
+import std.text
+import tests.harness
+
+public func all(_ r: inout harness.Runner) {
+    r.run("digest.sha256", { => sha256() })
+    r.run("slot.record", { => record() })
+    r.run("slot.no-record", { => noRecord() })
+    r.run("slot.committed", { => committed() })
+    r.run("slot.trial", { => trial() })
+    r.run("slot.operations", { => operations() })
+    r.run("manifest", { => manifests() })
+    r.run("bootimg", { => images() })
+    r.run("memmap.set", { => mapSet() })
+    r.run("memmap.place", { => mapPlace() })
+}
+
+func sha256() {
+    var s = digest.Sha256.start()
+    for _ in 0..<1_000_000 { s.update(b"a".span()) }
+    let want: digest.Digest = [
+        0xcd, 0xc7, 0x6e, 0x5c, 0x99, 0x14, 0xfb, 0x92, 0x81, 0xa1, 0xc7, 0xe2, 0x84, 0xd7, 0x3e, 0x67, 0xf1, 0x80,
+        0x9a, 0x48, 0xa4, 0x97, 0x20, 0x0e, 0x04, 0x6d, 0x39, 0xcc, 0xc7, 0x11, 0x2c, 0xd0
+    ]
+    harness.check(s.finish() == want, "a million times a")
+    let two = digest.sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".span())
+    harness.check(two[0] == 0x24 && two[1] == 0x8d && two[31] == 0xc1, "two blocks")
+    harness.check(digest.sha256(b"".span())[0] == 0xe3, "nothing")
+}
+
+/// What the loader does in one start of the machine. `bad` slots do not verify.
+func start(_ w: inout slot.World, badA: Bool, badB: Bool) -> (slot.Slot, Bool)? {
+    w = slot.World.of(w.record, build: w.build)
+    for _ in 0..<6 {
+        let p = if let p = w.choose() { p } else { return nil }
+        if let r = p.write {
+            var next = r
+            next.seq += 1
+            w.record = next
+        }
+        let bad = match p.slot { case .a: badA; case .b: badB }
+        if !bad { return (p.slot, p.trial) }
+        _ = w.giveUp(p.slot)
+    }
+    harness.check(false, "the loader did not settle")
+    nil
+}
+
+func starts(_ w: inout slot.World, _ want: slot.Slot, trial: Bool, badA: Bool = false, badB: Bool = false) -> Bool {
+    if let (s, t) = start(&w, badA: badA, badB: badB) { s == want && t == trial } else { false }
+}
+
+func record() {
+    var r = slot.Record(
+        seq: 0x1122_3344_5566_7788, active: .b, good: .a, state: .trial, tries: 3, spare: false,
+        mode: .automatic, other: 7
+    )
+    var sector = r.encode()
+    let got = slot.Record.decode(sector.span())!
+    harness.check(got.seq == r.seq && got.active == .b && got.good == .a && got.state == .trial, "round trip")
+    harness.check(got.tries == 3 && got.mode == .automatic && got.other == 7, "round trip of the rest")
+    for i in 0..<32 {
+        sector[i] = sector[i] ^ 0x10
+        harness.check(slot.Record.decode(sector.span()) == nil, "a damaged byte is noticed")
+        sector[i] = sector[i] ^ 0x10
+    }
+    harness.check(slot.Record.decode(sector.span().slice(from: 0, to: 31)!) == nil, "short")
+
+    // The newer valid copy wins and the other is written next. A torn write leaves
+    // the older one in force.
+    r.seq = 10
+    let old = r.encode()
+    r.seq = 11
+    var new = r.encode()
+    let (a, nextA) = slot.newer(old.span(), new.span())
+    harness.check(a!.seq == 11 && nextA == 0, "the second is newer")
+    let (b, nextB) = slot.newer(new.span(), old.span())
+    harness.check(b!.seq == 11 && nextB == 1, "the first is newer")
+    new[12] = new[12] ^ 1
+    let (c, nextC) = slot.newer(old.span(), new.span())
+    harness.check(c!.seq == 10 && nextC == 1, "a torn second")
+    let (d, nextD) = slot.newer(b"".span(), new.span())
+    harness.check(d == nil && nextD == 0, "no copy")
+}
+
+func noRecord() {
+    var w = slot.World.of(nil, build: [5, 9])
+    harness.check(starts(&w, .b, trial: false), "the newest build")
+    harness.check(starts(&w, .a, trial: false, badB: true), "the other if it is bad")
+    harness.check(start(&w, badA: true, badB: true) == nil, "neither")
+}
+
+func committed() {
+    var w = slot.World.of(slot.Record.committed(.a, seq: 1), build: [1, 2])
+    harness.check(starts(&w, .a, trial: false) && w.record!.seq == 1, "nothing to write")
+    harness.check(starts(&w, .b, trial: false, badA: true), "falls back")
+    harness.check(w.record!.active == .b && w.record!.good == .b && w.record!.state == .failed, "and says so")
+    harness.check(starts(&w, .b, trial: false), "and stays")
+}
+
+func trialOfB() -> slot.World {
+    var r = slot.Record.committed(.a, seq: 1)
+    try! r.stage(.b, tries: 3, .confirmed)
+    slot.World.of(r, build: [1, 2])
+}
+
+func trial() {
+    var w = trialOfB()
+    for i in 0..<3 {
+        harness.check(starts(&w, .b, trial: true), "a try")
+        harness.check(w.record!.tries.to[Int]() == 2 - i, "is counted")
+    }
+    harness.check(starts(&w, .a, trial: false), "then the good slot")
+    harness.check(w.record!.state == .failed && w.record!.active == .a && !w.record!.spare, "the trial failed")
+
+    w = trialOfB()
+    harness.check(starts(&w, .a, trial: false, badB: true), "a trial that does not verify")
+    harness.check(w.record!.state == .failed && w.record!.active == .a, "is failed at once")
+
+    w = trialOfB()
+    w.unwritable = true
+    let p = w.choose()!
+    harness.check(p.slot == .a && !p.trial && p.write == nil, "a try that cannot be counted is not started")
+
+    w = trialOfB()
+    harness.check(start(&w, badA: true, badB: true) == nil, "neither slot, and no loop")
+}
+
+func refused[T: Discardable](_ r: sink Result[T, slot.Refusal], _ want: slot.Refusal) -> Bool {
+    match r { case .ok(_): false; case .err(let e): e == want }
+}
+
+func operations() {
+    var r = slot.Record.committed(.a, seq: 1)
+    harness.check((try! r.inactive(.a)) == .b, "the other slot")
+    harness.check(refused(r.rollBack(.a), .noSpare), "nothing to go back to")
+    harness.check(refused(r.commit(.a), .notATrial), "nothing to commit")
+    harness.check(refused(r.stage(.b, tries: 0, .automatic), .badTries), "no tries")
+    harness.check(refused(r.stage(.b, tries: 10, .automatic), .badTries), "ten tries")
+
+    try! r.stage(.b, tries: 3, .automatic)
+    harness.check(refused(r.commit(.a), .notRunning), "commit from the other slot")
+    try! r.rollBack(.a)
+    harness.check(r.active == .a && r.state == .committed, "staged, then cancelled")
+
+    try! r.stage(.b, tries: 3, .automatic)
+    harness.check(refused(r.inactive(.b), .trialRunning), "a trial writes no slot")
+    try! r.commit(.b)
+    harness.check(r.good == .b && r.spare, "committed, with a spare")
+    try! r.rollBack(.b)
+    harness.check(r.active == .a && r.good == .a, "rolled back")
+    try! r.rollBack(.b)
+    harness.check(r.active == .b, "and forth")
+    try! r.writing(.b)
+    harness.check(!r.spare && refused(r.rollBack(.b), .noSpare), "writing gives up the spare")
+
+    r = slot.Record.committed(.a, seq: 1)
+    try! r.stage(.b, tries: 3, .automatic)
+    try! r.writing(.a)
+    harness.check(r.active == .a && r.state == .committed, "overwriting a staged trial cancels it")
+    try! r.stage(.b, tries: 3, .automatic)
+    try! r.rollBack(.b)
+    harness.check(r.active == .a && r.state == .failed, "a running trial is failed by rollback")
+}
+
+func manifests() {
+    let data = b"the kernel"
+    let files = [manifest.File.describe(b"kernel.elf".span(), data.span())]
+    var out: [manifest.SIZE_MAX]UInt8 = [0; manifest.SIZE_MAX]
+    let n = manifest.write(out.mutSpan(), .arm64, build: 42, commit: b"d455063".span(), files.span())
+    harness.check(n == 64 + 64 + 4, "size")
+    let m = manifest.Manifest.open(out.span().slice(from: 0, to: n)!)!
+    harness.check(m.arch == .arm64 && m.build == 42 && m.count == 1, "round trip")
+    let f = m.find(b"kernel.elf".span())!
+    harness.check(f.matches(data.span()) && !f.matches(b"the kernem".span()), "contents")
+    harness.check(!f.matches(b"the kerne".span()), "length")
+    harness.check(m.find(b"kernel.el".span()) == nil && m.find(b"bootfs.img".span()) == nil, "other names")
+    for i in 0..<n {
+        out[i] = out[i] ^ 1
+        harness.check(manifest.Manifest.open(out.span().slice(from: 0, to: n)!) == nil, "damage is noticed")
+        out[i] = out[i] ^ 1
+    }
+    harness.check(manifest.Manifest.open(out.span().slice(from: 0, to: n - 1)!) == nil, "short")
+
+    // Two names that differ only after their end are one name.
+    var name: [24]UInt8 = files[0].name
+    name[20] = 1
+    let twice = [files[0], manifest.File(name: name, size: 1, sha256: files[0].sha256)]
+    let size = manifest.write(out.mutSpan(), .arm64, build: 1, commit: b"".span(), twice.span())
+    harness.check(manifest.Manifest.open(out.span().slice(from: 0, to: size)!) == nil, "one name twice")
+}
+
+const IMAGE: Int = 3 * 4096
+
+func images() {
+    let files = [
+        bootimg.File(name: b"userboot".span(), data: b"code\0".span()),
+        bootimg.File(name: b"a/longer/name".span(), data: b"".span()),
+        bootimg.File(name: b"data".span(), data: b"xyz".span())
+    ]
+    var image: [IMAGE]UInt8 = [0; IMAGE]
+    let n = bootimg.sizeOf(files.span())!
+    harness.check(n > 4096 && n <= IMAGE, "size")
+    harness.check(bootimg.write(image.mutSpan().slice(from: 0, to: n - 1)!, files.span()) == nil, "no room")
+    harness.check(bootimg.write(image.mutSpan(), files.span()) == n, "written")
+    let all = image.span().slice(from: 0, to: n)!
+    let i = bootimg.Image.open(all)!
+    let code = i.find(b"userboot".span())!
+    harness.check(text.equal(code, b"code\0".span()), "contents")
+    harness.check((code.baseAddress - all.baseAddress) % 4096 == 0, "aligned")
+    harness.check(i.find(b"data".span())!.count == 3 && i.find(b"a/longer/name".span())!.count == 0, "others")
+    harness.check(i.find(b"user".span()) == nil && i.entry(3) == nil, "no such file")
+    harness.check(bootimg.Image.open(image.span().slice(from: 0, to: n - 1)!) == nil, "short")
+    // Damage stays inside the buffer: every access is checked.
+    var random = harness.Random.seeded(1)
+    for _ in 0..<20000 {
+        var copied = copy image
+        for _ in 0..<3 { copied[random.below(96)] = random.byte() }
+        if let i = bootimg.Image.open(copied.span().slice(from: 0, to: n)!) {
+            for k in 0..<8 { if let f = i.entry(k) { harness.check(f.data.count <= n, "inside") } }
+        }
+    }
+    let bad = [bootimg.File(name: b"".span(), data: b"x".span())]
+    harness.check(bootimg.sizeOf(bad.span()) == nil, "an empty name")
+}
+
+const NO_RANGE: handoff.MemoryRange = handoff.MemoryRange(base: 0, size: 0, kind: .free, reserved: 0)
+const KINDS: [3]handoff.MemoryKind = [.free, .reserved, .acpiReclaim]
+
+func mapSet() {
+    var storage = [NO_RANGE; 64]
+    var m = handoff.MemoryMap.over(storage.mutSpan())
+    m.set(0x1000, 0x1000, .free)
+    m.set(0x3000, 0x1000, .free)
+    m.set(0x2000, 0x1000, .free)
+    harness.check(m.ranges().count == 1 && m.ranges()[0].size == 0x3000, "joined")
+    m.set(0x2000, 0x1000, .kernel)
+    harness.check(m.ranges().count == 3 && m.ranges()[1].kind == .kernel, "split")
+    m.set(0, 0x10000, .reserved)
+    harness.check(m.ranges().count == 1 && m.ranges()[0].size == 0x10000, "covered")
+    // Against a page-by-page model, whatever the order of calls.
+    var random = harness.Random.seeded(1)
+    for _ in 0..<2000 {
+        var model: [128]Int = [-1; 128]
+        var m = handoff.MemoryMap.over(storage.mutSpan())
+        for _ in 0..<12 {
+            let (at, n, kind) = (random.below(120), 1 + random.below(8), random.below(3))
+            m.set(at.to[UInt64]() * 4096, n.to[UInt64]() * 4096, KINDS[kind])
+            for i in at..<at + n { model[i] = kind }
+        }
+        for i in 0..<128 {
+            let address = i.to[UInt64]() * 4096
+            var found = -1
+            for r in m.ranges() {
+                if r.base <= address && address < r.end() { found = r.kind.rawValue.to[Int]() }
+            }
+            harness.check(found == model[i], "agrees with the model")
+        }
+        for i in 1..<m.ranges().count {
+            let (a, b) = (m.ranges()[i - 1], m.ranges()[i])
+            harness.check(a.end() < b.base || a.end() == b.base && a.kind != b.kind, "sorted and merged")
+        }
+    }
+}
+
+const MIB: UInt64 = 1 << 20
+const GIB: UInt64 = 1 << 30
+
+func place(_ base: UInt64, _ size: UInt64, _ arch: handoff.Arch) -> UInt64? {
+    var storage = [NO_RANGE; 4]
+    var m = handoff.MemoryMap.over(storage.mutSpan())
+    m.set(base, size, .free)
+    m.place(arch, 8 * MIB)
+}
+
+func mapPlace() {
+    harness.check(place(GIB, 512 * MIB, .arm64) == GIB + 504 * MIB, "the highest below 4 GiB")
+    harness.check(place(5 * GIB + 4096, 64 * MIB, .arm64) == 5 * GIB + 2 * MIB, "the lowest above")
+    harness.check(place(8 * GIB - 4 * MIB, 16 * MIB, .arm64) == 8 * GIB, "not across a GiB, above")
+    harness.check(place(2 * GIB - 12 * MIB, 16 * MIB, .arm64) == 2 * GIB - 8 * MIB, "nor below")
+    harness.check(place(MIB, 3 * GIB, .amd64) == 2 * GIB - 8 * MIB, "amd64 stays under 2 GiB")
+    harness.check(place(0, MIB, .amd64) == nil, "no room")
+}

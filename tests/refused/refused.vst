@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The rules that the kernel leaves to the compiler, each broken once.
+module refused
+
+import kernel.lock
+
+static LOW: lock.Lock[Int, 2] = lock.Lock.of(1)
+static HIGH: lock.Lock[Int, 5] = lock.Lock.of(1)
+
+/// The order that is right.
+public func right(_ k: inout lock.Held[0]) -> Int { LOW.hold(&k, { a, j => HIGH.hold(&j, { b, _ => a + b }) }) }
+
+@when(cfg.has("order"))
+public func wrongOrder(_ k: inout lock.Held[0]) -> Int { HIGH.hold(&k, { a, j => LOW.hold(&j, { b, _ => a + b }) }) }
+
+/// The same lock again, with the key of the outside, which is taken while it is lent.
+@when(cfg.has("twice"))
+public func again(_ k: inout lock.Held[0]) -> Int { LOW.hold(&k, { a, _ => LOW.hold(&k, { b, _ => a + b }) }) }
+
+public unique struct Frame { let at: UInt64 }
+func free(_ f: sink Frame) { _ = f }
+
+@when(cfg.has("moved"))
+public func freedTwice() {
+    let f = Frame(at: 4096)
+    free(f)
+    free(f)
+}
+
+@when(cfg.has("escape"))
+public func escapes() -> Span[UInt8] {
+    let bytes: [16]UInt8 = [0; 16]
+    bytes.span()
+}

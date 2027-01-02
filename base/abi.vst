@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// What crosses the kernel boundary: numbers, rights and layouts (M01-1). This is
+// all that the kernel and programs share. Its hash is the ABI stamp.
+module base.abi
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.digest
+
+const SOURCE: [embedSize("abi.vst")]UInt8 = embedBytes("abi.vst")
+public const STAMP: UInt64 = digest.fnv1a(SOURCE.span())
+
+public const PAGE: Int = 4096
+public const PAGE64: UInt64 = 4096
+
+/// Why a call failed. Success is 0, which is no case: a function that can fail says
+/// `throws(Status)`.
+public enum Status: UInt32 {
+    case badHandle = 1
+    case revoked = 2
+    case noRights = 3
+    case invalid = 4
+    case unsupported = 5
+    case wouldBlock = 6
+    case timedOut = 7
+    case canceled = 8
+    case busy = 9
+    case limit = 10
+    case noMemory = 11
+    case budget = 12
+}
+derive(Eq) for Status
+
+public enum Kind: UInt16 {
+    case domain = 1
+    case thread = 2
+    case sched = 3
+    case memory = 4
+    case endpoint = 5
+    case badge = 6
+    case reply = 7
+    case pending = 8
+    case counter = 9
+    case signal = 10
+    case waitset = 11
+    case doorbell = 12
+    case stop = 13
+    case lease = 14
+    case window = 15
+    case line = 16
+    case stream = 17
+    case trap = 18
+
+    public func bit() -> UInt32 { 1 << self.rawValue }
+}
+derive(Eq) for Kind
+
+public enum Op: UInt32 {
+    case close = 1
+    case attenuate = 2
+    case duplicate = 3
+    case info = 4
+    case memCreate = 5
+    case memResize = 6
+    case memSupply = 7
+    case memDirty = 8
+    case memEvict = 9
+    case memFail = 10
+    case pressureBind = 11
+    case map = 12
+    case unmap = 13
+    case protect = 14
+    case domainCreate = 15
+    case domainKill = 16
+    case domainInfo = 17
+    case faultBind = 18
+    case domainWatch = 19
+    case threadCreate = 20
+    case threadStart = 21
+    case threadExit = 22
+    case threadSelf = 23
+    case threadSetTls = 24
+    case threadInfo = 25
+    case schedCreate = 26
+    case schedConfigure = 27
+    case schedInfo = 28
+    case schedBind = 29
+    case yield = 30
+    case domainExit = 31
+    case addrWait = 32
+    case addrWake = 33
+    case signalCreate = 34
+    case signalRaise = 35
+    case signalWait = 36
+    case doorbellCreate = 37
+    case doorbellRing = 38
+    case counterCreate = 39
+    case counterSignal = 40
+    case counterWait = 41
+    case counterPage = 42
+    case waitsetCreate = 43
+    case waitsetWatch = 44
+    case waitsetWait = 45
+    case endpointCreate = 46
+    case badgeCreate = 47
+    case call = 48
+    case callStart = 49
+    case callResult = 50
+    case callCancel = 51
+    case recv = 52
+    case reply = 53
+    case replyRecv = 54
+    case threadCancel = 55
+    case logWrite = 56
+    case logWatch = 57
+    case traceRings = 58
+    case traceMask = 59
+    case randomRead = 60
+    case randomAdd = 61
+    case debugStop = 62
+    case debugGetRegs = 63
+    case debugSetRegs = 64
+    case debugRead = 65
+    case debugWrite = 66
+    case leaseRoot = 67
+    case leaseDerive = 68
+    case leaseEnd = 69
+    case leaseDone = 70
+    case leaseState = 71
+    case leaseNotify = 72
+    case windowCreate = 73
+    case lineWired = 74
+    case lineMessage = 75
+    case lineAck = 76
+    case lineInfo = 77
+    case lineSteer = 78
+    case streamCreate = 79
+    case streamAttach = 80
+    case streamDetach = 81
+    case streamReach = 82
+    case streamNotify = 83
+    case streamFaults = 84
+    case portsGrant = 85
+    case destroy = 86
+    case platformFramebuffer = 87
+    case trapCreate = 88
+    case trapCall = 89
+    case quiesceRegister = 90
+}
+derive(Eq) for Op
+public const OPS: Int = 91
+
+/// Rights. The low five are common; a kind's own start at bit 8.
+public struct rights {
+    public const GRANT: UInt32 = 1
+    public const DESTROY: UInt32 = 2
+    public const INSPECT: UInt32 = 4
+    public const DEBUG: UInt32 = 8
+    public const MANAGE: UInt32 = 16
+    public const DOMAIN_KILL: UInt32 = 1 << 8
+    public const DOMAIN_MAP: UInt32 = 1 << 9
+    public const DOMAIN_SPAWN: UInt32 = 1 << 10
+    public const THREAD_START: UInt32 = 1 << 8
+    public const SCHED_BIND: UInt32 = 1 << 8
+    public const MEMORY_MAP_READ: UInt32 = 1 << 8
+    public const MEMORY_MAP_WRITE: UInt32 = 1 << 9
+    public const MEMORY_MAP_EXEC: UInt32 = 1 << 10
+    public const MEMORY_RESIZE: UInt32 = 1 << 11
+    public const ENDPOINT_CALL: UInt32 = 1 << 8
+    public const ENDPOINT_REPLY: UInt32 = 1 << 9
+    public const BADGE_CALL: UInt32 = 1 << 8
+    public const COUNTER_SIGNAL: UInt32 = 1 << 8
+    public const COUNTER_WAIT: UInt32 = 1 << 9
+    public const SIGNAL_RAISE: UInt32 = 1 << 8
+    public const SIGNAL_WAIT: UInt32 = 1 << 9
+    public const WAITSET_WAIT: UInt32 = 1 << 8
+    public const DOORBELL_RING: UInt32 = 1 << 8
+    public const TRAP_INVOKE: UInt32 = 1 << 8
+}
+
+/// What the common entry checks of one of the first three arguments.
+public struct Form {
+    public let handle: Bool
+    /// May be 0, for none.
+    public let optional: Bool
+    /// The kinds it may be of: a bit for each.
+    public let kinds: UInt32
+    public let first: UInt32 // kind, and the rights it needs
+    public let firstRights: UInt32
+    public let otherRights: UInt32 // for any other of the kinds
+
+    public func needs(_ kind: Kind) -> UInt32 {
+        if self.first == 0 || self.first == kind.rawValue.to[UInt32]() { self.firstRights } else { self.otherRights }
+    }
+}
+
+const NO_HANDLE: Form = Form(handle: false, optional: false, kinds: 0, first: 0, firstRights: 0, otherRights: 0)
+
+comptime func anyKind(_ r: UInt32) -> Form {
+    Form(handle: true, optional: false, kinds: UInt32.max, first: 0, firstRights: r, otherRights: r)
+}
+comptime func either(_ k: Kind, _ r: UInt32, _ k2: Kind, _ r2: UInt32) -> Form {
+    let first = k.rawValue.to[UInt32]()
+    let other = k2.rawValue.to[UInt32]()
+    let bits: UInt32 = 1 << first | 1 << other
+    Form(handle: true, optional: false, kinds: bits, first: first, firstRights: r, otherRights: r2)
+}
+comptime func one(_ k: Kind, _ r: UInt32) -> Form { either(k, r, k, r) }
+comptime func optionalEither(_ k: Kind, _ r: UInt32, _ k2: Kind, _ r2: UInt32) -> Form {
+    let f = either(k, r, k2, r2)
+    Form(
+        handle: true, optional: true, kinds: f.kinds, first: f.first, firstRights: f.firstRights,
+        otherRights: f.otherRights
+    )
+}
+comptime func optional(_ k: Kind, _ r: UInt32) -> Form { optionalEither(k, r, k, r) }
+
+comptime func forms() -> [OPS][3]Form {
+    var t = [[NO_HANDLE; 3]; OPS]
+    t[1] = [anyKind(0), NO_HANDLE, NO_HANDLE] // close
+    t[2] = [anyKind(0), NO_HANDLE, NO_HANDLE] // attenuate
+    t[3] = [anyKind(rights.GRANT), NO_HANDLE, optional(.domain, rights.MANAGE)] // duplicate
+    t[4] = [anyKind(rights.INSPECT), NO_HANDLE, NO_HANDLE] // info
+    t[5] = [optionalEither(.endpoint, rights.ENDPOINT_REPLY, .stream, rights.MANAGE), NO_HANDLE, NO_HANDLE] // memCreate
+    t[6] = [one(.memory, rights.MEMORY_RESIZE), NO_HANDLE, NO_HANDLE] // memResize
+    t[7] = [one(.memory, rights.MANAGE), NO_HANDLE, one(.memory, rights.MEMORY_MAP_READ)] // memSupply
+    t[8] = [one(.memory, rights.MANAGE), NO_HANDLE, NO_HANDLE] // memDirty
+    t[9] = [one(.memory, rights.MANAGE), NO_HANDLE, NO_HANDLE] // memEvict
+    t[10] = [one(.memory, rights.MANAGE), NO_HANDLE, NO_HANDLE] // memFail
+    t[11] = [optional(.lease, rights.MANAGE), one(.signal, rights.SIGNAL_RAISE), NO_HANDLE] // pressureBind
+    t[12] = [one(.domain, rights.DOMAIN_MAP), either(.memory, 0, .window, 0), NO_HANDLE] // map
+    t[13] = [one(.domain, rights.DOMAIN_MAP), NO_HANDLE, NO_HANDLE] // unmap
+    t[14] = [one(.domain, rights.DOMAIN_MAP), NO_HANDLE, NO_HANDLE] // protect
+    t[16] = [one(.domain, rights.DOMAIN_KILL), NO_HANDLE, NO_HANDLE] // domainKill
+    t[17] = [one(.domain, rights.INSPECT), NO_HANDLE, NO_HANDLE] // domainInfo
+    t[18] = [one(.domain, rights.MANAGE), optional(.endpoint, rights.ENDPOINT_REPLY), NO_HANDLE] // faultBind
+    t[19] = [one(.domain, rights.INSPECT), one(.endpoint, rights.ENDPOINT_REPLY), NO_HANDLE] // domainWatch
+    t[20] = [one(.domain, rights.DOMAIN_SPAWN), one(.sched, rights.SCHED_BIND), NO_HANDLE] // threadCreate
+    t[21] = [one(.thread, rights.THREAD_START), NO_HANDLE, NO_HANDLE] // threadStart
+    t[25] = [one(.thread, rights.INSPECT), NO_HANDLE, NO_HANDLE] // threadInfo
+    t[27] = [one(.sched, rights.MANAGE), NO_HANDLE, NO_HANDLE] // schedConfigure
+    t[28] = [one(.sched, rights.INSPECT), NO_HANDLE, NO_HANDLE] // schedInfo
+    t[29] = [one(.thread, rights.MANAGE), one(.sched, rights.SCHED_BIND), NO_HANDLE] // schedBind
+    t[35] = [one(.signal, rights.SIGNAL_RAISE), NO_HANDLE, NO_HANDLE] // signalRaise
+    t[36] = [one(.signal, rights.SIGNAL_WAIT), NO_HANDLE, NO_HANDLE] // signalWait
+    t[37] = [one(.signal, rights.MANAGE), NO_HANDLE, NO_HANDLE] // doorbellCreate
+    t[38] = [one(.doorbell, rights.DOORBELL_RING), NO_HANDLE, NO_HANDLE] // doorbellRing
+    t[40] = [one(.counter, rights.COUNTER_SIGNAL), NO_HANDLE, NO_HANDLE] // counterSignal
+    t[41] = [one(.counter, rights.COUNTER_WAIT), NO_HANDLE, NO_HANDLE] // counterWait
+    t[42] = [one(.counter, rights.COUNTER_WAIT), NO_HANDLE, NO_HANDLE] // counterPage
+    t[44] = [one(.waitset, rights.MANAGE), anyKind(0), NO_HANDLE] // waitsetWatch
+    t[45] = [one(.waitset, rights.WAITSET_WAIT), NO_HANDLE, NO_HANDLE] // waitsetWait
+    t[47] = [one(.endpoint, rights.ENDPOINT_REPLY), NO_HANDLE, NO_HANDLE] // badgeCreate
+    t[48] = [either(.endpoint, rights.ENDPOINT_CALL, .badge, rights.BADGE_CALL), NO_HANDLE, NO_HANDLE] // call
+    t[49] = [either(.endpoint, rights.ENDPOINT_CALL, .badge, rights.BADGE_CALL), NO_HANDLE, NO_HANDLE] // callStart
+    t[50] = [one(.pending, 0), NO_HANDLE, NO_HANDLE] // callResult
+    t[51] = [one(.pending, 0), NO_HANDLE, NO_HANDLE] // callCancel
+    t[52] = [one(.endpoint, rights.ENDPOINT_REPLY), NO_HANDLE, NO_HANDLE] // recv
+    t[53] = [one(.reply, 0), NO_HANDLE, NO_HANDLE] // reply
+    t[54] = [one(.reply, 0), NO_HANDLE, one(.endpoint, rights.ENDPOINT_REPLY)] // replyRecv
+    t[55] = [one(.thread, rights.MANAGE), NO_HANDLE, NO_HANDLE] // threadCancel
+    t[57] = [one(.memory, rights.MEMORY_MAP_READ), one(.signal, rights.SIGNAL_RAISE), NO_HANDLE] // logWatch
+    t[58] = [one(.lease, rights.MANAGE), NO_HANDLE, NO_HANDLE] // traceRings
+    t[59] = [one(.lease, rights.MANAGE), NO_HANDLE, NO_HANDLE] // traceMask
+    t[62] = [one(.thread, rights.DEBUG), NO_HANDLE, NO_HANDLE] // debugStop
+    t[63] = [one(.stop, 0), NO_HANDLE, NO_HANDLE] // debugGetRegs
+    t[64] = [one(.stop, 0), NO_HANDLE, NO_HANDLE] // debugSetRegs
+    t[65] = [one(.stop, 0), NO_HANDLE, NO_HANDLE] // debugRead
+    t[66] = [one(.stop, 0), NO_HANDLE, NO_HANDLE] // debugWrite
+    t[68] = [one(.lease, rights.MANAGE), NO_HANDLE, NO_HANDLE] // leaseDerive
+    t[69] = [one(.lease, rights.DESTROY), NO_HANDLE, NO_HANDLE] // leaseEnd
+    t[70] = [one(.lease, rights.MANAGE), NO_HANDLE, NO_HANDLE] // leaseDone
+    t[71] = [one(.lease, rights.INSPECT), NO_HANDLE, NO_HANDLE] // leaseState
+    t[72] = [one(.lease, rights.INSPECT), one(.signal, rights.SIGNAL_RAISE), NO_HANDLE] // leaseNotify
+    t[73] = [either(.lease, rights.MANAGE, .window, rights.MANAGE), NO_HANDLE, NO_HANDLE] // windowCreate
+    t[74] = [one(.lease, rights.MANAGE), NO_HANDLE, NO_HANDLE] // lineWired
+    t[75] = [one(.lease, rights.MANAGE), NO_HANDLE, NO_HANDLE] // lineMessage
+    t[76] = [one(.line, rights.MANAGE), NO_HANDLE, NO_HANDLE] // lineAck
+    t[77] = [one(.line, rights.INSPECT), NO_HANDLE, NO_HANDLE] // lineInfo
+    t[78] = [one(.line, rights.MANAGE), NO_HANDLE, NO_HANDLE] // lineSteer
+    t[79] = [one(.lease, rights.MANAGE), NO_HANDLE, NO_HANDLE] // streamCreate
+    t[80] = [one(.stream, rights.MANAGE), one(.memory, 0), NO_HANDLE] // streamAttach
+    t[81] = [one(.stream, rights.MANAGE), one(.memory, 0), NO_HANDLE] // streamDetach
+    t[82] = [one(.stream, rights.MANAGE), NO_HANDLE, NO_HANDLE] // streamReach
+    t[83] = [one(.stream, rights.MANAGE), one(.signal, rights.SIGNAL_RAISE), NO_HANDLE] // streamNotify
+    t[84] = [one(.stream, rights.MANAGE), NO_HANDLE, NO_HANDLE] // streamFaults
+    t[85] = [one(.lease, rights.MANAGE), one(.domain, rights.MANAGE), NO_HANDLE] // portsGrant
+    t[86] = [anyKind(rights.DESTROY), NO_HANDLE, NO_HANDLE] // destroy
+    t[87] = [one(.lease, rights.INSPECT), NO_HANDLE, NO_HANDLE] // platformFramebuffer
+    t[88] = [one(.lease, rights.MANAGE), NO_HANDLE, NO_HANDLE] // trapCreate
+    t[89] = [one(.trap, rights.TRAP_INVOKE), NO_HANDLE, NO_HANDLE] // trapCall
+    t[90] = [one(.window, rights.MANAGE), NO_HANDLE, NO_HANDLE] // quiesceRegister
+    t
+}
+public static FORMS: [OPS][3]Form = forms()
+
+// Domain authorities.
+public const AUTH_LOG: UInt32 = 1
+public const AUTH_MINT_EXEC: UInt32 = 2
+public const AUTH_HARDWARE: UInt32 = 4
+public const AUTH_ALL: UInt32 = 7
+
+// memCreate flags.
+public const MEM_EAGER: UInt32 = 1
+public const MEM_EXEC: UInt32 = 2
+public const MEM_RESIZABLE: UInt32 = 4
+public const MEM_PAGED: UInt32 = 8
+public const MEM_CONTIGUOUS: UInt32 = 16
+public const MEM_UNCACHED: UInt32 = 32
+
+// map and protect access.
+public const READ: UInt32 = 1
+public const WRITE: UInt32 = 2
+public const EXEC: UInt32 = 4
+
+public const TIMESHARE: UInt32 = 1
+public const FIXED: UInt32 = 2
+
+public enum ThreadState: UInt32 {
+    case created = 0
+    case ready = 1
+    case running = 2
+    case blocked = 3
+    case throttled = 4
+    case exited = 5
+}
+derive(Eq) for ThreadState
+
+public enum Cause: UInt32 {
+    case live = 0
+    case exit = 1
+    case fault = 2
+    case killed = 3
+}
+derive(Eq) for Cause
+
+// End codes that the kernel gives.
+public const END_FAULT: UInt64 = 0xFA17 << 48
+public const END_ABANDONED: UInt64 = 0xDEAD << 48
+
+public enum Fault: UInt32 {
+    case unmapped = 1
+    case permission = 2
+    case bus = 3
+    case pager = 4
+    case noMemory = 7
+}
+derive(Eq) for Fault
+
+/// What userboot is given (M01-1 §3.6).
+@repr(C) public struct BootFacts {
+    public var slot: UInt32
+    public var trial: UInt32
+    public var warmBoots: UInt32
+    public var consoleKind: UInt32
+    public var consoleBase: UInt64
+    public var bootPartition: [16]UInt8
+}
+
+@repr(C) public struct Start {
+    public var selfDomain: UInt64
+    public var bootImage: UInt64
+    public var log: UInt64
+    public var commandLine: UInt64
+    public var nodeFiles: UInt64
+    public var bootFacts: UInt64
+    public var panicRecord: UInt64
+}
+
+/// The support page (kernel §3.9), as indices of its 64-bit words.
+public const SUPPORT_PAGE: UInt64 = 0x7F_FFFF_C000
+public struct support {
+    public const ABI_STAMP: Int = 0
+    public const CORES: Int = 1
+    public const COUNTER_HZ: Int = 2
+    public const COUNTER_KIND: Int = 3
+    public const UTC_SECONDS: Int = 4
+    public const UTC_COUNTER: Int = 5
+    public const FRAMES_TOTAL: Int = 8
+    public const FRAMES_FREE: Int = 9
+    public const FRAMES_TIME: Int = 10
+    /// Then four words for each core.
+    public const CORE: Int = 16
+    public const CORE_WORDS: Int = 4
+    public const SEQUENCE: Int = 0
+    public const BUSY_NS: Int = 1
+    public const SINCE: Int = 2
+    public const RUNNING: Int = 3
+}
+
+/// One slot of the log's ring, after the sequence.
+public const LOG_FORMAT: UInt64 = 0x4C4F_4701
+public const LOG_SLOTS: UInt32 = 512
+public const LOG_SLOT_SIZE: UInt32 = 192
+public const LOG_TEXT: Int = 160
+
+public const USER_LOW: UInt64 = 0x20_0000
+public const USER_HIGH: UInt64 = 0x7F_0000_0000
+public const RANDOM_MAX: Int = 256
+
+// Fixed limits (M01-1 §6).
+public const HANDLES_MAX: Int = 15456
+public const DOMAIN_DEPTH_MAX: UInt32 = 32
+public const MAPPINGS_MAX: UInt32 = 8192
+public const CORES_MAX: Int = 256
+public const PRIORITIES: Int = 256
+
+comptime {
+    assert(Type.of(BootFacts).size == 40 && Type.of(Start).size == 56, "layouts")
+}

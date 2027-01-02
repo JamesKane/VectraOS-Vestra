@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// What userboot needs of the processor: the ways in, the counter, a shared word, and a
+// probe that fills every register before a call.
+module userboot.machine
+
+import base.abi
+import base.sys
+import userboot
+
+// Safety: the linker script defines them. Only their addresses are used.
+@extern("C") static __vestra_image_start: UInt8
+@extern("C") static __text_end: UInt8
+@extern("C") static __data_start: UInt8
+@extern("C") static __image_end: UInt8
+
+public struct Part { public let from: UInt64; public let to: UInt64; public let access: UInt32 }
+/// The parts of this image.
+public func parts() -> [3]Part {
+    let a = addr(__vestra_image_start).address.to[UInt64]()
+    let b = addr(__text_end).address.to[UInt64]()
+    let c = addr(__data_start).address.to[UInt64]()
+    let d = addr(__image_end).address.to[UInt64]()
+    [
+        Part(from: a, to: b, access: abi.READ | abi.EXEC), Part(from: b, to: c, access: abi.READ),
+        Part(from: c, to: d, access: abi.READ | abi.WRITE),
+    ]
+}
+
+// The kernel leaves the stack 16-byte aligned, where a function on amd64 expects it as
+// after a call.
+
+// Safety: the entry of the image: the kernel passes what it starts with in the first
+// register of a C call, on a stack of its own.
+@when(cfg.arch == .aarch64) @naked @section(".text.boot") @extern("C") func _start() {
+    // Safety: as said above.
+    with Asm { asm(sym: [main: userboot.main]) { "mov x29, xzr\nmov x30, xzr\nb {main}" } }
+}
+@when(cfg.arch == .x86_64) @naked @section(".text.boot") @extern("C") func _start() {
+    // Safety: as said above.
+    with Asm { asm(sym: [main: userboot.main]) { "xor ebp, ebp\ncall {main}\nud2" } }
+}
+// Safety: the entry of every other thread, likewise.
+@when(cfg.arch == .aarch64) @naked @extern("C") func threadEntry() {
+    // Safety: as said above.
+    with Asm { asm(sym: [run: userboot.run]) { "mov x29, xzr\nmov x30, xzr\nb {run}" } }
+}
+@when(cfg.arch == .x86_64) @naked @extern("C") func threadEntry() {
+    // Safety: as said above.
+    with Asm { asm(sym: [run: userboot.run]) { "xor ebp, ebp\ncall {run}\nud2" } }
+}
+public func entry() -> UInt64 { addr(threadEntry).address.to[UInt64]() }
+
+@when(cfg.arch == .aarch64) public func counter() -> UInt64 {
+    var v: UInt64
+    // Safety: reads the counter.
+    with Asm { asm(volatile: true, out: [v: &v]) { "isb\nmrs {v}, cntvct_el0" } }
+    v
+}
+@when(cfg.arch == .x86_64) public func counter() -> UInt64 {
+    var (low, high): (UInt64, UInt64) = (0, 0)
+    // Safety: reads the counter.
+    with Asm { asm(volatile: true, out: ["rax": &low, "rdx": &high]) { "lfence\nrdtsc" } }
+    high << 32 | low
+}
+
+/// A word of memory that others write. An address that is not mapped ends the domain,
+/// which is what the callers look for.
+public func peek(_ at: UInt64) -> UInt64 {
+    // Safety: memory that is mapped here, or else the kernel ends this domain.
+    with RawMemory, Mmio { volatileLoad(Ptr[UInt64].fromAddress(at.to[UInt]())) }
+}
+public func poke(_ at: UInt64, _ v: UInt64) {
+    // Safety: as above; the callers own what they write.
+    with RawMemory, Mmio { volatileStore(MutPtr[UInt64].fromAddress(at.to[UInt]()), v) }
+}
+/// Adds to a word that others may add to.
+public func add(_ at: UInt64, _ v: UInt64) {
+    // Safety: as above, and every writer of such a word is atomic.
+    with RawMemory { _ = Span.raw(Ptr[Atomic[UInt64]].fromAddress(at.to[UInt]()), count: 1)[0].fetchAdd(v) }
+}
+public func copyWords(from: UInt64, to: UInt64, bytes: UInt64) {
+    var at: UInt64 = 0
+    while at < bytes {
+        poke(to + at, peek(from + at))
+        at += 8
+    }
+}
+/// The bytes of a mapping that nobody writes.
+@bounded(by: m) public func bytes(_ m: sys.Mapping) -> Span[UInt8] {
+    // Safety: mapped for as long as `m` lives, and read only.
+    with RawMemory {
+        Span.raw(Ptr[UInt8].fromAddress(m.address.to[UInt]()), count: (m.pages * abi.PAGE64).to[Int]())
+    }
+}
+/// Calls code that the program has written.
+public func callCode(_ at: UInt64) -> Int32 {
+    // Safety: the caller wrote a function there that takes nothing and gives a number.
+    with RawMemory, Extern { Ptr[UInt8].fromAddress(at.to[UInt]()).asFunction[@extern("C") fn() using Extern -> Int32]()() }
+}
+@when(cfg.arch == .aarch64) public const CODE: [2]UInt32 = [0x5280_0540, 0xD65F_03C0] // mov w0, #42; ret
+@when(cfg.arch == .x86_64) public const CODE: [2]UInt32 = [0x0000_2AB8, 0x0000_C300] // mov eax, 42; ret
+
+// ---- every register across a call ----
+
+public const WORDS: Int = 96
+
+/// Loads the registers that a call must keep from `in_`, yields, and stores what they
+/// hold afterwards to `out`.
+public func probe(_ in_: [WORDS]UInt64, _ out: inout [WORDS]UInt64) {
+    // Safety: both have the words that the probe uses, and it keeps what C says it must.
+    with Extern { registersProbe(in_.span().baseAddress, out.mutSpan().pointer.address) }
+}
+
+// x0-x30 at [0..30], v0-v31 at [32..95]. x0-x4 take results and x8 the number.
+@when(cfg.arch == .aarch64) public func isKept(_ i: Int) -> Bool { i >= 5 && i <= 30 && i != 8 || i >= 32 }
+// Safety: a C function of two addresses of 96 words.
+@when(cfg.arch == .aarch64) @naked @extern("C") func registersProbe(_ in_: UInt, _ out: UInt) {
+    // Safety: as said above.
+    with Asm {
+        asm {
+            """
+            sub sp, sp, #176
+            stp x19, x20, [sp, #0]
+            stp x21, x22, [sp, #16]
+            stp x23, x24, [sp, #32]
+            stp x25, x26, [sp, #48]
+            stp x27, x28, [sp, #64]
+            stp x29, x30, [sp, #80]
+            stp d8, d9, [sp, #96]
+            stp d10, d11, [sp, #112]
+            stp d12, d13, [sp, #128]
+            stp d14, d15, [sp, #144]
+            str x1, [sp, #160]
+            add x0, x0, #256
+            ldp q0, q1, [x0, #0]
+            ldp q2, q3, [x0, #32]
+            ldp q4, q5, [x0, #64]
+            ldp q6, q7, [x0, #96]
+            ldp q8, q9, [x0, #128]
+            ldp q10, q11, [x0, #160]
+            ldp q12, q13, [x0, #192]
+            ldp q14, q15, [x0, #224]
+            ldp q16, q17, [x0, #256]
+            ldp q18, q19, [x0, #288]
+            ldp q20, q21, [x0, #320]
+            ldp q22, q23, [x0, #352]
+            ldp q24, q25, [x0, #384]
+            ldp q26, q27, [x0, #416]
+            ldp q28, q29, [x0, #448]
+            ldp q30, q31, [x0, #480]
+            sub x0, x0, #256
+            ldp x5, x6, [x0, #40]
+            ldr x7, [x0, #56]
+            ldp x9, x10, [x0, #72]
+            ldp x11, x12, [x0, #88]
+            ldp x13, x14, [x0, #104]
+            ldp x15, x16, [x0, #120]
+            ldp x17, x18, [x0, #136]
+            ldp x19, x20, [x0, #152]
+            ldp x21, x22, [x0, #168]
+            ldp x23, x24, [x0, #184]
+            ldp x25, x26, [x0, #200]
+            ldp x27, x28, [x0, #216]
+            ldp x29, x30, [x0, #232]
+            mov x8, #30
+            svc #0
+            ldr x0, [sp, #160]
+            stp x5, x6, [x0, #40]
+            str x7, [x0, #56]
+            stp x9, x10, [x0, #72]
+            stp x11, x12, [x0, #88]
+            stp x13, x14, [x0, #104]
+            stp x15, x16, [x0, #120]
+            stp x17, x18, [x0, #136]
+            stp x19, x20, [x0, #152]
+            stp x21, x22, [x0, #168]
+            stp x23, x24, [x0, #184]
+            stp x25, x26, [x0, #200]
+            stp x27, x28, [x0, #216]
+            stp x29, x30, [x0, #232]
+            add x0, x0, #256
+            stp q0, q1, [x0, #0]
+            stp q2, q3, [x0, #32]
+            stp q4, q5, [x0, #64]
+            stp q6, q7, [x0, #96]
+            stp q8, q9, [x0, #128]
+            stp q10, q11, [x0, #160]
+            stp q12, q13, [x0, #192]
+            stp q14, q15, [x0, #224]
+            stp q16, q17, [x0, #256]
+            stp q18, q19, [x0, #288]
+            stp q20, q21, [x0, #320]
+            stp q22, q23, [x0, #352]
+            stp q24, q25, [x0, #384]
+            stp q26, q27, [x0, #416]
+            stp q28, q29, [x0, #448]
+            stp q30, q31, [x0, #480]
+            ldp x19, x20, [sp, #0]
+            ldp x21, x22, [sp, #16]
+            ldp x23, x24, [sp, #32]
+            ldp x25, x26, [sp, #48]
+            ldp x27, x28, [sp, #64]
+            ldp x29, x30, [sp, #80]
+            ldp d8, d9, [sp, #96]
+            ldp d10, d11, [sp, #112]
+            ldp d12, d13, [sp, #128]
+            ldp d14, d15, [sp, #144]
+            add sp, sp, #176
+            ret
+            """
+        }
+    }
+}
+
+// rbx rbp r9 r10 r12-r15 at [0..7], xmm0-15 at [32..63]. rcx and r11 are the
+// instruction's; rdi rsi rdx r8 take results.
+@when(cfg.arch == .x86_64) public func isKept(_ i: Int) -> Bool { i < 8 || i >= 32 && i < 64 }
+// Safety: a C function of two addresses of 96 words.
+@when(cfg.arch == .x86_64) @naked @extern("C") func registersProbe(_ in_: UInt, _ out: UInt) {
+    // Safety: as said above.
+    with Asm {
+        asm {
+            """
+            push rbx
+            push rbp
+            push r12
+            push r13
+            push r14
+            push r15
+            push rsi
+            .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+            movdqu xmm\\n, [rdi + 256 + 16*\\n]
+            .endr
+            mov rbx, [rdi]
+            mov rbp, [rdi + 8]
+            mov r9, [rdi + 16]
+            mov r10, [rdi + 24]
+            mov r12, [rdi + 32]
+            mov r13, [rdi + 40]
+            mov r14, [rdi + 48]
+            mov r15, [rdi + 56]
+            mov eax, 30
+            syscall
+            pop rax
+            mov [rax], rbx
+            mov [rax + 8], rbp
+            mov [rax + 16], r9
+            mov [rax + 24], r10
+            mov [rax + 32], r12
+            mov [rax + 40], r13
+            mov [rax + 48], r14
+            mov [rax + 56], r15
+            .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+            movdqu [rax + 256 + 16*\\n], xmm\\n
+            .endr
+            pop r15
+            pop r14
+            pop r13
+            pop r12
+            pop rbp
+            pop rbx
+            ret
+            """
+        }
+    }
+}
+
+// ---- amd64 only ----
+
+/// A call with the trap flag set: the kernel must not take the trap, and does not give
+/// the flag back.
+@when(cfg.arch == .x86_64) public func step() {
+    // Safety: `threadSelf`, which changes only the registers named.
+    with Asm {
+        asm(volatile: true, clobbers: ["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r8", "memory"]) {
+            "mov eax, 23\npushfq\nor qword ptr [rsp], 0x100\npopfq\nsyscall\nnop"
+        }
+    }
+}
+@when(cfg.arch == .aarch64) public func step() {}
+
+/// Asks where the descriptor tables are, which user mode may not (F-kernel-23).
+@when(cfg.arch == .x86_64) public func askTables() {
+    var table: [2]UInt64 = [0; 2]
+    let at = table.mutSpan().pointer.address
+    // Safety: writes ten bytes there.
+    with Asm { asm(volatile: true, in: [at: at], clobbers: ["memory"]) { "sgdt [{at}]" } }
+}
+@when(cfg.arch == .aarch64) public func askTables() {}
+/// Reads a port, which only the kernel may.
+@when(cfg.arch == .x86_64) public func readPort() {
+    // Safety: a port that holds nothing that is changed by reading it.
+    with Asm { asm(volatile: true, clobbers: ["rax", "rdx"]) { "mov dx, 0x80\nin al, dx" } }
+}
+@when(cfg.arch == .aarch64) public func readPort() {}
+@when(cfg.arch == .x86_64) public const HAS_PORTS: Bool = true
+@when(cfg.arch == .aarch64) public const HAS_PORTS: Bool = false
+/// Whether the processor can refuse it.
+@when(cfg.arch == .x86_64) public func hasUmip() -> Bool {
+    var a: UInt64 = 7
+    var b: UInt64 = 0
+    var c: UInt64 = 0
+    var d: UInt64 = 0
+    // Safety: changes only its results. The compiler may keep rbx for itself.
+    with Asm { asm(out: [b: &b, "rdx": &d], inout: ["rax": &a, "rcx": &c]) { "mov {b}, rbx\ncpuid\nxchg {b}, rbx" } }
+    c >> 2 & 1 != 0
+}
+@when(cfg.arch == .aarch64) public func hasUmip() -> Bool { false }
+@when(cfg.arch == .aarch64) public const COUNTER_KIND: UInt64 = 1
+@when(cfg.arch == .x86_64) public const COUNTER_KIND: UInt64 = 2

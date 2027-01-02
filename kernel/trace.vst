@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Kernel trace (kernel §3.8): an overwrite ring for each core, written by that core, with
+// a mask over the kinds of event. Off costs a load and a branch.
+module kernel.trace
+forbid Mmio, Asm, Extern
+
+import base.abi
+import base.atomics
+import base.ring
+import kernel.field
+import kernel.frames
+import kernel.lock
+import kernel.machine
+
+public const FORMAT: UInt64 = 0x3243_5254 // "TRC2"
+const SLOTS: UInt32 = 1024
+/// The words of a record: time; kind:16, core:16, thread:32; and two that depend on the
+/// kind.
+public const WORDS: Int = 4
+const SHAPE: ring.Shape = ring.Shape(kind: .overwrite, slotSize: 40, slotCount: 1024, format: FORMAT)
+
+public enum Event: UInt32 {
+    case switched = 1 // the thread, 0 for idle
+    case call = 2
+    case reply = 3
+    case wake = 4
+    case interrupt = 5 // its number
+    case fault = 6 // address, instruction
+}
+
+static MASK: field.F32 = field.F32.of(0)
+static RINGS: [abi.CORES_MAX]field.F64 = [field.F64.of(0); abi.CORES_MAX]
+
+public func setMask(_ mask: UInt32) { MASK.set(mask) }
+
+/// How long a core's ring is, in frames: two to this power.
+public const ORDER: Int = 4
+
+func memoryOf(_ core: Int) -> atomics.Mapped? {
+    let pa = RINGS[core].get()
+    if pa == 0 { return nil }
+    // Safety: `start` allocated the ring for this alone, and for good.
+    with RawMemory { atomics.Mapped.at(machine.phys(pa).address, bytes: SHAPE.bytes()) }
+}
+
+/// Makes the ring of a core. `false` if there is no memory.
+public func start(_ core: Int, _ k: inout lock.Held[0]) -> Bool {
+    let pa = if let found = frames.MEMORY.alloc(ORDER, &k) { found } else { return false }
+    RINGS[core].set(pa)
+    SHAPE.create(memoryOf(core)!)
+    true
+}
+
+public func event(_ kind: Event, _ tid: UInt64, _ a: UInt64, _ b: UInt64) {
+    if MASK.get() & (1 << kind.rawValue) != 0 { write(kind, tid, a, b) }
+}
+
+func write(_ kind: Event, _ tid: UInt64, _ a: UInt64, _ b: UInt64) {
+    let core = machine.core()
+    let m = if let found = memoryOf(core) { found } else { return }
+    if let found = ring.Writer.attach(m, SHAPE) {
+        var w = found
+        let what = kind.rawValue.to[UInt64]() | core.to[UInt64]() << 16 | (tid & 0xFFFF_FFFF) << 32
+        let record: [WORDS]UInt64 = [machine.ticks(), what, a, b]
+        w.write(record.span())
+    }
+}
+
+/// The last records of a core, oldest first, as many as `out` has room for. Gives how
+/// many.
+public func last(_ core: Int, _ out: inout MutSpan[[WORDS]UInt64]) -> Int {
+    let m = if let found = memoryOf(core) { found } else { return 0 }
+    if let found = ring.Reader.attach(m, SHAPE) {
+        var r = found
+        r.skip(toLast: out.count)
+        var n = 0
+        while n < out.count {
+            var words = out[n].mutSpan()
+            if !r.read(into: &words) { break }
+            n += 1
+        }
+        return n
+    }
+    0
+}
+
+comptime { assert(SHAPE.bytes() <= 4096 << ORDER, "the ring fits") }

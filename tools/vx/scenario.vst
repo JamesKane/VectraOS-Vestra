@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Boots of a prepared image (M1 exit criteria; platform §4.2, §4.6).
+module vx.scenario
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.handoff
+import base.slot
+
+/// What is wrong with slot a. Slot b is whole.
+public enum Damage {
+    case whole
+    case badManifest // a byte of the manifest flipped
+    case badKernel // listed by the manifest, but no kernel
+    case stageReturns
+    case stageHangs
+}
+derive(Eq) for Damage
+
+public struct Scenario {
+    public let name: StrConst
+    /// The record in force.
+    public let record: slot.Record
+    /// A newer one, whose write was cut.
+    public let torn: slot.Record?
+    public let damage: Damage
+    /// Of slot a, or nil for the usual one.
+    public let line: StrConst?
+    /// The slot that must come up in the end.
+    public let slot: slot.Slot
+    /// A boot before the last one panics.
+    public let panics: Bool
+    /// More that the log must hold, or "".
+    public let expect: [3]StrConst
+    /// The one it is for, or nil for both.
+    public let arch: handoff.Arch?
+    /// Nil for the usual processor.
+    public let cpu: StrConst?
+    /// Time counted in instructions, which makes the longest masked section a property of
+    /// the kernel and not of the emulator: it may not pass this. 0 for the usual time.
+    public let maskedLimit: UInt64
+
+    static func of(
+        _ name: StrConst, _ record: slot.Record, up: slot.Slot, damage: Damage = .whole, line: StrConst? = nil,
+        panics: Bool = false, expect: [3]StrConst = ["", "", ""], arch: handoff.Arch? = nil, cpu: StrConst? = nil,
+        maskedLimit: UInt64 = 0, torn: slot.Record? = nil
+    ) -> Scenario {
+        Scenario(
+            name: name, record: record, torn: torn, damage: damage, line: line, slot: up, panics: panics,
+            expect: expect, arch: arch, cpu: cpu, maskedLimit: maskedLimit
+        )
+    }
+    /// Whether a reset is a part of it.
+    public func resets() -> Bool { self.panics || self.damage == .stageHangs }
+}
+
+public func usual() -> slot.Record { slot.Record.committed(.a, seq: 2) }
+func trialOfA(_ tries: UInt8) -> slot.Record {
+    var r = usual()
+    r.good = .b
+    r.state = .trial
+    r.tries = tries
+    r
+}
+
+public const COUNT: Int = 14
+public func all() -> [COUNT]Scenario {
+    let onB = slot.Record.committed(.b, seq: 2)
+    [
+        Scenario.of("boot from b", onB, up: .b),
+        Scenario.of("corrupt manifest", usual(), up: .b, damage: .badManifest),
+        Scenario.of(
+            "boot stage returns", usual(), up: .b, damage: .stageReturns, expect: ["the boot stage returned", "", ""]
+        ),
+        Scenario.of("boot stage hangs", trialOfA(1), up: .b, damage: .stageHangs),
+        Scenario.of("no kernel", trialOfA(2), up: .b, damage: .badKernel, expect: ["the kernel is refused", "", ""]),
+        Scenario.of("kernel that dies", trialOfA(1), up: .b, line: "test.panic=early\n", panics: true),
+        Scenario.of("tries used up", trialOfA(0), up: .b),
+        Scenario.of("record write cut", slot.Record.committed(.b, seq: 1), up: .b, torn: usual()),
+        Scenario.of(
+            "panic record", usual(), up: .a, line: "trace=1 panic.reset=1 test.panic=once\n", panics: true,
+            expect: ["the last boot died on core", "vx-check: panic.record-handed-on pass", "trace events"]
+        ),
+        // The kernel reaching into the first program: PAN, PXN, SMAP and SMEP stop it.
+        // QEMU's Ivy Bridge has neither SMAP nor UMIP, so there it is one that has them.
+        Scenario.of(
+            "kernel reads user memory", usual(), up: .a, line: "panic.reset=1 test.panic=user-read\n", panics: true,
+            expect: ["the last boot died on core 0: exception 4, syndrome 9600000f", "", ""], arch: .arm64
+        ),
+        Scenario.of(
+            "kernel reads user memory, user asks for the tables", usual(), up: .a,
+            line: "panic.reset=1 test.panic=user-read\n", panics: true,
+            expect: ["the last boot died on core 0: exception 14, error 1 at", "vx-check: cpu.umip pass", ""],
+            arch: .amd64, cpu: "IvyBridge,+smap,+umip"
+        ),
+        // With the mapping and handle tables filled, work stays in steps.
+        Scenario.of(
+            "bounded work", usual(), up: .a, expect: ["vx-check: kernel.full-tables pass", "", ""],
+            maskedLimit: 5_000_000
+        ),
+        Scenario.of(
+            "kernel runs user memory", usual(), up: .a, line: "panic.reset=1 test.panic=user-exec\n", panics: true,
+            expect: ["the last boot died on core 0: exception 4, syndrome 8600000f", "", ""], arch: .arm64
+        ),
+        Scenario.of(
+            "kernel runs user memory", usual(), up: .a, line: "panic.reset=1 test.panic=user-exec\n", panics: true,
+            expect: ["the last boot died on core 0: exception 14, error 11", "", ""], arch: .amd64
+        ),
+    ]
+}

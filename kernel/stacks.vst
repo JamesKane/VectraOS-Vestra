@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Where the kernel's stacks are: those that it boots on, in the image, and each core's,
+// at 1 GiB above the region.
+@when(cfg.os == .freestanding)
+module kernel.stacks
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.machine
+
+const PAGE: UInt64 = abi.PAGE64
+public const BYTES: Int = 16384
+
+@noinit @repr(align(16)) public static BOOT: [BYTES]UInt8
+/// For an exception before there are others.
+@noinit @repr(align(16)) public static BOOT_FATAL: [BYTES]UInt8
+
+func bootTop() -> UInt64 { addr(BOOT[0]).address.to[UInt64]() + BYTES.to[UInt64]() }
+public func bootFatalTop() -> UInt64 { addr(BOOT_FATAL[0]).address.to[UInt64]() + BYTES.to[UInt64]() }
+
+/// Each core has 8 pages there: an unmapped one, 4 of stack, an unmapped one, and 2 for
+/// exceptions in the kernel, a stack that has run over among them.
+const ALL: UInt64 = machine.KERNEL_BASE + (1 << 30)
+const STRIDE: UInt64 = 8 * PAGE
+public func pages(_ core: Int) -> UInt64 { ALL + core.to[UInt64]() * STRIDE }
+public func isGuard(_ page: Int) -> Bool { page == 0 || page == 5 }
+public func top(_ core: Int) -> UInt64 { pages(core) + 5 * PAGE }
+public func fatalTop(_ core: Int) -> UInt64 { pages(core) + 8 * PAGE }
+
+/// The end of the stack that `sp` is on, if it is on one.
+public func end(_ sp: UInt64) -> UInt64? {
+    for t in [bootTop(), bootFatalTop()] { if sp <= t && t - sp <= BYTES.to[UInt64]() { return t } }
+    if sp < ALL || sp >= pages(abi.CORES_MAX) { return nil }
+    let base = sp - (sp - ALL) % STRIDE
+    let page = (sp - base) / PAGE
+    if page >= 6 { base + 8 * PAGE } else if page >= 1 && page < 5 { base + 5 * PAGE } else { nil }
+}

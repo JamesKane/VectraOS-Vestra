@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Kernel objects: their lifetimes, and the work that their ends queue (M01-2 §2.1,
+// §4.3). An object is a record in the pool of its kind, and is referred to by name.
+//
+// A `Pin` or a `Hold` is given up where its owner's scope ends, with no lock taken:
+// what then remains to be done is queued on this core, and done by `work`.
+module kernel.object
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.account
+import kernel.context
+import kernel.domain
+import kernel.field
+import kernel.lock
+import kernel.machine
+import kernel.memory
+import kernel.pool
+import kernel.protocols
+import kernel.thread
+
+/// The common part of every object.
+public struct Header {
+    public let life: protocols.Life[Atomic[UInt64]]
+    let payer: field.F32
+    /// The next on a queue: a name's code.
+    let next: field.F32
+}
+
+public comptime func noHeader() -> Header {
+    Header(
+        // Generation 1, and dead: nobody has had this slot.
+        life: protocols.Life.over(state: Atomic(1 << 32 | 1 << 31), refs: Atomic(0)), payer: field.F32.of(0),
+        next: field.F32.of(0)
+    )
+}
+
+/// Which object. By itself it keeps nothing alive.
+public struct Name {
+    public let kind: abi.Kind
+    public let index: UInt32
+
+    func code() -> UInt32 { self.kind.rawValue.to[UInt32]() << 26 | self.index }
+    static func decode(_ code: UInt32) -> Name? {
+        if let kind = abi.Kind.from(raw: (code >> 26).to[UInt16]()) {
+            Name(kind: kind, index: code & 0x3FF_FFFF)
+        } else { nil }
+    }
+
+    public func header() -> Span[Header] {
+        match self.kind {
+            case .memory: Span.of(memory.POOL.at(self.index)[0].head)
+            case .domain: Span.of(domain.POOL.at(self.index)[0].head)
+            case .thread: Span.of(thread.POOL.at(self.index)[0].head)
+            case .sched: Span.of(context.POOL.at(self.index)[0].head)
+            case _: panic("object: a kind without a pool")
+        }
+    }
+
+    func bytes() -> UInt64 {
+        match self.kind {
+            case .memory: pool.Pool[memory.Body].bytes()
+            case .domain: pool.Pool[domain.Body].bytes()
+            case .thread: pool.Pool[thread.Body].bytes()
+            case .sched: pool.Pool[context.Body].bytes()
+            case _: 0
+        }
+    }
+
+    func isSlot() -> Bool {
+        match self.kind {
+            case .memory: memory.POOL.has(self.index)
+            case .domain: domain.POOL.has(self.index)
+            case .thread: thread.POOL.has(self.index)
+            case .sched: context.POOL.has(self.index)
+            case _: false
+        }
+    }
+
+    public func generation() -> UInt64 { self.header()[0].life.generation() }
+    public func payer() -> account.Account { account.Account(index: self.header()[0].payer.get()) }
+    public func isDead() -> Bool { self.header()[0].life.isDead() }
+
+    /// Follows a reference that kept nothing alive. None if the object has ended, or
+    /// its slot has moved on.
+    public func pin(generation: UInt64) -> Pin? {
+        if !self.isSlot() || !self.header()[0].life.pin(generation) { return nil }
+        Pin(name: self)
+    }
+
+    /// For one that is known not to be dead.
+    public func pinAlive() -> Pin {
+        self.header()[0].life.pinAgain()
+        Pin(name: self)
+    }
+
+    /// For a holder of a pin or a ref. None once the last ref has gone.
+    public func hold() -> Hold? { if self.header()[0].life.hold() { Hold(name: self) } else { nil } }
+
+    /// Gives up a ref that a record kept by name (`Hold.keep`).
+    public func drop() {
+        if !self.header()[0].life.drop() { return }
+        self.end()
+        self.unpin() // the refs' pin
+    }
+
+    /// Ends it: it answers `.revoked`, and its destructor runs, once.
+    public func end() { if self.header()[0].life.end() { self.queue(.reclaim) } }
+
+    /// Gives up a pin that was kept by name (`Pin.keep`).
+    public func unpin() { if self.header()[0].life.unpin() { here()[0].dead.push(self) } }
+
+    /// Puts the object's job on this core's queue.
+    public func queue(_ queue: Queue) {
+        match queue {
+            case .notify: here()[0].notify.append(self)
+            case .reclaim: here()[0].reclaim.append(self)
+        }
+    }
+}
+derive(Eq) for Name
+
+/// Keeps an object's slot from being reused.
+public unique struct Pin {
+    public let name: Name
+    deinit { self.name.unpin() }
+
+    /// Leaves the pin to whoever unpins the name later.
+    public sink func keep() -> Name {
+        let Pin(name: name) = self
+        name
+    }
+}
+
+/// A ref: keeps the object from ending by itself.
+public unique struct Hold {
+    public let name: Name
+    deinit { self.name.drop() }
+
+    /// Leaves the ref to a record, which drops the name later.
+    public sink func keep() -> Name {
+        let Hold(name: name) = self
+        name
+    }
+}
+
+// ---- what is queued ----
+
+public enum Queue { case notify; case reclaim }
+
+/// What one step of an object's queued work came to.
+public enum Step {
+    /// More to do: it keeps its place at the head.
+    case again
+    /// The part that others wait for is done: the rest is reclaim work.
+    case reclaim
+    /// The destructor has finished.
+    case destroyed
+    /// Not queued again; another party will do it.
+    case parked
+}
+
+struct List {
+    let head: field.F32
+    let tail: field.F32
+
+    func push(_ n: Name) {
+        let first = self.head.get()
+        n.header()[0].next.set(first)
+        if first == 0 { self.tail.set(n.code()) }
+        self.head.set(n.code())
+    }
+    func append(_ n: Name) {
+        n.header()[0].next.set(0)
+        if let last = Name.decode(self.tail.get()) {
+            last.header()[0].next.set(n.code())
+        } else { self.head.set(n.code()) }
+        self.tail.set(n.code())
+    }
+    func pop() -> Name? {
+        let n = if let found = Name.decode(self.head.get()) { found } else { return nil }
+        let next = n.header()[0].next.get()
+        self.head.set(next)
+        if next == 0 { self.tail.set(0) }
+        n
+    }
+    func forget() {
+        self.head.set(0)
+        self.tail.set(0)
+    }
+    func isEmpty() -> Bool { self.head.get() == 0 }
+}
+
+/// A core's queues, which it alone touches: the kernel is not preempted.
+struct Core {
+    let notify: List
+    let reclaim: List
+    /// Slots that nobody refers to any more.
+    let dead: List
+}
+
+comptime func noList() -> List { List(head: field.F32.of(0), tail: field.F32.of(0)) }
+static CORES: [abi.CORES_MAX]Core = [Core(notify: noList(), reclaim: noList(), dead: noList()); abi.CORES_MAX]
+func here() -> Span[Core] { Span.of(CORES[machine.core()]) }
+
+/// A new object with one ref, charged to `payer`. Its body is as the slot's last user
+/// left it: the maker fills it in before anyone can find it.
+public func create[const H: Int](_ kind: abi.Kind, _ payer: account.Account, _ k: inout lock.Held[H])
+    throws(abi.Status) -> Hold where H < lock.LEAF
+{
+    let bytes = Name(kind: kind, index: 0).bytes()
+    try payer.charge(bytes, &k)
+    let taken = match kind {
+        case .memory: memory.POOL.take(&k)
+        case .domain: domain.POOL.take(&k)
+        case .thread: thread.POOL.take(&k)
+        case .sched: context.POOL.take(&k)
+        case _: nil
+    }
+    if let index = taken {
+        let n = Name(kind: kind, index: index)
+        n.header()[0].payer.set(payer.index)
+        n.header()[0].life.begin()
+        return Hold(name: n)
+    }
+    payer.uncharge(bytes, &k)
+    throw .noMemory
+}
+
+/// Dead, and nobody refers to it.
+func free(_ n: Name, _ k: inout lock.Held[0]) {
+    let payer = n.payer()
+    // A slot whose generations are used up is not used again.
+    if n.header()[0].life.retire() {
+        match n.kind {
+            case .memory: memory.POOL.give(back: n.index, &k)
+            case .domain: domain.POOL.give(back: n.index, &k)
+            case .thread: thread.POOL.give(back: n.index, &k)
+            case .sched: context.POOL.give(back: n.index, &k)
+            case _: ()
+        }
+    }
+    payer.uncharge(n.bytes(), &k)
+}
+
+func step(_ n: Name, _ k: inout lock.Held[0]) -> Step {
+    match n.kind {
+        // An ended memory is destroyed; a live one has a resize that was abandoned.
+        case .memory: memory.Memory.named(n).step(&k)
+        case .domain: domain.Domain.named(n).step(&k)
+        case .thread: thread.Thread.named(n).destroy()
+        case _: .destroyed
+    }
+}
+
+/// Runs at most `steps` steps of notify work and then `reclaims` of reclaim work.
+/// `true` while either queue holds more.
+public func work(steps: Int, reclaims: Int, _ k: inout lock.Held[0]) -> Bool {
+    let c = here()
+    for _ in 0..<steps {
+        let n = if let job = c[0].notify.pop() { job } else { break }
+        // It is off the queue meanwhile: a step may let another party queue it.
+        match step(n, &k) {
+            case .again: c[0].notify.push(n)
+            case .reclaim: n.queue(.reclaim)
+            case .destroyed: n.unpin()
+            case .parked: ()
+        }
+    }
+    for _ in 0..<reclaims {
+        let n = if let job = c[0].reclaim.pop() { job } else { break }
+        match step(n, &k) {
+            case .again: c[0].reclaim.push(n)
+            case .reclaim: n.queue(.reclaim)
+            case .destroyed: n.unpin()
+            case .parked: ()
+        }
+    }
+    while let n = c[0].dead.pop() { free(n, &k) }
+    !c[0].notify.isEmpty() || !c[0].reclaim.isEmpty()
+}
+
+/// Forgets all that is queued (tests).
+public func reset() {
+    for i in 0..<abi.CORES_MAX {
+        CORES[i].notify.forget()
+        CORES[i].reclaim.forget()
+        CORES[i].dead.forget()
+    }
+}

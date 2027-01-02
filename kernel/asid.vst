@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Address-space identifiers (M01-3 §4.5): given out in turn, and when they run out
+// every core drops its translations before any is given again.
+module kernel.asid
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.field
+import kernel.lock
+import kernel.machine
+
+/// What the machine keeps about an address space.
+public struct Tag {
+    /// generation:48, id:16; 0 for none yet.
+    let value: Atomic[UInt64]
+    /// The physical address of its root table.
+    public let root: field.F64
+    /// The cores that run it, where the machine needs to know.
+    public let cores: [abi.CORES_MAX / 64]Atomic[UInt64]
+
+    /// The id if it is still of the current generation.
+    public func current() -> UInt16? {
+        let v = self.value.load(order: .seqCst)
+        if v >> 16 == GENERATION.load(order: .seqCst) { (v & 0xFFFF).to[UInt16]() } else { nil }
+    }
+
+    /// The id that it was given last, in whichever generation; 0 for none.
+    public func last() -> UInt16 { (self.value.load(order: .seqCst) & 0xFFFF).to[UInt16]() }
+
+    /// An id, valid until they next run out.
+    public func get[const H: Int](_ k: inout lock.Held[H]) -> UInt16 where H < lock.LEAF {
+        if let id = self.current() { return id }
+        NEXT.hold(&k, { next, _ =>
+            if let id = self.current() { return id }
+            if next >= COUNT.get() || next == 0 {
+                // The new generation first: a core that loads a root from here on asks
+                // again. Then nobody keeps an old translation.
+                _ = GENERATION.fetchAdd(1, order: .seqCst)
+                machine.flushAllCores()
+                next = 1
+            }
+            let id = next
+            next += 1
+            self.value.store(GENERATION.load(order: .seqCst) << 16 | id.to[UInt64](), order: .seqCst)
+            id.to[UInt16]()
+        })
+    }
+
+    public func reset(_ root: UInt64) {
+        self.value.store(0, order: .relaxed)
+        self.root.set(root)
+        for i in 0..<abi.CORES_MAX / 64 { self.cores[i].store(0, order: .relaxed) }
+    }
+}
+
+public comptime func noTag() -> Tag {
+    Tag(value: Atomic(0), root: field.F64.of(0), cores: [Atomic(0); abi.CORES_MAX / 64])
+}
+
+static GENERATION: Atomic[UInt64] = Atomic(1)
+static COUNT: field.F32 = field.F32.of(256)
+/// The next id; 0 before the first. Id 0 is the kernel's empty root.
+static NEXT: lock.Lock[UInt32, lock.LEAF] = lock.Lock.of(0)
+
+/// How many the machine has.
+public func start(_ count: UInt32) { COUNT.set(count) }

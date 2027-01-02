@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Booting under QEMU and judging the run (M00-1 §3.8, platform §4.6).
+module vx.boot
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.bootimg
+import base.handoff
+import base.manifest
+import base.slot
+import disk
+import std.fmt
+import std.fs
+import std.text
+import std.time
+import vx.build
+import vx.os
+import vx.scenario
+
+typealias Arch = handoff.Arch
+
+const TIMEOUT: UInt64 = 180
+const NAMES: [4]StrConst = ["boot.efi", "kernel.elf", "bootfs.img", "cmdline"]
+
+// ---- the disk ----
+
+/// What one slot holds.
+unique struct Slot {
+    let file: [4]fs.Contents
+    let manifest: os.Bytes
+}
+
+func put(_ path: Span[UInt8], _ data: Span[UInt8]) -> fs.Contents {
+    build.write(path, data)
+    build.read(path)
+}
+
+/// A boot image that holds userboot.
+func bootImage(_ c: build.Config, _ a: Arch) -> os.Zeroes {
+    let program = build.read(build.pathOf(c, a, build.USERBOOT.file.str().bytes()).span())
+    let files = [bootimg.File(name: b"userboot".span(), data: program.bytes())]
+    let size = if let n = bootimg.sizeOf(files.span()) { n } else { os.die([b"no boot image".span()]) }
+    var out = os.Zeroes.make(size)
+    _ = bootimg.write(out.mutBytes(), files.span())
+    out
+}
+
+func makeManifest(_ a: Arch, _ files: [4]Span[UInt8], isBad: Bool) -> os.Zeroes {
+    var described: [4]manifest.File = [manifest.File.describe(b"".span(), b"".span()); 4]
+    for i in 0..<4 { described[i] = manifest.File.describe(NAMES[i].str().bytes(), files[i]) }
+    var out = os.Zeroes.make(64 + 4 * 64 + 4)
+    _ = manifest.write(out.mutBytes(), a, build: 1, commit: b"".span(), described.span())
+    if isBad { out.mutBytes()[162] ^= 1 }
+    out
+}
+
+/// The loader, the record and both slots (platform §3): the same system, but for what a
+/// scenario does to slot a.
+func makeDisk(_ c: build.Config, _ a: Arch, _ s: scenario.Scenario?, control: Bool) -> os.Bytes {
+    let damage: scenario.Damage = if let x = s { x.damage } else { .whole }
+    let loader = build.read(build.pathOf(c, a, build.LOADER.file.str().bytes()).span())
+    let stage = build.read(build.pathOf(c, a, build.STAGE.file.str().bytes()).span())
+    let stageFile = match damage {
+        case .stageHangs: build.STAGE_HANGS.file
+        case .stageReturns: build.STAGE_RETURNS.file
+        case _: build.STAGE.file
+    }
+    let stageA = build.read(build.pathOf(c, a, stageFile.str().bytes()).span())
+    let kernel = build.read(build.pathOf(c, a, build.KERNEL.file.str().bytes()).span())
+    let bundle = bootImage(c, a)
+    let usual: StrConst = if control { "test.control=panic\n" } else { "trace=1\n" }
+    var line = usual
+    if let x = s { if let given = x.line { line = given } }
+
+    let filesA = [
+        stageA.bytes(), if damage == .badKernel { b"not a kernel".span() } else { kernel.bytes() }, bundle.bytes(),
+        line.str().bytes(),
+    ]
+    let filesB = [stage.bytes(), kernel.bytes(), bundle.bytes(), usual.str().bytes()]
+    let manifestA = makeManifest(a, filesA, isBad: damage == .badManifest)
+    let manifestB = makeManifest(a, filesB, isBad: false)
+
+    // Two copies of the record. The one in force is the newer one, unless that was cut.
+    let now = if let x = s { x.record } else { scenario.usual() }
+    var older = now
+    older.seq = now.seq - 1
+    var record0 = older.encode()
+    var record1 = now.encode()
+    if let x = s {
+        if let cut = x.torn {
+            record0 = now.encode()
+            record1 = cut.encode()
+            record1[31] ^= 1 // its checksum
+        }
+    }
+
+    let files = [
+        disk.File(
+            path: match a { case .arm64: b"EFI/BOOT/BOOTAA64.EFI".span(); case .amd64: b"EFI/BOOT/BOOTX64.EFI".span() },
+            data: loader.bytes()
+        ),
+        disk.File(path: b"vectra/record.0".span(), data: record0.span()),
+        disk.File(path: b"vectra/record.1".span(), data: record1.span()),
+        disk.File(path: b"vectra/node/hostname".span(), data: b"vectra-test\n".span()),
+        disk.File(path: b"vectra/node/empty".span(), data: b"".span()),
+        disk.File(path: b"vectra/a/boot.efi".span(), data: filesA[0]),
+        disk.File(path: b"vectra/a/kernel.elf".span(), data: filesA[1]),
+        disk.File(path: b"vectra/a/bootfs.img".span(), data: filesA[2]),
+        disk.File(path: b"vectra/a/cmdline".span(), data: filesA[3]),
+        disk.File(path: b"vectra/a/manifest".span(), data: manifestA.bytes()),
+        disk.File(path: b"vectra/b/boot.efi".span(), data: filesB[0]),
+        disk.File(path: b"vectra/b/kernel.elf".span(), data: filesB[1]),
+        disk.File(path: b"vectra/b/bootfs.img".span(), data: filesB[2]),
+        disk.File(path: b"vectra/b/cmdline".span(), data: filesB[3]),
+        disk.File(path: b"vectra/b/manifest".span(), data: manifestB.bytes()),
+    ]
+    var image = os.Zeroes.make(disk.SIZE)
+    do { try disk.write(image.mutBytes(), files.span()) } catch let why {
+        os.die([b"the disk: ".span(), why.text().str().bytes()])
+    }
+    let path = build.pathOf(c, a, b"esp.img".span())
+    build.write(path.span(), image.bytes())
+    path
+}
+
+// ---- the run ----
+
+/// A file that the environment names, or the first that there is.
+func firstOf[const N: Int](_ variable: Span[UInt8], _ paths: [N]StrConst) -> os.Path {
+    if let given = os.environment(variable) { return given }
+    for p in paths { if os.exists(p.str().bytes()) { return os.Path.of(p.str().bytes())! } }
+    os.die([b"not found; set ".span(), variable])
+}
+func emulator(_ a: Arch) -> os.Path {
+    match a {
+        case .arm64: firstOf(b"VX_QEMU_ARM64".span(), [
+            "/opt/homebrew/bin/qemu-system-aarch64", "/usr/local/bin/qemu-system-aarch64",
+        ])
+        case .amd64: firstOf(b"VX_QEMU_AMD64".span(), [
+            "/opt/homebrew/bin/qemu-system-x86_64", "/usr/local/bin/qemu-system-x86_64",
+        ])
+    }
+}
+func firmware(_ a: Arch) -> os.Path {
+    match a {
+        case .arm64: firstOf(b"VX_EDK2_ARM64".span(), [
+            "/opt/homebrew/share/qemu/edk2-aarch64-code.fd", "/usr/local/share/qemu/edk2-aarch64-code.fd",
+        ])
+        case .amd64: firstOf(b"VX_EDK2_AMD64".span(), [
+            "/opt/homebrew/share/qemu/edk2-x86_64-code.fd", "/usr/local/share/qemu/edk2-x86_64-code.fd",
+        ])
+    }
+}
+
+unique struct Log {
+    let text: os.Bytes
+    /// Why the run was stopped, if QEMU did not end it.
+    let stopped: StrConst?
+
+    func all() -> Span[UInt8] { self.text.span() }
+}
+
+/// Runs the image under QEMU until it ends, panics without leave, or takes too long.
+func run(_ c: build.Config, _ a: Arch, _ s: scenario.Scenario?, control: Bool, counted: Bool) -> Log {
+    let image = makeDisk(c, a, s, control: control)
+    let (qemu, flash) = (emulator(a), firmware(a))
+    let pflash = os.join([b"if=pflash,format=raw,readonly=on,file=".span(), flash.bytes()])
+    let drive = os.join([b"file=".span(), image.span(), b",format=raw,if=none,id=d".span()])
+    var mayReset = false
+    var mayPanic = false
+    var isCounted = counted
+    var cpu: StrConst = match a { case .arm64: "cortex-a76"; case .amd64: "IvyBridge" }
+    if let x = s {
+        mayReset = x.resets()
+        mayPanic = x.panics
+        if x.maskedLimit != 0 { isCounted = true }
+        if let other = x.cpu { cpu = other }
+    }
+    var q = os.Command.of([
+        qemu.bytes(), b"-display".span(), b"none".span(), b"-serial".span(), b"stdio".span(), b"-monitor".span(),
+        b"none".span(), b"-net".span(), b"none".span(), b"-m".span(), b"512".span(), b"-smp".span(), b"4".span(),
+        b"-drive".span(), pflash.span(), b"-drive".span(), drive.span(), b"-device".span(),
+        b"virtio-blk-pci,drive=d".span(), b"-device".span(), b"virtio-rng-pci".span(), b"-cpu".span(),
+        cpu.str().bytes(), b"-M".span(),
+        match a { case .arm64: b"virt,gic-version=3".span(); case .amd64: b"q35".span() },
+    ])
+    // A reset ends the run, except where the next boot is what is looked at.
+    if !mayReset { q.add([b"-no-reboot".span()]) }
+    if isCounted { q.add([b"-icount".span(), b"shift=0,sleep=off".span()]) }
+
+    var pipe = os.Pipe.open()
+    let child = q.start(output: pipe.write, messages: pipe.write)
+    pipe.closeWrite()
+    var log = os.bytes()
+    var stopped: StrConst? = nil
+    let begin = time.monotonicNanos()
+    while true {
+        if time.monotonicNanos() - begin > TIMEOUT * 1_000_000_000 {
+            stopped = "it took more than 180 s"
+            break
+        }
+        let before = log.count()
+        let got = pipe.read(into: &log, ms: 1000)
+        if got == .ended { break }
+        if log.count() > 4 << 20 {
+            stopped = "too much output"
+            break
+        }
+        if os.find(log.span(), b"Unable to boot!".span(), from: (before - 200).max(0)) != nil {
+            stopped = "the firmware gave up"
+            break
+        }
+        if !mayPanic && got == .some_ {
+            // A whole line, which may have begun in what was read before.
+            if let at = os.find(log.span(), b"panic:".span(), from: (before - 200).max(0)) {
+                if os.find(log.span(), b"\n".span(), from: at) != nil {
+                    stopped = "it panicked"
+                    break
+                }
+            }
+        }
+    }
+    build.write(build.pathOf(c, a, b"serial.log".span()).span(), log.span())
+    Log(text: log, stopped: stopped)
+}
+
+// ---- the verdict ----
+
+/// Every check line passes, the end marker is there and nothing panicked (platform §4.6).
+func judge(_ log: Span[UInt8]) -> StrConst? {
+    if os.has(log, b"panic:".span()) { return "it panicked" }
+    let end = if let at = os.find(log, b"vx-check: end".span()) { at } else { return "no end marker" }
+    var passes = 0
+    var at = os.find(log, b"vx-check: ".span())
+    while let found = at {
+        let i = copy found
+        if i >= end { break }
+        at = os.find(log, b"vx-check: ".span(), from: i + 1)
+        if i != 0 && log[i - 1] != 10 { continue } // repeated from a panic record
+        let line = os.lineAt(log, i + 10)
+        if let (_, to) = text.nextWord(line, from: 0) {
+            if !text.startsWith(line.slice(from: to, to: line.count)!, b" pass".span()) {
+                return "a check did not pass"
+            }
+        }
+        passes += 1
+    }
+    if passes == 0 { "no checks ran" } else { nil }
+}
+
+func lastOf(_ log: Span[UInt8], _ what: Span[UInt8]) -> Int? {
+    var last: Int? = nil
+    var at = os.find(log, what)
+    while let i = at {
+        last = i
+        at = os.find(log, what, from: i + 1)
+    }
+    last
+}
+
+func failed(_ c: build.Config, _ a: Arch, _ name: Span[UInt8], _ why: Span[UInt8], _ log: Log) -> Bool {
+    let stopped = if let s = log.stopped { s } else { "QEMU ended" }
+    os.complain([
+        build.name(a).str().bytes(), b" ".span(), name, b": failed: ".span(), why, b" (".span(),
+        stopped.str().bytes(), b")".span()
+    ])
+    let all = log.all()
+    var from = all.count
+    var lines = 0
+    while from > 0 && lines <= 40 {
+        from -= 1
+        if all[from] == 10 { lines += 1 }
+    }
+    os.complain([all.slice(from: from, to: all.count)!])
+    build.write(build.pathOf(c, a, b"failed.log".span()).span(), all)
+    false
+}
+
+typealias Short = text.FixedText[32]
+public func decimal(_ v: UInt64) -> Short {
+    var t = Short.empty()
+    _ = fmt.decimal(&t, v.to[UInt]())
+    t
+}
+
+const MASKED: StrConst = "vx-bench: kernel.masked_max "
+
+func play(_ c: build.Config, _ a: Arch, _ s: scenario.Scenario) -> Bool {
+    let log = run(c, a, s, control: false, counted: false)
+    let all = log.all()
+    let name = s.name.str().bytes()
+    // The last boot of the run is the one that is judged.
+    let marker = b"vectra: slot ".span()
+    let last = if let at = lastOf(all, marker) { at } else {
+        return failed(c, a, name, b"no kernel came up".span(), log)
+    }
+    if let why = judge(all.slice(from: last, to: all.count)!) { return failed(c, a, name, why.str().bytes(), log) }
+    let up: UInt8 = match s.slot { case .a: 97; case .b: 98 }
+    if all[last + marker.count] != up { return failed(c, a, name, b"the wrong slot came up".span(), log) }
+    if s.panics && !os.has(all, b"panic:".span()) { return failed(c, a, name, b"nothing panicked".span(), log) }
+    for e in s.expect {
+        let want = e.str().bytes()
+        if want.count != 0 && !os.has(all, want) {
+            let why = os.join([b"the log lacks ".span(), want])
+            return failed(c, a, name, why.span(), log)
+        }
+    }
+    var masked = text.FixedText[80].empty()
+    if s.maskedLimit != 0 {
+        let at = if let i = os.find(all, MASKED.str().bytes()) { i } else {
+            return failed(c, a, name, b"no masked time was reported".span(), log)
+        }
+        let line = os.lineAt(all, at + MASKED.str().bytes().count)
+        let word = if let (from, to) = text.nextWord(line, from: 0) { line.slice(from: from, to: to)! } else { line }
+        let took = (text.decimal(word) ?? UInt.max).to[UInt64]()
+        // The budget is for what ships. Code that is not optimized takes ten times as many
+        // instructions: there the figure is only told.
+        if c.isRelease && took > s.maskedLimit {
+            return failed(c, a, name, b"interrupts were masked for too long".span(), log)
+        }
+        _ = masked.append(b", at most ".span())
+        _ = masked.append(word)
+        _ = masked.append(b" ns masked".span())
+        if !c.isRelease { _ = masked.append(b" (no limit in debug)".span()) }
+    }
+    os.say([b"vx: ".span(), build.name(a).str().bytes(), b" ".span(), name, b": passed".span(), masked.bytes()])
+    true
+}
+
+public enum What { case usual; case control; case slots; case counted }
+derive(Eq) for What
+
+/// Gives whether it went as it must.
+public func boot(_ c: build.Config, _ a: Arch, _ what: What) -> Bool {
+    let arch = build.name(a).str().bytes()
+    if what == .slots {
+        var ok = true
+        for s in scenario.all() { if s.arch == nil || s.arch == a { ok = play(c, a, s) && ok } }
+        return ok
+    }
+    let log = run(c, a, nil, control: what == .control, counted: what == .counted)
+    let why = judge(log.all())
+    if what == .control {
+        // The harness is checked: this run has to fail.
+        if why != nil && os.has(log.all(), b"panic: the harness control".span()) {
+            os.say([b"vx: ".span(), arch, b" control run failed as it must".span()])
+            return true
+        }
+        return failed(c, a, b"control".span(), b"it was not judged a failure for its panic".span(), log)
+    }
+    if let w = why { return failed(c, a, b"boot".span(), w.str().bytes(), log) }
+    var at = os.find(log.all(), b"vx-bench: ".span())
+    while let i = at {
+        os.say([arch, b" ".span(), os.lineAt(log.all(), i)])
+        at = os.find(log.all(), b"vx-bench: ".span(), from: i + 1)
+    }
+    let size = decimal(build.loadable(c, a, build.KERNEL))
+    os.say([arch, b" vx-bench: size.kernel ".span(), size.bytes(), b" bytes".span()])
+    os.say([b"vx: ".span(), arch, b" boot passed".span()])
+    true
+}

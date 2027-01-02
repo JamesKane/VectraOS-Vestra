@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The host's model of a machine, for the tests of the portable core: an arena of
+// physical memory, a three-level page table, and a TLB that keeps what it has seen
+// until it is flushed.
+@when(cfg.os == .macos)
+module kernel.machine
+
+import base.abi
+import kernel.asid
+import kernel.frames
+import kernel.lock
+import std.mem
+
+public const MEMORY_BYTES: UInt64 = 64 << 20
+@noinit @repr(align(4096)) static ARENA: [64 << 20]UInt8
+static CORE: Atomic[UInt32] = Atomic(0)
+
+/// Where the kernel sees a physical address that is memory.
+public func phys(_ pa: UInt64) using RawMemory -> MutPtr[UInt8] {
+    if pa >= MEMORY_BYTES { panic("host machine: not memory") }
+    addr(ARENA[0]).offset(by: pa.to[Int]())
+}
+
+/// The number of the running core, below `abi.CORES_MAX`.
+public func core() -> Int { CORE.load(order: .relaxed).to[Int]() }
+/// For the tests: goes on as another core.
+public func become(_ core: Int) { CORE.store(core.to[UInt32](), order: .relaxed) }
+
+/// One turn of a wait. The tests run one core at a time, so nobody would end it.
+@nopanic public func spin() {}
+
+/// For the tests: memory as a new boot finds it, full of old bytes.
+public func reset() {
+    become(0)
+    NOW.store(1_000_000, order: .relaxed)
+    for i in 0..<TLB { ENTRIES[i].root.store(0, order: .relaxed) }
+    // Safety: nothing else uses the arena; the tests start anew.
+    with RawMemory { mem.fill(MutSpan.raw(addr(ARENA[0]), count: 64 << 20), repeating: 0xA5) }
+}
+
+// ---- page tables: bit 0 present, bits 1-3 access, 4-5 type, 6 user ----
+
+public enum MemoryType: UInt8 { case normal = 0; case uncached = 1; case device = 2 }
+derive(Eq) for MemoryType
+
+public const LEVELS: Int = 3
+/// Root entries below this belong to the user; the rest are the kernel's.
+public const USER_ENTRIES: Int = 512
+
+public func prepareRoot(_ root: UInt64) { _ = root }
+public func tableEntry(_ pa: UInt64) -> UInt64 { pa | 1 }
+public func leafEntry(_ pa: UInt64, _ access: UInt32, _ type: MemoryType, user: Bool) -> UInt64 {
+    if access & abi.WRITE != 0 && access & abi.EXEC != 0 { panic("machine: writable and executable") }
+    let bits = access.to[UInt64]() << 1 | type.rawValue.to[UInt64]() << 4
+    pa | 1 | bits | (if user { 1 << 6 } else { 0 })
+}
+public func isPresent(_ e: UInt64) -> Bool { e & 1 != 0 }
+public func addressOf(_ e: UInt64) -> UInt64 { e & ~4095 }
+public func accessOf(_ e: UInt64) -> UInt32 { (e >> 1 & 7).to[UInt32]() }
+public func typeOf(_ e: UInt64) -> MemoryType { MemoryType.from(raw: (e >> 4 & 3).to[UInt8]()) ?? .device }
+/// New entries become visible to the table walker.
+public func commitTables() {}
+public static ALL_FLUSHED: Atomic[UInt64] = Atomic(0)
+/// Every other core drops all its translations, and loads its root anew before it runs
+/// user code again.
+public func flushAllCores() {
+    _ = ALL_FLUSHED.fetchAdd(1, order: .relaxed)
+    for i in 0..<TLB { ENTRIES[i].root.store(0, order: .relaxed) }
+}
+/// Cleans and invalidates a frame that is mapped uncached.
+public func flushCache(_ pa: UInt64) { _ = pa }
+
+// ---- translations ----
+
+const TLB: Int = 512
+struct Entry {
+    let root: Atomic[UInt64] // 0 for none
+    let va: Atomic[UInt64]
+    let pte: Atomic[UInt64]
+}
+comptime func noEntry() -> Entry { Entry(root: Atomic(0), va: Atomic(0), pte: Atomic(0)) }
+static ENTRIES: [TLB]Entry = [noEntry(); TLB]
+static NEXT: Atomic[UInt64] = Atomic(0)
+
+/// What the tests look at.
+public static PUBLISHED: Atomic[UInt64] = Atomic(0)
+public static SYNCED: Atomic[UInt64] = Atomic(0)
+public static FLUSHED: Atomic[UInt64] = Atomic(0)
+
+/// Returns when no core can use an old translation of these pages.
+public func flushTlb(_ tag: Span[asid.Tag], _ va: UInt64, _ pages: UInt64) {
+    for i in 0..<TLB {
+        let at = ENTRIES[i].va.load(order: .relaxed)
+        if ENTRIES[i].root.load(order: .relaxed) == tag[0].root.get() && at >= va && (at - va) / 4096 < pages {
+            ENTRIES[i].root.store(0, order: .relaxed)
+        }
+    }
+}
+/// No core runs it, and its tables are about to go.
+public func retireSpace(_ tag: Span[asid.Tag]) { flushTlb(tag, 0, UInt64.max / 4096) }
+/// Every core that runs the space serialises before it runs user code again.
+public func syncCores(_ tag: Span[asid.Tag]) { _ = SYNCED.fetchAdd(1, order: .relaxed) }
+/// Makes instruction fetch see the bytes of a frame.
+public func publishCode(_ pa: UInt64) { _ = PUBLISHED.fetchAdd(1, order: .relaxed) }
+
+/// What user code at `va` would reach: the TLB's entry, else the table's, which the TLB
+/// then keeps.
+public func translate(_ root: UInt64, _ va: UInt64, _ access: UInt32) -> UInt64? {
+    let page = va & ~4095
+    var pte: UInt64 = 0
+    for i in 0..<TLB {
+        if ENTRIES[i].root.load(order: .relaxed) == root && ENTRIES[i].va.load(order: .relaxed) == page {
+            pte = ENTRIES[i].pte.load(order: .relaxed)
+        }
+    }
+    if pte == 0 {
+        var table = root
+        for level in 0..<LEVELS {
+            let shift = 30 - 9 * level
+            pte = frames.MEMORY.words(table)[(va >> shift & 511).to[Int]()].load(order: .relaxed)
+            if pte & 1 == 0 { return nil }
+            table = addressOf(pte)
+        }
+        let at = (NEXT.fetchAdd(1, order: .relaxed) % 512).to[Int]()
+        ENTRIES[at].root.store(root, order: .relaxed)
+        ENTRIES[at].va.store(page, order: .relaxed)
+        ENTRIES[at].pte.store(pte, order: .relaxed)
+    }
+    if access & ~accessOf(pte) != 0 { nil } else { addressOf(pte) | va & 4095 }
+}
+
+/// No entry that a core may still hold reaches a frame that has been given back.
+public func tlbIsSound() -> Bool {
+    for i in 0..<TLB {
+        if ENTRIES[i].root.load(order: .relaxed) == 0 { continue }
+        if !frames.MEMORY.isUsed(addressOf(ENTRIES[i].pte.load(order: .relaxed))) { return false }
+    }
+    true
+}
+
+// ---- registers, time and cores ----
+
+/// r[0] the number, r[1..6] the arguments, r[7] the status, r[8..11] the results, r[12]
+/// how often the call was rewound, r[13..15] entry, stack and argument.
+public struct Registers { public let r: [34]Atomic[UInt64] }
+public comptime func noRegisters() -> Registers { Registers(r: [Atomic(0); 34]) }
+public struct Vectors { let v: Atomic[UInt64] }
+public comptime func noVectors() -> Vectors { Vectors(v: Atomic(0)) }
+typealias Saved = Span[Registers]
+
+public func startRegisters(_ s: Saved, entry: UInt64, sp: UInt64, arg: UInt64) {
+    for i in 0..<34 { s[0].r[i].store(0, order: .relaxed) }
+    s[0].r[13].store(entry, order: .relaxed)
+    s[0].r[14].store(sp, order: .relaxed)
+    s[0].r[15].store(arg, order: .relaxed)
+}
+/// The system call's number.
+public func callNumber(_ s: Saved) -> UInt64 { s[0].r[0].load(order: .relaxed) }
+public func callArgument(_ s: Saved, _ i: Int) -> UInt64 { s[0].r[1 + i].load(order: .relaxed) }
+public func setArgument(_ s: Saved, _ i: Int, _ v: UInt64) { s[0].r[1 + i].store(v, order: .relaxed) }
+public func setResult(_ s: Saved, _ status: UInt32, _ result: [4]UInt64) {
+    s[0].r[7].store(status.to[UInt64](), order: .relaxed)
+    for i in 0..<4 { s[0].r[8 + i].store(result[i], order: .relaxed) }
+}
+/// Backs the program counter over the system call, so that it runs again.
+public func rewind(_ s: Saved) { _ = s[0].r[12].fetchAdd(1, order: .relaxed) }
+public func startVectors(_ v: Span[Vectors]) {}
+public func saveVectors(_ v: Span[Vectors]) {}
+public func loadVectors(_ v: Span[Vectors]) {}
+public func loadTls(_ v: UInt64) {}
+
+public static NOW: Atomic[UInt64] = Atomic(0)
+public static TIMER: [8]Atomic[UInt64] = [Atomic(0); 8]
+public static KICKS: [8]Atomic[UInt64] = [Atomic(0); 8]
+/// The root that each core has loaded.
+public static LOADED: [8]Atomic[UInt64] = [Atomic(0); 8]
+
+/// Nanoseconds on the counter's clock.
+public func now() -> UInt64 { NOW.load(order: .relaxed) }
+public func ticks() -> UInt64 { now() }
+/// Interrupts this core at `ns`; never for the highest value.
+public func setTimer(_ ns: UInt64) { TIMER[core()].store(ns, order: .relaxed) }
+public func kick(_ core: Int) { _ = KICKS[core].fetchAdd(1, order: .relaxed) }
+public func enterSpace(_ tag: Span[asid.Tag], _ k: inout lock.Held[0]) {
+    LOADED[core()].store(tag[0].root.get(), order: .relaxed)
+}
+/// Goes back to the root that holds the kernel only.
+public func leaveSpace() { LOADED[core()].store(0, order: .relaxed) }
+/// Shows a line of the log on the console.
+public func echo(_ text: Span[UInt8]) {}

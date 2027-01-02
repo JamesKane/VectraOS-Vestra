@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The boot-image format (kernel §3.12): a small read-only set of named files.
+// Built by `vx` (bootfs) and by the boot stage (the node files).
+//
+// Little-endian. Header: magic, entry count, total size, zero. Then for each entry
+// name length, data length, data offset, and the name, padded to 4. Data follows,
+// each file at a multiple of 4096 so that it can be mapped.
+module base.bootimg
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.bytes
+import std.text
+
+public const NAME_MAX: Int = 63
+const MAGIC: UInt32 = 0xA56D_3FF9
+const ENTRIES_MAX: UInt32 = 1024
+const SIZE_MAX: Int = 0x7FFF_FFFF
+
+func align(_ value: Int, _ to: Int) -> Int { (value + to - 1) / to * to }
+
+public nonescaping struct File {
+    public let name: Span[UInt8]
+    public let data: Span[UInt8]
+}
+
+@repr(C) struct Header {
+    let magic: UInt32
+    let count: UInt32
+    let size: UInt32
+    let zero: UInt32
+}
+
+@repr(C) struct Entry {
+    let name: UInt32
+    let size: UInt32
+    let data: UInt32
+}
+
+/// An image, which may be damaged anywhere: each access checks what it reads.
+public nonescaping struct Image {
+    private let data: Span[UInt8]
+    private let count: Int
+
+    public static func open(_ data: Span[UInt8]) -> Image? {
+        let h = if let h = data.loadAs[Header](at: 0) { h } else { return nil }
+        if h.magic != MAGIC || h.count > ENTRIES_MAX { return nil }
+        if let all = data.slice(from: 0, to: h.size.to[Int]()) { return Image(data: all, count: h.count.to[Int]()) }
+        nil
+    }
+
+    /// Entry `index`, or `nil` past the last or where the image is damaged.
+    @bounded(through: self)
+    public func entry(_ index: Int) -> File? {
+        if index < 0 || index >= self.count { return nil }
+        var at = 16
+        for i in 0..index {
+            let e = if let e = self.data.loadAs[Entry](at: at) { e } else { return nil }
+            let (name, size, start) = (e.name.to[Int](), e.size.to[Int](), e.data.to[Int]())
+            if name == 0 || name > NAME_MAX { return nil }
+            if i == index {
+                if let n = self.data.slice(from: at + 12, to: at + 12 + name) {
+                    if let d = self.data.slice(from: start, to: start + size) { return File(name: n, data: d) }
+                }
+                return nil
+            }
+            at += 12 + align(name, 4)
+        }
+        nil
+    }
+
+    /// The contents of the file `name`.
+    @bounded(through: self)
+    public func find(_ name: Span[UInt8]) -> Span[UInt8]? {
+        for i in 0..<self.count {
+            let f = if let f = self.entry(i) { f } else { return nil }
+            if text.equal(f.name, name) { return f.data }
+        }
+        nil
+    }
+}
+
+public func sizeOf(_ files: Span[File]) -> Int? {
+    if files.count > 1024 { return nil }
+    var end = 16
+    for f in files {
+        if f.name.count == 0 || f.name.count > NAME_MAX { return nil }
+        end += 12 + align(f.name.count, 4)
+    }
+    for f in files {
+        end = align(end, 4096) + f.data.count
+        if end > SIZE_MAX { return nil }
+    }
+    end
+}
+
+/// Writes an image to the front of `out` and gives its size, or `nil` if a name
+/// is bad or it does not fit.
+public func write(_ out: sink MutSpan[UInt8], _ files: Span[File]) -> Int? {
+    let total = if let n = sizeOf(files) { n } else { return nil }
+    if total > out.count { return nil }
+    var w = bytes.Writer.over(out)
+    w.u32(MAGIC)
+    w.u32(files.count.to[UInt32]())
+    w.u32(total.to[UInt32]())
+    w.u32(0)
+    var data = 16
+    for f in files { data += 12 + align(f.name.count, 4) }
+    for f in files {
+        data = align(data, 4096)
+        w.u32(f.name.count.to[UInt32]())
+        w.u32(f.data.count.to[UInt32]())
+        w.u32(data.to[UInt32]())
+        w.bytes(f.name)
+        w.zeroes(align(f.name.count, 4) - f.name.count)
+        data += f.data.count
+    }
+    for f in files {
+        w.zeroes(align(w.at, 4096) - w.at)
+        w.bytes(f.data)
+    }
+    total
+}

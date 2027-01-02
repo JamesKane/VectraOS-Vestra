@@ -1,0 +1,23 @@
+# What several programs share. Everything here works on bytes and values it is
+# given: only `base.sys`, `base.efi` and `base.atomics` touch the machine.
+[package]
+name = "base"
+targets = ["aarch64-freestanding", "x86_64-freestanding", "aarch64-uefi", "x86_64-uefi", "aarch64-macos"]
+
+[modules]
+"base.abi" = ["abi.vst"]
+"base.atomics" = ["atomics.vst"]
+"base.bytes" = ["bytes.vst"]
+"base.digest" = ["digest.vst"]
+"base.elf" = ["elf.vst"]
+"base.handoff" = ["bootinfo.vst", "handover.vst", "memmap.vst"]
+"base.manifest" = ["manifest.vst"]
+"base.ring" = ["ring.vst"]
+"base.slot" = ["slot.vst"]
+"base.acpi" = ["acpi.vst"]
+"base.bootimg" = ["bootimg.vst"]
+"base.efi" = ["efi.vst"]
+"base.sys" = ["sys.vst"]
+
+[dependencies]
+std = { toolchain = true }

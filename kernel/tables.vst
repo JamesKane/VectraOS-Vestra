@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Page tables of user space (M01-3 §3). The entries' format is the machine's.
+module kernel.tables
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.account
+import kernel.frames
+import kernel.lock
+import kernel.machine
+
+typealias Status = abi.Status
+
+/// A zeroed frame that is charged to an account.
+public func chargedFrame(_ payer: account.Account, _ k: inout lock.Held[lock.UNDER_LEAF]) throws(Status) -> UInt64 {
+    try payer.charge(abi.PAGE64, &k)
+    if let pa = frames.MEMORY.alloc(0, &k) { return pa }
+    payer.uncharge(abi.PAGE64, &k)
+    throw .noMemory
+}
+
+public func giveCharged(back pa: UInt64, _ payer: account.Account, _ k: inout lock.Held[lock.UNDER_LEAF]) {
+    frames.MEMORY.give(back: pa, 0, &k)
+    payer.uncharge(abi.PAGE64, &k)
+}
+
+func indexAt(_ va: UInt64, _ level: Int) -> Int {
+    let shift = 12 + 9 * (machine.LEVELS - 1 - level)
+    (va >> shift & 511).to[Int]()
+}
+
+/// Under the lock of its space.
+public struct Tables {
+    public let root: UInt64
+    public let payer: account.Account
+
+    public static func make(_ payer: account.Account, _ k: inout lock.Held[lock.UNDER_LEAF]) throws(Status) -> Tables {
+        let root = try chargedFrame(payer, &k)
+        machine.prepareRoot(root)
+        Tables(root: root, payer: payer)
+    }
+
+    /// The table that holds the last level's entry for `va`, if there is one.
+    func last(_ va: UInt64) -> UInt64? {
+        var table = self.root
+        for level in 0..<machine.LEVELS - 1 {
+            let e = frames.MEMORY.words(table)[indexAt(va, level)].load(order: .relaxed)
+            if !machine.isPresent(e) { return nil }
+            table = machine.addressOf(e)
+        }
+        table
+    }
+
+    public func map(
+        _ va: UInt64, _ pa: UInt64, _ access: UInt32, _ type: machine.MemoryType,
+        _ k: inout lock.Held[lock.UNDER_LEAF]
+    ) throws(Status) {
+        var table = self.root
+        for level in 0..<machine.LEVELS - 1 {
+            let slot = frames.MEMORY.words(table)
+            let i = indexAt(va, level)
+            let e = slot[i].load(order: .relaxed)
+            if machine.isPresent(e) { table = machine.addressOf(e) } else {
+                let below = try chargedFrame(self.payer, &k)
+                machine.commitTables() // the zeroes before the link
+                slot[i].store(machine.tableEntry(below), order: .release)
+                table = below
+            }
+        }
+        let entry = machine.leafEntry(pa, access, type, user: true)
+        frames.MEMORY.words(table)[indexAt(va, machine.LEVELS - 1)].store(entry, order: .release)
+        machine.commitTables()
+    }
+
+    public func unmap(_ va: UInt64) {
+        if let table = self.last(va) {
+            frames.MEMORY.words(table)[indexAt(va, machine.LEVELS - 1)].store(0, order: .relaxed)
+        }
+    }
+
+    public func protect(_ va: UInt64, _ access: UInt32) {
+        let table = if let found = self.last(va) { found } else { return }
+        let slot = frames.MEMORY.words(table)
+        let i = indexAt(va, machine.LEVELS - 1)
+        let e = slot[i].load(order: .relaxed)
+        if !machine.isPresent(e) { return }
+        slot[i].store(
+            machine.leafEntry(machine.addressOf(e), access, machine.typeOf(e), user: true), order: .release
+        )
+        machine.commitTables()
+    }
+
+    /// The frame that `va` is mapped to, and with what access.
+    public func walk(_ va: UInt64) -> (UInt64, UInt32)? {
+        let table = if let found = self.last(va) { found } else { return nil }
+        let e = frames.MEMORY.words(table)[indexAt(va, machine.LEVELS - 1)].load(order: .relaxed)
+        if machine.isPresent(e) { (machine.addressOf(e), machine.accessOf(e)) } else { nil }
+    }
+
+    /// Once no core can use it.
+    public func destroy(_ k: inout lock.Held[lock.UNDER_LEAF]) { self.free(self.root, 0, &k) }
+
+    func free(_ table: UInt64, _ level: Int, _ k: inout lock.Held[lock.UNDER_LEAF]) {
+        if level + 1 < machine.LEVELS {
+            let slots = frames.MEMORY.words(table)
+            for i in 0..<(if level == 0 { machine.USER_ENTRIES } else { 512 }) {
+                let e = slots[i].load(order: .relaxed)
+                if machine.isPresent(e) { self.free(machine.addressOf(e), level + 1, &k) }
+            }
+        }
+        giveCharged(back: table, self.payer, &k)
+    }
+}

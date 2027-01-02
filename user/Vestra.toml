@@ -1,0 +1,19 @@
+# The first program of the boot tests (M1). It is loaded from the boot image by the kernel.
+[package]
+name = "userboot"
+targets = ["aarch64-freestanding", "x86_64-freestanding"]
+
+[modules]
+"userboot" = ["userboot.vst"]
+"userboot.machine" = ["machine.vst"]
+
+[dependencies]
+std = { toolchain = true }
+base = { path = "../base" }
+
+[[image]]
+name = "userboot"
+kind = "program"
+entry = "_start"
+pie = true
+linker-script = "image.ld"

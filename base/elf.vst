@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The one ELF64 reader (platform §3.8). Every byte of the file is untrusted.
+module base.elf
+forbid RawMemory, Mmio, Asm, Extern
+
+public const PAGE: UInt64 = 4096
+
+public enum Machine: UInt16 {
+    case amd64 = 62
+    case arm64 = 183
+}
+
+public enum Error {
+    case truncated
+    case notElf64
+    case wrongMachine
+    case notPie
+    case interpreter
+    case badSegment
+    case writableCode
+    case tooLarge
+    case badEntry
+    case badDynamic
+    case badRelocation
+
+    public func text() -> StrConst {
+        match self {
+            case .truncated: "truncated"
+            case .notElf64: "not little-endian ELF64"
+            case .wrongMachine: "wrong machine"
+            case .notPie: "not position-independent"
+            case .interpreter: "has an interpreter"
+            case .badSegment: "bad segment"
+            case .writableCode: "a segment is writable and executable"
+            case .tooLarge: "too large"
+            case .badEntry: "entry is not in code"
+            case .badDynamic: "bad dynamic section"
+            case .badRelocation: "bad relocation"
+        }
+    }
+}
+derive(Eq) for Error
+
+const SEGMENTS_MAX: UInt16 = 16
+const EXECUTE: UInt32 = 1
+const WRITE: UInt32 = 2
+
+@repr(C) struct FileHeader {
+    let magic: [8]UInt8
+    let pad: [8]UInt8
+    let type: UInt16
+    let machine: UInt16
+    let version: UInt32
+    let entry: UInt64
+    let segments: UInt64
+    let sections: UInt64
+    let flags: UInt32
+    let size: UInt16
+    let segmentSize: UInt16
+    let segmentCount: UInt16
+    let sectionSize: UInt16
+    let sectionCount: UInt16
+    let names: UInt16
+}
+
+@repr(C) struct ProgramHeader {
+    let type: UInt32
+    let flags: UInt32
+    let offset: UInt64
+    let address: UInt64
+    let physical: UInt64
+    let fileSize: UInt64
+    let memorySize: UInt64
+    let alignment: UInt64
+
+    const LOAD: UInt32 = 1
+    const DYNAMIC: UInt32 = 2
+    const INTERPRETER: UInt32 = 3
+
+    /// Whether `length` bytes at `address` lie in this segment as loaded.
+    func holds(_ address: UInt64, _ length: UInt64) -> Bool {
+        address >= self.address && within(address - self.address, length, self.memorySize)
+    }
+}
+
+@repr(C) struct Dynamic {
+    let tag: UInt64
+    let value: UInt64
+}
+
+@repr(C) struct Relocation {
+    let place: UInt64
+    let info: UInt64
+    let addend: UInt64
+}
+
+comptime {
+    assert(Type.of(FileHeader).size == 64, "ELF header")
+    assert(Type.of(ProgramHeader).size == 56, "program header")
+    assert(Type.of(Relocation).size == 24, "relocation")
+}
+
+func within(_ offset: UInt64, _ length: UInt64, _ size: UInt64) -> Bool {
+    offset <= size && length <= size - offset
+}
+
+public struct Segment {
+    public let offset: UInt64 // in the loaded image
+    public let size: UInt64 // whole pages
+    public let write: Bool
+    public let execute: Bool
+}
+
+/// A static position-independent program whose headers have been checked.
+public nonescaping struct Image {
+    private let data: Span[UInt8]
+    private let machine: Machine
+    private let headers: Int
+    private let count: Int
+    /// From the address it is loaded at.
+    public let entry: UInt64
+    /// What it takes when loaded, in whole pages.
+    public let memorySize: UInt64
+
+    @bounded(by: data)
+    public static func open(_ data: Span[UInt8], machine: Machine, atMost: UInt64) throws(Error) -> Image {
+        let size = data.count.to[UInt64]()
+        let header = if let h = data.loadAs[FileHeader](at: 0) { h } else { throw .truncated }
+        if header.magic != [0x7f, b'E', b'L', b'F', 2, 1, 1, header.magic[7]] { throw .notElf64 }
+        if header.machine != machine.rawValue { throw .wrongMachine }
+        if header.type != 3 { throw .notPie }
+        if header.segmentSize != 56 || header.segmentCount == 0 || header.segmentCount > SEGMENTS_MAX {
+            throw .badSegment
+        }
+        if !within(header.segments, header.segmentCount.to[UInt64]() * 56, size) { throw .truncated }
+
+        let image = Image(
+            data: data, machine: machine, headers: header.segments.to[Int](),
+            count: header.segmentCount.to[Int](), entry: header.entry, memorySize: 0
+        )
+        var end: UInt64 = 0 // of the pages used so far
+        var entryInCode = false
+        for i in 0..<image.count {
+            let s = image.header(i)
+            if s.type == ProgramHeader.INTERPRETER { throw .interpreter }
+            if s.type != ProgramHeader.LOAD { continue }
+            if s.flags & (WRITE | EXECUTE) == WRITE | EXECUTE { throw .writableCode }
+            let (top, overflow) = s.address.addingChecked(s.memorySize)
+            if s.address % PAGE != 0 || s.address < end || s.fileSize > s.memorySize || overflow {
+                throw .badSegment
+            }
+            if !within(s.offset, s.fileSize, size) { throw .truncated }
+            if top > atMost { throw .tooLarge }
+            end = (top + PAGE - 1) / PAGE * PAGE
+            if s.flags & EXECUTE != 0 && header.entry >= s.address && header.entry < top { entryInCode = true }
+        }
+        if !entryInCode { throw .badEntry }
+        if end > atMost { throw .tooLarge }
+        Image(
+            data: data, machine: machine, headers: image.headers, count: image.count,
+            entry: header.entry, memorySize: end
+        )
+    }
+
+    private func header(_ i: Int) -> ProgramHeader {
+        self.data.loadAs[ProgramHeader](at: self.headers + 56 * i)!
+    }
+
+    /// The loadable segment `index`, or `nil` past the last.
+    public func segment(_ index: Int) -> Segment? {
+        var left = index
+        for i in 0..<self.count {
+            let s = self.header(i)
+            if s.type != ProgramHeader.LOAD { continue }
+            if left == 0 {
+                let top = (s.address + s.memorySize + PAGE - 1) / PAGE * PAGE
+                return Segment(
+                    offset: s.address, size: top - s.address, write: s.flags & WRITE != 0,
+                    execute: s.flags & EXECUTE != 0
+                )
+            }
+            left -= 1
+        }
+        nil
+    }
+
+    /// The bytes of the file up to the end of the last that is loaded.
+    public func loadedFile() -> UInt64 {
+        var end: UInt64 = 0
+        for i in 0..<self.count {
+            let s = self.header(i)
+            if s.type == ProgramHeader.LOAD { end = end.max(s.offset + s.fileSize) }
+        }
+        end
+    }
+
+    private func mapped(_ address: UInt64, _ length: UInt64, flags: UInt32) -> Bool {
+        for i in 0..<self.count {
+            let s = self.header(i)
+            if s.type == ProgramHeader.LOAD && s.flags & flags == flags && s.holds(address, length) { return true }
+        }
+        false
+    }
+
+    /// Fills `memory`, which is `memorySize` long, with the image as it runs at
+    /// `base`. What is there after an error must not be run.
+    public func load(into memory: inout MutSpan[UInt8], at base: UInt64) throws(Error) {
+        if memory.count.to[UInt64]() != self.memorySize { throw .tooLarge }
+        for inout byte in memory { byte = 0 }
+        for i in 0..<self.count {
+            let s = self.header(i)
+            if s.type != ProgramHeader.LOAD || s.fileSize == 0 { continue }
+            let (from, to, n) = (s.offset.to[Int](), s.address.to[Int](), s.fileSize.to[Int]())
+            for j in 0..<n { memory[to + j] = self.data[from + j] }
+        }
+        try self.relocate(&memory, base)
+    }
+
+    private func relocate(_ memory: inout MutSpan[UInt8], _ base: UInt64) throws(Error) {
+        let (table, size) = try self.relocations()
+        if size == 0 { return }
+        if size % 24 != 0 || !self.mapped(table, size, flags: 0) { throw .badDynamic }
+        let relative: UInt64 = match self.machine { case .amd64: 8; case .arm64: 1027 }
+        for i in 0..<(size / 24).to[Int]() {
+            // Read from the loaded copy: the table is inside a segment.
+            let r = memory.loadAs[Relocation](at: table.to[Int]() + 24 * i)!
+            if r.info != relative || !self.mapped(r.place, 8, flags: WRITE) { throw .badRelocation }
+            // Not necessarily aligned: a packed structure may hold an address.
+            let value = base &+ r.addend
+            for k in 0..<8 { memory[r.place.to[Int]() + k] = (value >> (k * 8)).toWrapping[UInt8]() }
+        }
+    }
+
+    /// Where the relocation table is, and its size in bytes.
+    private func relocations() throws(Error) -> (UInt64, UInt64) {
+        var table: UInt64 = 0
+        var size: UInt64 = 0
+        for i in 0..<self.count {
+            let s = self.header(i)
+            if s.type != ProgramHeader.DYNAMIC { continue }
+            if !within(s.offset, s.fileSize, self.data.count.to[UInt64]()) { throw .truncated }
+            for k in 0..<(s.fileSize / 16).to[Int]() {
+                let d = self.data.loadAs[Dynamic](at: s.offset.to[Int]() + 16 * k)!
+                match d.tag {
+                    case 0: break // the end
+                    case 7: table = d.value
+                    case 8: size = d.value
+                    case 9: if d.value != 24 { throw .badDynamic }
+                    case 1: throw .badDynamic // needs a library
+                    case 2 | 18 | 35: if d.value != 0 { throw .badDynamic } // other forms of relocation
+                    case _: ()
+                }
+            }
+        }
+        (table, size)
+    }
+}

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// A boot stage that gives up: the loader must take the other slot (M1 exit criteria).
+module stagereturn
+
+import base.efi
+
+@panic_handler @nopanic func onPanic(_ file: StrConst, _ line: UInt32) -> Never { while true {} }
+
+// Safety: the loader starts it as it does a boot stage.
+@extern("efiapi") func efi_main(_ handle: Ptr[UInt8], _ system: Ptr[UInt8]) -> UInt { efi.LOAD_ERROR.to[UInt]() }

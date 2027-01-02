@@ -1,0 +1,15 @@
+[package]
+name = "stage"
+targets = ["aarch64-uefi", "x86_64-uefi"]
+
+[modules]
+"stage" = ["stage.vst"]
+
+[dependencies]
+std = { toolchain = true }
+base = { path = "../../base" }
+
+[[image]]
+name = "stage"
+kind = "program"
+entry = "efi_main"

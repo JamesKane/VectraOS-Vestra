@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Checks of the sources, and the code that must not compile.
+module vx.check
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.handoff
+import std.text
+import vx.boot
+import vx.build
+import vx.os
+
+const PACKAGES: [11]StrConst = [
+    "base", "kernel", "user", "boot/loader", "boot/stage", "tests", "tests/stagehang", "tests/stagereturn",
+    "tests/refused", "tools/disk", "tools/vx",
+]
+
+/// Every source has its license and the layout of the formatter.
+public func sources() -> Bool {
+    var problems = 0
+    var count = 0
+    var format = os.Command.of([build.COMPILER.str().bytes(), b"fmt".span(), b"--check".span()])
+    let licence = b"// SPDX-License-Identifier: BSD-2-Clause\n".span()
+    for p in PACKAGES {
+        let files = build.filesOf(p.str().bytes())
+        for i in 1..<files.count() {
+            let path = copy files.span()[i]
+            if os.has(path.bytes(), b".ld".span()) { continue }
+            count += 1
+            format.add([path.bytes()])
+            if !text.startsWith(build.read(path.bytes()).bytes(), licence) {
+                os.complain([path.bytes(), b": no SPDX line".span()])
+                problems += 1
+            }
+        }
+    }
+    if format.run() != 0 { problems += 1 }
+    if problems != 0 { return false }
+    os.say([b"vx: check passed, ".span(), boot.decimal(count.to[UInt64]()).bytes(), b" files".span()])
+    true
+}
+
+/// The rules that are left to the compiler: each is broken once in `tests/refused`, under
+/// a feature of its own, and has to be refused.
+public func refusals() -> Bool {
+    let wanted: [4](StrConst, StrConst) = [
+        ("order", "do not satisfy the `where` clause"), ("twice", "error[exclusivity]"),
+        ("moved", "error[use-after-move]"), ("escape", "error[view-escapes]"),
+    ]
+    var ok = true
+    for (feature, want) in wanted {
+        let c = os.Command.of([
+            build.COMPILER.str().bytes(), b"check".span(), b"--package".span(), b"tests/refused".span(),
+            b"--feature".span(), feature.str().bytes(), b"--message-format".span(), b"short".span(),
+        ])
+        let (_, out) = c.capture()
+        if !os.has(out.span(), want.str().bytes()) {
+            os.complain([b"tests/refused, ".span(), feature.str().bytes(), b": it was not refused".span()])
+            ok = false
+        }
+    }
+    if ok { os.say([b"vx: 4 broken rules, each refused by the compiler".span()]) }
+    ok
+}
+
+const FRAME_MAX: UInt = 2048
+
+/// The number that follows `from`, past a `#`, a `$` or a minus.
+func numberAt(_ line: Span[UInt8], _ from: Int) -> UInt {
+    var i = from
+    while i < line.count && (line[i] < 48 || line[i] > 57) { i += 1 }
+    var to = i
+    while to < line.count && line[to] >= 48 && line[to] <= 57 { to += 1 }
+    text.decimal(line.slice(from: i, to: to)!) ?? UInt.max
+}
+/// What an instruction takes from the stack.
+func taken(_ line: Span[UInt8]) -> UInt {
+    for word in [b"sub\tsp, sp, #".span(), b"[sp, #-".span(), b"subq\t$".span()] {
+        if let at = os.find(line, word) {
+            if word[0] == 115 && word[3] == 113 && !os.has(line, b", %rsp".span()) { continue }
+            let n = numberAt(line, at + word.count)
+            return if os.has(line, b"lsl #12".span()) { n * 4096 } else { n }
+        }
+    }
+    if os.has(line, b"pushq\t%".span()) { 8 } else { 0 }
+}
+
+/// No function of the kernel may have a frame that is over 2 KB: its stacks are 16 KB.
+/// The frames are read from the assembly: `audit --stack` leaves out functions, without
+/// saying so.
+public func frames(_ c: build.Config, _ a: handoff.Arch) -> Bool {
+    let target = match a { case .arm64: b"aarch64-freestanding".span(); case .amd64: b"x86_64-freestanding".span() }
+    let out = os.join([c.directory.str().bytes(), b"/host/frames-".span(), build.name(a).str().bytes()])
+    let command = os.Command.of([
+        build.COMPILER.str().bytes(), b"build".span(), b"--package".span(), b"kernel".span(), b"--target".span(),
+        target, b"--release".span(), b"--emit-asm".span(), b"-o".span(), out.span(),
+    ])
+    if command.run() != 0 { return false }
+    let file = build.read(os.join([out.span(), b".s".span()]).span())
+    let all = file.bytes()
+    var (most, count, sum): (UInt, Int, UInt) = (0, 0, 0)
+    var (name, at) = (0, 0)
+    var ok = true
+    while at < all.count {
+        let line = os.lineAt(all, at)
+        let isLabel = line.count > 1 && line[line.count - 1] == 58 && line[0] != 46 && line[0] != 9
+        if isLabel {
+            count += 1
+            sum = 0
+            name = at
+        } else {
+            let before = sum
+            sum += taken(line)
+            most = most.max(sum)
+            if before <= FRAME_MAX && sum > FRAME_MAX {
+                os.complain([b"a frame over 2 KB: ".span(), os.lineAt(all, name)])
+                ok = false
+            }
+        }
+        at += line.count + 1
+    }
+    if count < 100 { os.die([b"the assembly names too few functions".span()]) }
+    os.say([
+        b"vx: ".span(), build.name(a).str().bytes(), b" kernel: ".span(), boot.decimal(count.to[UInt64]()).bytes(),
+        b" functions, the largest frame ".span(), boot.decimal(most.to[UInt64]()).bytes(), b" bytes".span(),
+    ])
+    ok
+}

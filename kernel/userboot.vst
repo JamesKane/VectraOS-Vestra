@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Loads the first program from the boot image into the first domain, with what M01-1 §3.6
+// says it is given, and starts it.
+@when(cfg.os == .freestanding)
+module kernel.userboot
+forbid Mmio, Asm, Extern
+
+import base.abi
+import base.bootimg
+import base.elf
+import base.handoff
+import kernel.context
+import kernel.domain
+import kernel.facts
+import kernel.frames
+import kernel.lock
+import kernel.log
+import kernel.machine
+import kernel.memory
+import kernel.object
+import kernel.sched
+import kernel.thread
+import std.mem
+
+typealias Status = abi.Status
+typealias Key = lock.Held[0]
+
+public const IMAGE: UInt64 = 0x1000_0000
+public const START: UInt64 = 0x2000_0000
+const STACK: UInt64 = 0x3000_0000
+const STACK_PAGES: UInt64 = 4
+const PAGE: UInt64 = abi.PAGE64
+
+@when(cfg.arch == .aarch64) const MACHINE: elf.Machine = .arm64
+@when(cfg.arch == .x86_64) const MACHINE: elf.Machine = .amd64
+
+/// An eager memory that holds a copy of the bytes.
+func copyOf(_ d: domain.Domain, _ bytes: Span[UInt8], _ flags: UInt32, _ k: inout Key) throws(Status) -> object.Hold {
+    let pages = ((bytes.count.to[UInt64]() + PAGE - 1) / PAGE).max(1)
+    let held = try memory.Memory.create(d.account(), pages: pages, flags: abi.MEM_EAGER | flags, most: 0, &k)
+    let m = memory.Memory.named(held.name)
+    var next: UInt64 = 0
+    while !(try m.fill(&next, steps: 64, &k)) {}
+    for n in 0..<pages.to[Int]() {
+        let from = n * abi.PAGE
+        let part = bytes.slice(from: from, to: bytes.count.min(from + abi.PAGE))!
+        let pa = m.at()[0].state.hold(&k, { s, _ => m.present(&s, n.to[UInt64]())! })
+        // Safety: a frame of a memory that nobody else knows yet.
+        with RawMemory {
+            let to = MutSpan.raw(machine.phys(pa), count: part.count)
+            _ = mem.copyInto(to, from: part)
+        }
+    }
+    held
+}
+
+/// A structure of the interface, which has no padding, as bytes.
+func bytesOf[T: Trivial](_ s: Span[T]) -> Span[UInt8] {
+    // Safety: every byte of it is initialized.
+    with RawMemory { Span.raw(s.pointer.cast[UInt8](), count: s.count * Type.of(T).size) }
+}
+
+func mapAt(_ d: domain.Domain, _ h: object.Name, _ at: UInt64, _ access: UInt32, _ k: inout Key) throws(Status) {
+    let m = memory.Memory.named(h)
+    _ = try d.space().map(m, offset: 0, pages: m.most(), hint: at, access: access, ceiling: access, &k)
+}
+
+/// Loads the program: relocated in one run of frames, then each segment into a memory of
+/// its own with its own access. Gives its entry.
+func load(_ d: domain.Domain, _ file: Span[UInt8], _ k: inout Key) throws(Status) -> UInt64 {
+    let most = PAGE << frames.ORDER_MAX
+    let image = if let found = try? elf.Image.open(file, machine: MACHINE, atMost: most) { found } else { throw .invalid }
+    var order = 0
+    while (PAGE << order) < image.memorySize { order += 1 }
+    let run = if let found = frames.MEMORY.alloc(order, &k) { found } else { throw .noMemory }
+    // A failure is the end of the system: the run is not given back then.
+    // Safety: the run is ours alone.
+    with RawMemory {
+        var whole = MutSpan.raw(machine.phys(run), count: image.memorySize.to[Int]())
+        do { try image.load(into: &whole, at: IMAGE) } catch { throw Status.invalid }
+    }
+    var i = 0
+    while let s = image.segment(i) {
+        // Safety: as above, and nothing writes it any more.
+        let held = with RawMemory {
+            let at = machine.phys(run + s.offset)
+            try copyOf(d, Span.raw(at, count: s.size.to[Int]()), if s.execute { abi.MEM_EXEC } else { 0 }, &k)
+        }
+        let write = if s.write { abi.WRITE } else { 0 }
+        let fetch = if s.execute { abi.EXEC } else { 0 }
+        try mapAt(d, held.name, IMAGE + s.offset, abi.READ | write | fetch, &k) // it holds the memory
+        i += 1
+    }
+    frames.MEMORY.give(back: run, order, &k)
+    IMAGE + image.entry
+}
+
+const SEEN: UInt32 = abi.rights.GRANT | abi.rights.INSPECT | abi.rights.MEMORY_MAP_READ
+
+func give(_ d: domain.Domain, _ bytes: Span[UInt8], _ k: inout Key) throws(Status) -> UInt64 {
+    try d.handles().install(try copyOf(d, bytes, 0, &k), SEEN, &k)
+}
+
+/// `diedBefore`: this boot found a panic record, whose range the program is given.
+public func start(_ d: domain.Domain, _ diedBefore: Bool, _ k: inout Key) throws(Status) {
+    let info = facts.info()
+    let files = if let found = bootimg.Image.open(facts.bundle()) { found } else { throw .invalid }
+    let file = if let found = files.find(b"userboot".span()) { found } else { throw .invalid }
+    let at = try load(d, file, &k)
+    let stack = try memory.Memory.create(d.account(), pages: STACK_PAGES, flags: 0, most: 0, &k)
+    try mapAt(d, stack.name, STACK, abi.READ | abi.WRITE, &k)
+
+    let boot: [1]abi.BootFacts = [abi.BootFacts(
+        slot: info[0].slot, trial: info[0].trial, warmBoots: info[0].warmBoots,
+        consoleKind: if info[0].console.kind == .pl011 { 1 } else { 2 }, consoleBase: info[0].console.base,
+        bootPartition: info[0].bootPartition
+    )]
+    let all = abi.rights.GRANT | abi.rights.INSPECT | abi.rights.MANAGE | abi.rights.DOMAIN_KILL
+    let own = all | abi.rights.DOMAIN_MAP | abi.rights.DOMAIN_SPAWN
+    var s = abi.Start(
+        selfDomain: try d.handles().install(d.name().hold()!, own, &k),
+        bootImage: try give(d, facts.bundle(), &k),
+        log: try d.handles().install(log.share()!, SEEN, &k),
+        commandLine: try give(d, facts.commandLine(), &k),
+        nodeFiles: try give(d, facts.nodeFiles(), &k),
+        bootFacts: try give(d, bytesOf(boot.span()), &k), panicRecord: 0
+    )
+    if diedBefore {
+        let at = info[0].kernelRegion + handoff.REGION_PANIC
+        let range = try memory.Memory.fixed(d.account(), at, pages: handoff.REGION_PANIC_SIZE / PAGE, &k)
+        s.panicRecord = try d.handles().install(range, SEEN | abi.rights.MEMORY_MAP_WRITE, &k)
+    }
+    let page: [1]abi.Start = [s]
+    let given = try copyOf(d, bytesOf(page.span()), 0, &k)
+    try mapAt(d, given.name, START, abi.READ, &k)
+
+    let terms = context.Terms(priority: 5, quantum: 2_000_000, budget: 0, period: 0)
+    let c = try context.Context.create(d.account(), fixed: false, terms, &k)
+    let top = STACK + STACK_PAGES * PAGE
+    let made = try thread.Thread.create(d, context.Context.named(c.name), entry: at, sp: top, arg: START, tls: 0, &k)
+    _ = sched.start(thread.Thread.named(made.name), &k)
+}

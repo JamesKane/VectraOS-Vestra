@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The kernel's own tables (M01-3 §2.1), built once: the direct map of all memory, never
+// executable; the image with its text read-execute and its constants read-only, in the
+// direct map's view too; devices; and each core's stacks, with nothing mapped below them.
+@when(cfg.os == .freestanding)
+module kernel.kmap
+forbid Mmio, Asm
+
+import base.abi
+import base.handoff
+import kernel.facts
+import kernel.field
+import kernel.frames
+import kernel.lock
+import kernel.machine
+import kernel.stacks
+
+// Safety: the linker script defines them. Only their addresses are used.
+@extern("C") static __vestra_image_start: UInt8
+@extern("C") static __text_end: UInt8
+@extern("C") static __data_start: UInt8
+@extern("C") static __image_end: UInt8
+
+const BLOCK: UInt64 = 2 << 20
+const PAGE: UInt64 = abi.PAGE64
+const RW: UInt32 = abi.READ | abi.WRITE
+
+public func isCode(_ a: UInt64) -> Bool { a > imageStart() && a < imageStart() + parts().text }
+
+static ROOT: field.F64 = field.F64.of(0)
+
+/// The image's parts, as offsets from its start.
+struct Parts { let text: UInt64; let constants: UInt64; let whole: UInt64 }
+public func imageStart() -> UInt64 { addr(__vestra_image_start).address.to[UInt64]() }
+func parts() -> Parts {
+    Parts(
+        text: addr(__text_end).address.to[UInt64]() - imageStart(),
+        constants: addr(__data_start).address.to[UInt64]() - imageStart(),
+        whole: addr(__image_end).address.to[UInt64]() - imageStart()
+    )
+}
+
+func indexAt(_ va: UInt64, _ level: Int) -> Int {
+    let shift = 12 + 9 * (machine.LEVELS - 1 - level)
+    (va >> shift & 511).to[Int]()
+}
+
+/// Maps a range, in blocks where the addresses and its size allow. `false` without memory.
+func map(
+    _ va: UInt64, _ pa: UInt64, _ size: UInt64, _ access: UInt32, _ type: machine.MemoryType, _ k: inout lock.Held[0]
+) -> Bool {
+    var done: UInt64 = 0
+    while done < size {
+        let block = (va + done | pa + done) % BLOCK == 0 && size - done >= BLOCK
+        let depth = machine.LEVELS - (if block { 2 } else { 1 })
+        var table = ROOT.get()
+        for level in 0..<depth {
+            let slot = frames.MEMORY.words(table)
+            let i = indexAt(va + done, level)
+            var e = slot[i].load(order: .relaxed)
+            if !machine.isPresent(e) {
+                let below = if let found = frames.MEMORY.alloc(0, &k) { found } else { return false }
+                // Its zeros before the entry that leads to it: another core may walk here.
+                machine.commitTables()
+                e = machine.tableEntry(below)
+                slot[i].store(e, order: .release)
+            }
+            table = machine.addressOf(e)
+        }
+        let leaf = machine.kernelEntry(pa + done, access, type, block: block)
+        frames.MEMORY.words(table)[indexAt(va + done, depth)].store(leaf, order: .release)
+        done += if block { BLOCK } else { PAGE }
+    }
+    true
+}
+
+/// The part of [from, to) inside [low, high), in the direct map.
+func direct(_ r: (UInt64, UInt64), _ low: UInt64, _ high: UInt64, _ access: UInt32, _ k: inout lock.Held[0]) -> Bool {
+    let (base, end) = r
+    let (from, to) = (base.max(low), end.min(high))
+    from >= to || map(machine.DIRECT_BASE + from, from, to - from, access, .normal, &k)
+}
+
+/// Builds the tables and goes over to them. `false` without memory.
+public func start(_ k: inout lock.Held[0]) -> Bool {
+    ROOT.set(if let root = frames.MEMORY.alloc(0, &k) { root } else { return false })
+    let region = facts.info()[0].kernelRegion
+    let image = region + handoff.REGION_IMAGE
+    let p = parts()
+    let ranges = facts.ranges()
+    for i in 0..<ranges.count {
+        match ranges[i].kind {
+            case .free | .kernel | .bootfs | .acpiReclaim | .acpiNvs: ()
+            case _: continue
+        }
+        let r = ((ranges[i].base + PAGE - 1) & ~(PAGE - 1), ranges[i].end() & ~(PAGE - 1))
+        if !direct(r, 0, image, RW, &k) { return false }
+        if !direct(r, image, image + p.constants, abi.READ, &k) { return false }
+        if !direct(r, image + p.constants, UInt64.max, RW, &k) { return false }
+    }
+
+    // The region at its link address: the image by its parts, the rest data.
+    let base = imageStart()
+    let rest = handoff.REGION_SIZE - handoff.REGION_IMAGE - p.whole
+    if !map(machine.KERNEL_BASE, region, handoff.REGION_IMAGE, RW, .normal, &k) { return false }
+    if !map(base, image, p.text, abi.READ | abi.EXEC, .normal, &k) { return false }
+    if !map(base + p.text, image + p.text, p.constants - p.text, abi.READ, .normal, &k) { return false }
+    if !map(base + p.constants, image + p.constants, p.whole - p.constants, RW, .normal, &k) { return false }
+    if !map(base + p.whole, image + p.whole, rest, RW, .normal, &k) { return false }
+
+    for d in machine.devices(facts.info()) {
+        if d.size != 0 && !map(machine.DIRECT_BASE + d.address, d.address, d.size, RW, .device, &k) { return false }
+    }
+    machine.useKernelTables(ROOT.get())
+    true
+}
+
+/// Maps a core's stacks. `false` without memory.
+public func addStacks(_ core: Int, _ k: inout lock.Held[0]) -> Bool {
+    let at = stacks.pages(core)
+    for i in 0..<8 {
+        if stacks.isGuard(i) { continue }
+        let pa = if let found = frames.MEMORY.alloc(0, &k) { found } else { return false }
+        if !map(at + i.to[UInt64]() * PAGE, pa, PAGE, RW, .normal, &k) { return false }
+    }
+    machine.commitTables()
+    true
+}
+
+/// Walks every table of the kernel's half: no entry is both writable and executable or
+/// within a program's reach, and the image's text and constants are writable nowhere.
+public func isSound() -> Bool { walk(ROOT.get(), 0) }
+
+func walk(_ table: UInt64, _ level: Int) -> Bool {
+    let image = facts.info()[0].kernelRegion + handoff.REGION_IMAGE
+    let guarded = image + parts().constants
+    let last = level + 1 == machine.LEVELS
+    let entries = frames.MEMORY.words(table)
+    for i in 0..<512 {
+        let e = entries[i].load(order: .relaxed)
+        if !machine.isPresent(e) { continue }
+        let pa = machine.addressOf(e)
+        if !last && !machine.isBlock(e) {
+            if !walk(pa, level + 1) { return false }
+            continue
+        }
+        if machine.isForUser(e) { return false }
+        let access = machine.accessOf(e)
+        if access & abi.WRITE == 0 { continue }
+        let size = if last { PAGE } else { BLOCK }
+        if access & abi.EXEC != 0 || pa < guarded && pa + size > image { return false }
+    }
+    true
+}

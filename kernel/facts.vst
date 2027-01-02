@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// What the boot stage says, in the kernel region. It comes from the same slot and is
+// trusted once its stamp is right.
+@when(cfg.os == .freestanding)
+module kernel.facts
+forbid Mmio, Asm, Extern
+
+import base.handoff
+import kernel.machine
+import std.text
+
+/// Lends what the stage left. Nothing writes it any more, and it stays for good.
+struct Region {
+    func info() -> Span[handoff.BootInfo] {
+        // Safety: the region is mapped there from the first instruction on.
+        with RawMemory {
+            let at = (machine.KERNEL_BASE + handoff.REGION_BOOTINFO).to[UInt]()
+            Span.raw(Ptr[handoff.BootInfo].fromAddress(at), count: 1)
+        }
+    }
+    func ranges() -> Span[handoff.MemoryRange] {
+        let i = self.info()
+        // Safety: the stage wrote them into the region.
+        with RawMemory {
+            Span.raw(machine.phys(i[0].ranges).cast[handoff.MemoryRange](), count: i[0].rangeCount.to[Int]())
+        }
+    }
+    @bounded(by: self) func bytes(_ e: handoff.Extent) -> Span[UInt8] {
+        if e.size == 0 { return b"".span() }
+        // Safety: the stage loaded them, in memory that it marked as not free.
+        with RawMemory { Span.raw(machine.phys(e.address), count: e.size.to[Int]()) }
+    }
+}
+static REGION: Region = Region()
+
+public func info() -> Span[handoff.BootInfo] { REGION.info() }
+public func ranges() -> Span[handoff.MemoryRange] { REGION.ranges() }
+public func bundle() -> Span[UInt8] { REGION.bytes(info()[0].bootfs) }
+public func commandLine() -> Span[UInt8] { REGION.bytes(info()[0].commandLine) }
+public func nodeFiles() -> Span[UInt8] { REGION.bytes(info()[0].nodeFiles) }
+
+public func isOurs() -> Bool {
+    let i = info()
+    let size = Type.of(handoff.BootInfo).size.to[UInt32]()
+    i[0].magic == handoff.MAGIC && i[0].size == size && i[0].stamp == handoff.STAMP
+}
+
+/// Does the command line hold `word` as a whole argument?
+public func asks(_ word: Str) -> Bool {
+    let line = commandLine()
+    var at = 0
+    while let (from, to) = text.nextWord(line, from: at) {
+        if text.equal(line.slice(from: from, to: to)!, word.bytes()) { return true }
+        at = to
+    }
+    false
+}

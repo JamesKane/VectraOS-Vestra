@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The shared ring (kernel §3.11): every byte and record channel. One implementation
+// for kernel and user space. It makes no system calls; it says when to wake the
+// peer and whether sleeping is safe. The peer is hostile: what it can write is read
+// once and checked, and a ring that it has damaged stays broken.
+//
+// Layout: the producer's line at 0 (its cursor, and at 8 whether it waits), the
+// consumer's at 128, the header at 256, the slots from 384.
+module base.ring
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.atomics
+
+const MAGIC: UInt64 = 0x474E_5256 // "VRNG"
+const VERSION: UInt64 = 1
+const PRODUCER: Int = 0
+const CONSUMER: Int = 128
+const WAITING: Int = 8
+const HEADER: Int = 256
+const SLOTS: Int = 384
+
+public enum Kind: UInt16 {
+    case slots = 0 // one producer, one consumer
+    case overwrite = 1 // any number of readers, and a writer that never waits
+    case stream = 2 // bytes
+}
+derive(Eq) for Kind
+
+/// What both sides agree on before they attach.
+public struct Shape {
+    public let kind: Kind
+    public let slotSize: UInt32
+    public let slotCount: UInt32
+    public let format: UInt64
+
+    public func isValid() -> Bool {
+        let least: UInt32 = if self.kind == .slots { 8 } else { 16 }
+        self.slotSize % 8 == 0 && self.slotSize >= least && self.slotSize <= 65536 && self.slotCount > 0
+            && self.slotCount <= 1 << 20 && self.slotCount & (self.slotCount - 1) == 0
+    }
+
+    public comptime func bytes() -> Int { SLOTS + self.slotSize.to[Int]() * self.slotCount.to[Int]() }
+
+    private func words() -> [3]UInt64 {
+        [
+            MAGIC | VERSION << 32 | self.kind.rawValue.to[UInt64]() << 48,
+            self.slotSize.to[UInt64]() | self.slotCount.to[UInt64]() << 32, self.format
+        ]
+    }
+
+    /// Writes the header into zeroed memory. Once, by the creator.
+    public func create[M: atomics.SharedMemory](_ memory: M) using M.Env {
+        let words = self.words()
+        for i in 0..<3 { memory.storeRelaxed(words[i], at: HEADER + i * 8) }
+    }
+
+    func matches[M: atomics.SharedMemory](_ memory: M) using M.Env -> Bool {
+        if !self.isValid() || memory.size() < self.bytes() { return false }
+        let words = self.words()
+        for i in 0..<3 { if memory.loadRelaxed(at: HEADER + i * 8) != words[i] { return false } }
+        true
+    }
+
+    func slot(_ at: UInt64) -> Int {
+        SLOTS + (at & (self.slotCount - 1).to[UInt64]()).to[Int]() * self.slotSize.to[Int]()
+    }
+
+    func count() -> UInt64 { self.slotCount.to[UInt64]() }
+}
+
+/// What one side knows. Nothing in it is shared, and its own cursor is never read
+/// back.
+struct Side[M: atomics.SharedMemory] {
+    let memory: M
+    let shape: Shape
+    let line: Int
+    let peer: Int
+    var mine: UInt64
+    var broken: Bool
+
+    static func attach(_ memory: sink M, _ shape: Shape, _ line: Int) using M.Env -> Side[M]? {
+        if !shape.matches(memory) { return nil }
+        let producer = memory.loadAcquire(at: PRODUCER)
+        let consumer = memory.loadAcquire(at: CONSUMER)
+        if producer &- consumer > shape.count() { return nil }
+        Side[M](
+            memory: memory, shape: shape, line: line, peer: CONSUMER - line,
+            mine: if line == PRODUCER { producer } else { consumer }, broken: false
+        )
+    }
+
+    /// The slots that are filled. A cursor that claims more than there are breaks
+    /// the ring.
+    inout func filled() using M.Env -> UInt64? {
+        if self.broken { return nil }
+        let peer = self.memory.loadAcquire(at: self.peer)
+        let n = if self.line == PRODUCER { self.mine &- peer } else { peer &- self.mine }
+        if n > self.shape.count() {
+            self.broken = true
+            return nil
+        }
+        n
+    }
+
+    /// Moves on by one slot. `true` if the peer waits and must be woken.
+    inout func advance() using M.Env -> Bool {
+        self.mine &+= 1
+        self.memory.storeRelease(self.mine, at: self.line)
+        // Pairs with the fence in `announce`: one side sees the other.
+        self.memory.fence()
+        self.memory.loadRelaxed(at: self.peer + WAITING) != 0
+    }
+
+    func announce() using M.Env {
+        self.memory.storeRelaxed(1, at: self.line + WAITING)
+        self.memory.fence()
+    }
+
+    func waitEnd() using M.Env { self.memory.storeRelaxed(0, at: self.line + WAITING) }
+
+    func place(_ word: Int) -> Int {
+        if !(word >= 0 && word * 8 < self.shape.slotSize.to[Int]()) { panic("ring: a word outside its slot") }
+        self.shape.slot(self.mine) + word * 8
+    }
+}
+
+/// Where a side that waits sleeps: the offset of the peer's cursor, and its low half
+/// while there is still nothing to do.
+public struct WaitWord {
+    public let offset: Int
+    public let expected: UInt32
+}
+
+public struct Producer[M: atomics.SharedMemory] {
+    private var side: Side[M]
+
+    public static func attach(_ memory: sink M, _ shape: Shape) using M.Env -> Producer[M]? {
+        if shape.kind == .overwrite { return nil }
+        if let side = sink Side[M].attach(memory, shape, PRODUCER) { return Producer[M](side: side) }
+        nil
+    }
+
+    public func isBroken() -> Bool { self.side.broken }
+
+    /// Whether the next slot may be filled.
+    public inout func hasRoom() using M.Env -> Bool {
+        if let n = self.side.filled() { n < self.side.shape.count() } else { false }
+    }
+
+    /// Sets a word of the next slot.
+    public func set(_ word: Int, _ value: UInt64) using M.Env {
+        self.side.memory.storeRelaxed(value, at: self.side.place(word))
+    }
+
+    /// Hands over the slot. `true` if the consumer waits and must be woken.
+    public inout func publish() using M.Env -> Bool { self.side.advance() }
+
+    /// Call before sleeping. `false`: there is room, so do not sleep. Call `waitEnd`
+    /// after waking.
+    public inout func waitBegin() using M.Env -> Bool {
+        self.side.announce()
+        if self.hasRoom() || self.side.broken {
+            self.side.waitEnd()
+            return false
+        }
+        true
+    }
+
+    public func waitEnd() using M.Env { self.side.waitEnd() }
+
+    public func waitWord() -> WaitWord {
+        WaitWord(offset: CONSUMER, expected: (self.side.mine &- self.side.shape.count()).toWrapping[UInt32]())
+    }
+}
+
+public struct Consumer[M: atomics.SharedMemory] {
+    private var side: Side[M]
+
+    public static func attach(_ memory: sink M, _ shape: Shape) using M.Env -> Consumer[M]? {
+        if shape.kind == .overwrite { return nil }
+        if let side = sink Side[M].attach(memory, shape, CONSUMER) { return Consumer[M](side: side) }
+        nil
+    }
+
+    public func isBroken() -> Bool { self.side.broken }
+
+    /// Whether there is a slot to take.
+    public inout func hasItem() using M.Env -> Bool {
+        if let n = self.side.filled() { n > 0 } else { false }
+    }
+
+    /// Reads a word of the slot. The peer may change it at any time: read it once.
+    public func get(_ word: Int) using M.Env -> UInt64 {
+        self.side.memory.loadRelaxed(at: self.side.place(word))
+    }
+
+    /// Gives the slot back. `true` if the producer waits and must be woken.
+    public inout func release() using M.Env -> Bool { self.side.advance() }
+
+    public inout func waitBegin() using M.Env -> Bool {
+        self.side.announce()
+        if self.hasItem() || self.side.broken {
+            self.side.waitEnd()
+            return false
+        }
+        true
+    }
+
+    public func waitEnd() using M.Env { self.side.waitEnd() }
+
+    public func waitWord() -> WaitWord {
+        WaitWord(offset: PRODUCER, expected: self.side.mine.toWrapping[UInt32]())
+    }
+
+    inout func spoil() { self.side.broken = true }
+}
+
+/// The writer of an overwriting ring. A slot begins with its sequence number.
+public struct Writer[M: atomics.SharedMemory] {
+    private let memory: M
+    private let shape: Shape
+    private var next: UInt64
+
+    public static func attach(_ memory: sink M, _ shape: Shape) using M.Env -> Writer[M]? {
+        if shape.kind != .overwrite || !shape.matches(memory) { return nil }
+        let next = memory.loadRelaxed(at: PRODUCER)
+        Writer[M](memory: memory, shape: shape, next: next)
+    }
+
+    /// Writes a record; what it does not fill is zero.
+    public inout func write(_ record: Span[UInt64]) using M.Env {
+        let slot = self.shape.slot(self.next)
+        self.memory.storeRelaxed(UInt64.max, at: slot)
+        self.memory.fenceRelease()
+        for i in 1..<self.shape.slotSize.to[Int]() / 8 {
+            self.memory.storeRelaxed(record.get(i - 1) ?? 0, at: slot + i * 8)
+        }
+        self.memory.storeRelease(self.next, at: slot)
+        self.next += 1
+        self.memory.storeRelease(self.next, at: PRODUCER)
+    }
+}
+
+/// A reader of an overwriting ring.
+public struct Reader[M: atomics.SharedMemory] {
+    private let memory: M
+    private let shape: Shape
+    private var next: UInt64
+    /// Records that were overwritten before they could be read.
+    public var dropped: UInt64
+
+    public static func attach(_ memory: sink M, _ shape: Shape) using M.Env -> Reader[M]? {
+        if shape.kind != .overwrite || !shape.matches(memory) { return nil }
+        let tail = memory.loadAcquire(at: PRODUCER)
+        let next = if tail > shape.count() { tail - shape.count() } else { 0 }
+        Reader[M](memory: memory, shape: shape, next: next, dropped: 0)
+    }
+
+    /// Goes on with the last `n` records.
+    public inout func skip(toLast n: Int) using M.Env {
+        let tail = self.memory.loadAcquire(at: PRODUCER)
+        let keep = n.to[UInt64]()
+        if tail > keep && self.next < tail - keep { self.next = tail - keep }
+    }
+
+    /// Copies the next record. `false`: there is none. Bounded, so that a writer
+    /// that is faster than this reader does not hold it here.
+    public inout func read(into out: inout MutSpan[UInt64]) using M.Env -> Bool {
+        let tail = self.memory.loadAcquire(at: PRODUCER)
+        for _ in 0..<8 {
+            if self.next >= tail { return false }
+            if tail - self.next > self.shape.count() {
+                self.dropped &+= tail - self.shape.count() - self.next
+                self.next = tail - self.shape.count()
+            }
+            let slot = self.shape.slot(self.next)
+            if self.memory.loadAcquire(at: slot) == self.next {
+                for i in 1..<self.shape.slotSize.to[Int]() / 8 {
+                    let word = self.memory.loadRelaxed(at: slot + i * 8)
+                    if i <= out.count { out[i - 1] = word }
+                }
+                self.memory.fenceAcquire()
+                if self.memory.loadRelaxed(at: slot) == self.next {
+                    self.next += 1
+                    return true
+                }
+            }
+            self.dropped &+= 1
+            self.next += 1
+        }
+        false
+    }
+}
+
+// A slot of a byte stream: the length and the flags, 32 bits each, then the bytes.
+const END: UInt64 = 1 << 32
+
+public struct Moved {
+    public var bytes: Int
+    /// The peer waits and must be woken.
+    public var wake: Bool
+    /// The stream ended here.
+    public var end: Bool
+}
+
+public struct StreamWriter[M: atomics.SharedMemory] {
+    public var ring: Producer[M]
+
+    public static func attach(_ memory: sink M, _ shape: Shape) using M.Env -> StreamWriter[M]? {
+        if shape.kind != .stream { return nil }
+        if let ring = sink Producer[M].attach(memory, shape) { return StreamWriter[M](ring: ring) }
+        nil
+    }
+
+    /// Writes what there is room for.
+    public inout func write(_ data: Span[UInt8]) using M.Env -> Moved {
+        let room = self.ring.side.shape.slotSize.to[Int]() - 8
+        var moved = Moved(bytes: 0, wake: false, end: false)
+        while moved.bytes < data.count && self.ring.hasRoom() {
+            let left = data.count - moved.bytes
+            let take = if left < room { left } else { room }
+            self.ring.set(0, take.to[UInt64]())
+            var at = 0
+            while at < take {
+                var word: UInt64 = 0
+                for i in 0..<8 {
+                    if at + i < take { word = word | data[moved.bytes + at + i].to[UInt64]() << (i * 8) }
+                }
+                self.ring.set(1 + at / 8, word)
+                at += 8
+            }
+            if self.ring.publish() { moved.wake = true }
+            moved.bytes += take
+        }
+        moved
+    }
+
+    /// Ends the stream. `nil`: there is no room yet. Otherwise whether to wake.
+    public inout func finish() using M.Env -> Bool? {
+        if !self.ring.hasRoom() { return nil }
+        self.ring.set(0, END)
+        self.ring.publish()
+    }
+}
+
+public struct StreamReader[M: atomics.SharedMemory] {
+    public var ring: Consumer[M]
+    /// The head slot's length and flags, taken once, and how much of it is used.
+    private var head: UInt64?
+    private var used: Int
+
+    public static func attach(_ memory: sink M, _ shape: Shape) using M.Env -> StreamReader[M]? {
+        if shape.kind != .stream { return nil }
+        if let ring = sink Consumer[M].attach(memory, shape) {
+            return StreamReader[M](ring: ring, head: nil, used: 0)
+        }
+        nil
+    }
+
+    /// Reads what there is. At most one ring's worth of slots: a producer that keeps
+    /// sending empty ones does not hold the reader here.
+    public inout func read(into out: inout MutSpan[UInt8]) using M.Env -> Moved {
+        let room = self.ring.side.shape.slotSize.to[Int]() - 8
+        var moved = Moved(bytes: 0, wake: false, end: false)
+        for _ in 0..<self.ring.side.shape.slotCount {
+            if moved.bytes == out.count || !self.ring.hasItem() { break }
+            let head = if let h = self.head { h } else { self.ring.get(0) }
+            let length = (head & 0xFFFF_FFFF).to[Int]()
+            if length > room || head >> 32 > 1 {
+                self.ring.spoil()
+                break
+            }
+            self.head = head
+            while self.used < length && moved.bytes < out.count {
+                let word = self.ring.get(1 + self.used / 8)
+                out[moved.bytes] = (word >> (self.used % 8 * 8)).toWrapping[UInt8]()
+                self.used += 1
+                moved.bytes += 1
+            }
+            if self.used < length { break }
+            self.head = nil
+            self.used = 0
+            if self.ring.release() { moved.wake = true }
+            if head & END != 0 {
+                moved.end = true
+                break
+            }
+        }
+        moved
+    }
+}

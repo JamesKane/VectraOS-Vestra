@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Loader to boot stage, as the stage's load options (platform §4.1). The loader
+// is rarely replaced, so this layout changes rarely: a slot adds files without it
+// changing.
+module base.handoff
+
+import base.bytes
+import std.text
+
+public const HANDOVER_MAGIC: UInt64 = 0x31_444E_4148_5856 // "VXHAND1"
+public const HANDOVER_FILES: Int = 24
+
+@repr(C) public struct HandoverFile {
+    public var name: [32]UInt8 // slot files by name, node files as "node/..."
+    public var address: UInt64
+    public var size: UInt64
+
+    public const NONE: HandoverFile = HandoverFile(name: [0; 32], address: 0, size: 0)
+}
+
+@repr(C) public struct Handover {
+    public var magic: UInt64
+    public var size: UInt32
+    public var arch: UInt16
+    public var slot: UInt8
+    public var trial: UInt8
+    public var bootPartition: [16]UInt8
+    public var loaderBuild: UInt64
+    public var files: UInt32
+    public var reserved: UInt32
+    public var file: [HANDOVER_FILES]HandoverFile
+
+    public func find(_ name: Span[UInt8]) -> Extent? {
+        for i in 0..<self.files.to[Int]() {
+            if i >= HANDOVER_FILES { break }
+            if text.equal(bytes.untilZero(self.file[i].name.span()), name) {
+                return Extent(address: self.file[i].address, size: self.file[i].size)
+            }
+        }
+        nil
+    }
+}
+
+comptime { assert(Type.of(Handover).size == 48 + HANDOVER_FILES * 48, "handover") }

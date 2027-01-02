@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The ESP disk image: GPT with one FAT32 partition (M00-1 §3.8). Equal inputs give equal
+// bytes.
+module disk
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.bytes
+import base.digest
+import std.heap
+import std.mem
+import std.text
+import std.vec
+
+public const SIZE: Int = 64 << 20
+const SECTOR: Int = 512
+const SECTORS: Int = SIZE / SECTOR
+const START: Int = 2048
+const PARTITION: Int = SECTORS - START - 2048
+const RESERVED: Int = 32
+// Enough 4-byte entries for every sector of the partition.
+const FAT: Int = (PARTITION + 2 + 127) / 128
+const DATA: Int = RESERVED + 2 * FAT
+const CLUSTERS: Int = PARTITION - DATA // one sector each
+comptime { assert(CLUSTERS >= 65525, "too small for FAT32") }
+const END: UInt32 = 0x0FFF_FFFF
+const ENTRY: Int = 32
+const DATE: UInt16 = 0x5D21 // 2026-09-01, fixed
+const NAME: Int = 64
+typealias Short = [11]UInt8
+
+public enum Error {
+    case badName
+    case pathTwice
+    case doesNotFit
+    public func text() -> StrConst {
+        match self {
+            case .badName: "a name that FAT cannot hold"
+            case .pathTwice: "one path twice"
+            case .doesNotFit: "the files do not fit"
+        }
+    }
+}
+derive(Eq) for Error
+
+public nonescaping struct File {
+    public let path: Span[UInt8] // "EFI/BOOT/BOOTAA64.EFI"
+    public let data: Span[UInt8]
+}
+
+struct Node {
+    let name: text.FixedText[NAME]
+    var short: Short
+    /// The short name does not say it all.
+    var long: Bool
+    let parent: Int
+    /// The index of a file, or nil for a directory.
+    let file: Int?
+    let size: Int
+    var cluster: Int
+    var clusters: Int
+
+    static func of(_ name: Span[UInt8], parent: Int, file: Int?, size: Int) -> Node {
+        Node(
+            name: text.FixedText[NAME].of(name)!, short: [32; 11], long: false, parent: parent, file: file, size: size,
+            cluster: 0, clusters: 0
+        )
+    }
+    func entries() -> Int { 1 + (if self.long { (self.name.count() + 12) / 13 } else { 0 }) }
+}
+typealias Nodes = vec.Vec[Node, heap.Heap]
+
+func upper(_ c: UInt8) -> UInt8 { if c >= 97 && c <= 122 { c - 32 } else { c } }
+func contains(_ set: Span[UInt8], _ c: UInt8) -> Bool {
+    for x in set { if x == c { return true } }
+    false
+}
+func isShort(_ c: UInt8) -> Bool {
+    c >= 65 && c <= 90 || c >= 48 && c <= 57 || contains(b"_-~!#$%&'()@^{}".span(), c)
+}
+/// Names that differ in case alone are one name.
+func same(_ a: Span[UInt8], _ b: Span[UInt8]) -> Bool {
+    if a.count != b.count { return false }
+    for i in 0..<a.count { if upper(a[i]) != upper(b[i]) { return false } }
+    true
+}
+func isName(_ s: Span[UInt8]) -> Bool {
+    if s.count == 0 || s.count >= NAME { return false }
+    let last = s[s.count - 1]
+    if last == 46 || last == 32 || s[0] == 32 { return false }
+    for c in s { if c < 32 || c > 126 || contains(b"\"*/:<>?\\|".span(), c) { return false } }
+    true
+}
+
+func lastDot(_ s: Span[UInt8]) -> Int? {
+    var i = s.count
+    while i > 0 {
+        i -= 1
+        if s[i] == 46 { return i }
+    }
+    nil
+}
+/// The name as it is, if it is an 8.3 name.
+func exactShort(_ s: Span[UInt8]) -> Short? {
+    let dot = lastDot(s)
+    let stem = dot ?? s.count
+    let tail = if let d = dot { s.count - d - 1 } else { 0 }
+    if stem < 1 || stem > 8 || tail > 3 { return nil }
+    var out: Short = [32; 11]
+    for i in 0..<s.count {
+        if i == stem { continue }
+        if !isShort(s[i]) { return nil }
+        out[if i < stem { i } else { 8 + i - stem - 1 }] = s[i]
+    }
+    out
+}
+/// The name's first characters and `~number`.
+func numbered(_ s: Span[UInt8], _ number: Int) -> Short {
+    var out: Short = [32; 11]
+    let stem = lastDot(s) ?? s.count
+    var digits = 1
+    var n = number
+    while n >= 10 {
+        digits += 1
+        n /= 10
+    }
+    var o = 0
+    for c in s.slice(from: 0, to: stem)! {
+        if o < 7 - digits && isShort(upper(c)) {
+            out[o] = upper(c)
+            o += 1
+        }
+    }
+    out[o] = 126
+    n = number
+    var at = o + digits
+    while at > o {
+        out[at] = 48 + (n % 10).to[UInt8]()
+        n /= 10
+        at -= 1
+    }
+    var e = 8
+    for i in stem..<s.count {
+        if e < 11 && isShort(upper(s[i])) {
+            out[e] = upper(s[i])
+            e += 1
+        }
+    }
+    out
+}
+func isTaken(_ nodes: Nodes, _ me: Int, _ short: Short) -> Bool {
+    for i in 1..<nodes.count() {
+        if i == me || nodes.span()[i].parent != nodes.span()[me].parent { continue }
+        if text.equal(nodes.span()[i].short.span(), short.span()) { return true }
+    }
+    false
+}
+
+/// Builds the tree: 0 is the root.
+func plan(_ files: Span[File]) throws(Error) -> Nodes {
+    var nodes = Nodes.make(heap.Heap.make())
+    nodes.push(Node.of(b"".span(), parent: 0, file: nil, size: 0))
+    for f in 0..<files.count {
+        let path = files[f].path
+        var parent = 0
+        var from = 0
+        while from <= path.count {
+            var to = from
+            while to < path.count && path[to] != 47 { to += 1 }
+            let name = path.slice(from: from, to: to)!
+            if !isName(name) { throw .badName }
+            let isLast = to == path.count
+            var found: Int? = nil
+            for i in 1..<nodes.count() {
+                if nodes.span()[i].parent == parent && same(nodes.span()[i].name.bytes(), name) { found = i }
+            }
+            if let i = found {
+                if isLast || nodes.span()[i].file != nil { throw .pathTwice }
+                parent = i
+            } else {
+                let size = if isLast { files[f].data.count } else { 0 }
+                nodes.push(Node.of(name, parent: parent, file: if isLast { f } else { nil }, size: size))
+                parent = nodes.count() - 1
+            }
+            from = to + 1
+        }
+    }
+    // The names that are short already go first: one that is made up must not take
+    // theirs, wherever they come in the list.
+    for i in 1..<nodes.count() {
+        let exact = exactShort(nodes.span()[i].name.bytes())
+        nodes.mutSpan()[i].long = exact == nil
+        if let s = exact { nodes.mutSpan()[i].short = s }
+    }
+    for i in 1..<nodes.count() {
+        if !nodes.span()[i].long { continue }
+        var number = 1
+        var s = numbered(nodes.span()[i].name.bytes(), number)
+        while isTaken(nodes, i, s) {
+            number += 1
+            s = numbered(nodes.span()[i].name.bytes(), number)
+        }
+        nodes.mutSpan()[i].short = s
+    }
+    nodes
+}
+
+/// Gives every node its clusters, in order.
+func place(_ nodes: inout Nodes) throws(Error) {
+    var next = 2
+    for i in 0..<nodes.count() {
+        var size = nodes.span()[i].size
+        if nodes.span()[i].file == nil {
+            var entries = if i == 0 { 0 } else { 2 }
+            for c in 1..<nodes.count() { if nodes.span()[c].parent == i { entries += nodes.span()[c].entries() } }
+            size = (entries * ENTRY).max(1)
+        }
+        let n = (size + SECTOR - 1) / SECTOR
+        if n > CLUSTERS - (next - 2) { throw .doesNotFit }
+        nodes.mutSpan()[i].clusters = n
+        nodes.mutSpan()[i].cluster = if n == 0 { 0 } else { next }
+        next += n
+    }
+}
+
+func sector(_ image: inout MutSpan[UInt8], _ at: Int, _ body: nonescaping (inout bytes.Writer) -> Unit) {
+    var w = bytes.Writer.over(image.slice(from: at * SECTOR, to: (at + 1) * SECTOR)!)
+    body(&w)
+}
+
+func shortEntry(_ w: inout bytes.Writer, _ name: Span[UInt8], isDirectory: Bool, _ cluster: Int, _ size: Int) {
+    w.bytes(name)
+    w.u8(if isDirectory { 0x10 } else { 0x20 })
+    w.zeroes(4)
+    w.u16(DATE)
+    w.u16(DATE)
+    w.u16((cluster >> 16).to[UInt16]())
+    w.u16(0)
+    w.u16(DATE)
+    w.u16((cluster & 0xFFFF).to[UInt16]())
+    w.u32(size.to[UInt32]())
+}
+
+/// Thirteen characters of a long name: what follows its end is one zero, then ones.
+func longEntry(_ w: inout bytes.Writer, _ name: Span[UInt8], _ part: Int, isLast: Bool, _ sum: UInt8) {
+    w.u8((part | (if isLast { 0x40 } else { 0 })).to[UInt8]())
+    for i in 0..<13 {
+        if i == 5 {
+            w.u8(0x0F)
+            w.u8(0)
+            w.u8(sum)
+        }
+        if i == 11 { w.u16(0) }
+        let k = (part - 1) * 13 + i
+        w.u16(if k < name.count { name[k].to[UInt16]() } else if k == name.count { 0 } else { 0xFFFF })
+    }
+}
+
+func directory(_ w: inout bytes.Writer, _ nodes: Nodes, _ i: Int) {
+    let all = nodes.span()
+    if i != 0 {
+        shortEntry(&w, b".          ".span(), isDirectory: true, all[i].cluster, 0)
+        // ".." names cluster 0 when the parent is the root.
+        let up = if all[i].parent == 0 { 0 } else { all[all[i].parent].cluster }
+        shortEntry(&w, b"..         ".span(), isDirectory: true, up, 0)
+    }
+    for c in 1..<all.count {
+        if all[c].parent != i { continue }
+        if all[c].long {
+            var sum: UInt8 = 0
+            for b in all[c].short { sum = (sum >> 1 | sum << 7) &+ b }
+            let parts = all[c].entries() - 1
+            for p in 0..<parts { longEntry(&w, all[c].name.bytes(), parts - p, isLast: p == 0, sum) }
+        }
+        shortEntry(&w, all[c].short.span(), isDirectory: all[c].file == nil, all[c].cluster, all[c].size)
+    }
+}
+
+func bootSector(_ w: inout bytes.Writer) {
+    w.bytes(b"\xEB\x58\x90VECTRA  ".span())
+    w.u16(SECTOR.to[UInt16]())
+    w.u8(1) // sectors in a cluster
+    w.u16(RESERVED.to[UInt16]())
+    w.u8(2) // tables
+    w.zeroes(4)
+    w.u8(0xF8)
+    w.u16(0)
+    w.u16(63)
+    w.u16(255)
+    w.u32(START.to[UInt32]())
+    w.u32(PARTITION.to[UInt32]())
+    w.u32(FAT.to[UInt32]())
+    w.u32(0)
+    w.u32(2) // the root's cluster
+    w.u16(1) // FSInfo
+    w.u16(6) // the second boot sector
+    w.zeroes(12)
+    w.u8(0x80)
+    w.u8(0)
+    w.u8(0x29)
+    w.u32(0x5658_4F53) // the volume's serial number
+    w.bytes(b"VECTRA ESP FAT32   ".span())
+    w.zeroes(510 - 90)
+    w.u16(0xAA55)
+}
+func fsInfo(_ w: inout bytes.Writer) {
+    w.u32(0x4161_5252)
+    w.zeroes(480)
+    w.u32(0x6141_7272)
+    w.u32(0xFFFF_FFFF) // how many are free is not known
+    w.u32(0xFFFF_FFFF)
+    w.zeroes(14)
+    w.u16(0xAA55)
+}
+
+func gptHeader(_ w: inout bytes.Writer, _ own: Int, _ other: Int, _ table: Int, _ entries: UInt32, _ crc: UInt32) {
+    w.bytes(b"EFI PART".span())
+    w.u32(0x10000)
+    w.u32(92)
+    w.u32(crc)
+    w.u32(0)
+    w.u64(own.to[UInt64]())
+    w.u64(other.to[UInt64]())
+    w.u64(34)
+    w.u64((SECTORS - 34).to[UInt64]())
+    w.bytes(b"VectraOS disk 01".span())
+    w.u64(table.to[UInt64]())
+    w.u32(128)
+    w.u32(128)
+    w.u32(entries)
+}
+
+func partitions(_ image: inout MutSpan[UInt8]) {
+    // The MBR that keeps others away.
+    sector(&image, 0, { w =>
+        w.zeroes(446)
+        w.bytes(b"\x00\x00\x02\x00\xEE\xFF\xFF\xFF".span())
+        w.u32(1)
+        w.u32((SECTORS - 1).to[UInt32]())
+        w.zeroes(48)
+        w.u16(0xAA55)
+    })
+    var entries: [128 * 128]UInt8 = [0; 128 * 128]
+    var w = bytes.Writer.over(entries.mutSpan())
+    w.bytes(b"\x28\x73\x2A\xC1\x1F\xF8\xD2\x11\xBA\x4B\x00\xA0\xC9\x3E\xC9\x3B".span()) // ESP
+    w.bytes(b"VectraOS ESP 001".span())
+    w.u64(START.to[UInt64]())
+    w.u64((START + PARTITION - 1).to[UInt64]())
+    w.u64(0)
+    for c in b"ESP" { w.u16(c.to[UInt16]()) }
+    let sum = digest.crc32(entries.span())
+    for (own, other, table) in [(1, SECTORS - 1, 2), (SECTORS - 1, 1, SECTORS - 33)] {
+        var head: [92]UInt8 = [0; 92]
+        var h = bytes.Writer.over(head.mutSpan())
+        gptHeader(&h, own, other, table, sum, 0)
+        let crc = digest.crc32(head.span())
+        sector(&image, own, { w => gptHeader(&w, own, other, table, sum, crc) })
+        _ = mem.copyInto(image.slice(from: table * SECTOR, to: table * SECTOR + entries.count)!, from: entries.span())
+    }
+}
+
+/// Writes the image over `image`, which is `SIZE` zeroes. Nothing is written if the
+/// files are refused.
+public func write(_ image: sink MutSpan[UInt8], _ files: Span[File]) throws(Error) {
+    var out = image
+    for f in files { if f.data.count >= SIZE { throw .doesNotFit } }
+    var nodes = try plan(files)
+    try place(&nodes)
+    partitions(&out)
+    for at in [0, 6] {
+        sector(&out, START + at, { w => bootSector(&w) })
+        sector(&out, START + at + 1, { w => fsInfo(&w) })
+    }
+    for t in 0..<2 {
+        let from = (START + RESERVED + t * FAT) * SECTOR
+        var w = bytes.Writer.over(out.slice(from: from, to: from + FAT * SECTOR)!)
+        w.u32(0x0FFF_FFF8)
+        w.u32(END)
+        for n in nodes.span() {
+            for c in 0..<n.clusters {
+                w.u32(if c + 1 == n.clusters { END } else { (n.cluster + c + 1).to[UInt32]() })
+            }
+        }
+    }
+    for i in 0..<nodes.count() {
+        let (cluster, count, file) = (nodes.span()[i].cluster, nodes.span()[i].clusters, nodes.span()[i].file)
+        if count == 0 { continue }
+        let from = (START + DATA + cluster - 2) * SECTOR
+        var w = bytes.Writer.over(out.slice(from: from, to: from + count * SECTOR)!)
+        if let f = file { w.bytes(files[f].data) } else { directory(&w, nodes, i) }
+    }
+}

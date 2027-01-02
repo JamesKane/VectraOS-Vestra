@@ -1,0 +1,13 @@
+# Code that must not compile: `vx test` checks it with each feature and looks for the error.
+[package]
+name = "refused"
+targets = ["aarch64-macos"]
+features = ["order", "twice", "moved", "escape"]
+
+[modules]
+"refused" = ["refused.vst"]
+
+[dependencies]
+std = { toolchain = true }
+base = { path = "../../base" }
+kernel = { path = "../../kernel" }

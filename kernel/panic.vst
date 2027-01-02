@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Panic (kernel §4.5): one core panics, writes one record, and resets or halts.
+@when(cfg.os == .freestanding)
+module kernel.panic
+
+import base.abi
+import base.handoff
+import kernel.console
+import kernel.facts
+import kernel.field
+import kernel.kmap
+import kernel.log
+import kernel.machine
+import kernel.record
+import kernel.stacks
+import kernel.trace
+import std.text
+
+const LOGS: Int = 16
+const TRACES: Int = 64
+const CALLS: Int = 32
+
+static RESETS: field.Flag = field.Flag.of(false)
+static RECORDS: field.Flag = field.Flag.of(false)
+/// The core that panics, plus one.
+static OWNER: Atomic[UInt32] = Atomic(0)
+static SEQUENCE: field.F64 = field.F64.of(0)
+/// The stack pointer where an exception in the kernel was taken.
+static FAILED_AT: field.F64 = field.F64.of(0)
+// Not on the stack, which may be what failed.
+@noinit static LOG: [LOGS][log.WORDS]UInt64
+@noinit static TRACE: [TRACES][trace.WORDS]UInt64
+
+/// Stops the machine with a line that says why.
+public func stop(_ line: console.Line) -> Never {
+    die(line)
+}
+/// For an exception in the kernel, which runs on a stack of its own.
+public func stopAt(_ sp: UInt64, _ line: console.Line) -> Never {
+    FAILED_AT.set(sp)
+    die(line)
+}
+public func because(_ why: Str) -> Never { stop(console.Line.of(why)) }
+
+// The language wants a handler that cannot panic itself, and so none of what follows may
+// be called from it. It jumps instead: `OWNER` ends a second panic.
+//
+// Safety: `panicked` takes the same arguments and does not return.
+@panic_handler @nopanic func handler(_ file: StrConst, _ line: UInt32) -> Never {
+    let text = file.str()
+    let (at, n) = (text.baseAddress, text.bytes().count)
+    jump(at, n.toWrapping[UInt](), line)
+}
+@when(cfg.arch == .aarch64)
+@nopanic func jump(_ at: UInt, _ n: UInt, _ line: UInt32) -> Never {
+    // Safety: as above.
+    with Asm { asm(in: ["x0": at, "x1": n, "w2": line], sym: [f: panicked], options: [noreturn]) { "b {f}" } }
+}
+@when(cfg.arch == .x86_64)
+@nopanic func jump(_ at: UInt, _ n: UInt, _ line: UInt32) -> Never {
+    // Safety: as above.
+    with Asm {
+        asm(in: ["rdi": at, "rsi": n, "edx": line], sym: [f: panicked], options: [noreturn]) {
+            "and rsp, -16\ncall {f}"
+        }
+    }
+}
+@extern("C") func panicked(_ at: UInt, _ n: UInt, _ line: UInt32) -> Never {
+    var l = console.Line.of("")
+    // Safety: the name of a source file, which is a constant.
+    with RawMemory { l.bytes(Span.raw(Ptr[UInt8].fromAddress(at), count: n.to[Int]())) }
+    l.add(":")
+    l.number(line.to[UInt64]())
+    die(l)
+}
+
+func die(_ why: console.Line) -> Never {
+    let me = machine.core().to[UInt32]() + 1
+    let (first, found) = OWNER.compareExchange(expected: 0, desired: me, success: .acqRel, failure: .acquire)
+    if first {
+        machine.stopOthers()
+        // No lock: whoever has the console may be stopped.
+        machine.send(b"panic: ".span())
+        machine.send(why.written())
+        machine.send(b"\n".span())
+        if RECORDS.get() { write(why.written()) }
+    } else if found != me { machine.halt() } // another core is writing
+    // Or this one failed while it wrote: it gives up.
+    if RESETS.get() { machine.reset() }
+    machine.halt()
+}
+
+func range() -> UInt64 { facts.info()[0].kernelRegion + handoff.REGION_PANIC }
+
+func write(_ why: Span[UInt8]) {
+    // Safety: the range is the record's alone, and only the one core that panics is
+    // here. So are the two buffers, whose every bit pattern is a value.
+    with RawMemory {
+        let out = machine.phys(range())
+        var w = record.Writer.begin(MutSpan.raw(out, count: handoff.REGION_PANIC_SIZE.to[Int]()))!
+        w.text(.message, why)
+        // Compiled code keeps no frame pointers, so there is no chain to follow: every
+        // word of the stack that is the address after a call is taken for a return
+        // address. Some are old ones.
+        let sp = if FAILED_AT.get() != 0 { FAILED_AT.get() } else { machine.stackPointer() }
+        let end = stacks.end(sp) ?? sp
+        var calls: [CALLS]UInt64 = [0; CALLS]
+        var n = 0
+        var at = (sp + 7) & ~7
+        while n < CALLS && at < end {
+            let word = Ptr[UInt64].fromAddress(at.to[UInt]()).load()
+            if kmap.isCode(word) && machine.isAfterCall(word) {
+                calls[n] = word
+                n += 1
+            }
+            at += 8
+        }
+        let registers: [3]UInt64 = [calls[0], sp, 0]
+        w.words(.registers, registers.span())
+        w.words(.backtrace, calls.span().slice(from: 0, to: n)!)
+        var logs = MutSpan.raw(addr(LOG[0]), count: LOGS)
+        let found = log.last(&logs)
+        w.words(.log, Span.raw(addr(LOG[0]).cast[UInt64](), count: found * log.WORDS))
+        var traces = MutSpan.raw(addr(TRACE[0]), count: TRACES)
+        let events = trace.last(machine.core(), &traces)
+        w.words(.trace, Span.raw(addr(TRACE[0]).cast[UInt64](), count: events * trace.WORDS))
+        w.end(record.About(
+            sequence: SEQUENCE.get() + 1, core: machine.core().to[UInt32](), arch: machine.COUNTER_KIND.to[UInt32](),
+            time: machine.now(), image: facts.info()[0].kernelRegion + handoff.REGION_IMAGE,
+            linkBase: kmap.imageStart()
+        ))
+        machine.clean(out.address, handoff.REGION_PANIC_SIZE.to[Int]())
+    }
+}
+
+/// Says whether a panic resets, and shows the record that the last boot left. Gives
+/// whether there was one.
+public func start(resets: Bool) -> Bool {
+    RESETS.set(resets)
+    // Safety: the range is mapped, and nobody writes it now.
+    let found = with RawMemory { show(Span.raw(machine.phys(range()), count: handoff.REGION_PANIC_SIZE.to[Int]())) }
+    if found {
+        // Safety: as above. The state is a 16-bit field of the header.
+        with RawMemory {
+            let p = machine.phys(range())
+            p.offset(by: record.STATE_AT).cast[UInt16]().store(record.SHOWN)
+            machine.clean(p.address, 64)
+        }
+    }
+    RECORDS.set(true)
+    found
+}
+
+func show(_ data: Span[UInt8]) -> Bool {
+    var r = if let found = record.Reader.open(data) { found } else { return false }
+    if !r.isFresh() { return false }
+    while let (tag, bytes) = r.next() {
+        match record.Tag.from(raw: tag) {
+            case .message?: {
+                var l = console.Line.of("vectra: the last boot died on core ")
+                l.number(r.core().to[UInt64]())
+                l.add(": ")
+                l.bytes(bytes)
+                l.send()
+            }
+            case .backtrace?: for i in 0..<bytes.count / 8 {
+                var l = console.Line.of("vectra: record: called from ")
+                l.hex(bytes.loadAs[UInt64](at: i * 8)!)
+                l.send()
+            }
+            case .trace?: {
+                var l = console.Line.of("vectra: record: ")
+                l.number((bytes.count / (8 * trace.WORDS)).to[UInt64]())
+                l.add(" trace events")
+                l.send()
+            }
+            case .log?: for i in 0..<bytes.count / (8 * log.WORDS) {
+                let at = i * 8 * log.WORDS
+                let n = (bytes.loadAs[UInt64](at: at + 8)! >> 24 & 0xFF).to[Int]().min(abi.LOG_TEXT)
+                // Indented: the harness counts check lines at a line's start.
+                var l = console.Line.of("vectra: record: log: ")
+                l.bytes(bytes.slice(from: at + 16, to: at + 16 + n)!)
+                l.send()
+            }
+            case _: ()
+        }
+    }
+    true
+}

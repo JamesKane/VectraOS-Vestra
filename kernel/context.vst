@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Sched contexts (M01-4 §2): a priority, a quantum and a budget, which a thread is bound
+// to.
+module kernel.context
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.account
+import kernel.field
+import kernel.lock
+import kernel.machine
+import kernel.object
+import kernel.pool
+import kernel.thread
+
+typealias Status = abi.Status
+
+public const NEVER: UInt64 = UInt64.max
+
+/// What a program may set. In nanoseconds; without a budget the context is unlimited.
+public struct Terms {
+    public var priority: UInt32
+    public var quantum: UInt64
+    public var budget: UInt64
+    public var period: UInt64
+}
+
+public struct State {
+    public var terms: Terms
+    public var fixed: Bool
+    var left: UInt64
+    var refillAt: UInt64
+    /// The thread, plus one.
+    public var bound: UInt32
+
+    /// Starts a full budget now.
+    inout func fill() {
+        self.left = self.terms.budget
+        self.refillAt = machine.now() + self.terms.period
+    }
+}
+comptime func noState() -> State {
+    State(
+        terms: Terms(priority: 0, quantum: 0, budget: 0, period: 0), fixed: false, left: 0, refillAt: 0, bound: 0
+    )
+}
+
+public struct Body {
+    public let head: object.Header
+    public let state: lock.Lock[State, lock.SCHED]
+}
+extension Body: pool.Blank {
+    public static func blank() -> Body { Body(head: object.noHeader(), state: lock.Lock.of(noState())) }
+}
+public static POOL: pool.Pool[Body] = pool.Pool[Body].of()
+
+/// What a charge leaves.
+public struct Credit {
+    /// `NEVER` for an unlimited context.
+    public var left: UInt64
+    /// The next refill.
+    public var wake: UInt64
+    /// `NEVER` for a fixed context.
+    public var quantum: UInt64
+}
+
+public struct Context {
+    public let index: UInt32
+
+    public static func named(_ n: object.Name) -> Context {
+        if n.kind != .sched { panic("context: another kind") }
+        Context(index: n.index)
+    }
+    public func name() -> object.Name { object.Name(kind: .sched, index: self.index) }
+    public func at() -> Span[Body] { POOL.at(self.index) }
+
+    /// The arguments have been checked.
+    public static func create(
+        _ payer: account.Account, fixed: Bool, _ terms: Terms, _ k: inout lock.Held[0]
+    ) throws(Status) -> object.Hold {
+        let made = try object.create(.sched, payer, &k)
+        Context.named(made.name).at()[0].state.hold(&k, { s, _ =>
+            s = noState()
+            s.terms = terms
+            s.fixed = fixed
+            s.fill()
+        })
+        made
+    }
+
+    public func configure(_ terms: Terms, _ k: inout lock.Held[0]) {
+        // A context ends only without a thread, so one that is bound is alive here.
+        let bound: object.Name? = self.at()[0].state.hold(&k, { s, _ =>
+            let unlimited = s.terms.budget == 0
+            s.terms = terms
+            // Never a refill: a smaller budget cuts what is left; a context that was
+            // unlimited starts full.
+            if unlimited { s.fill() } else { s.left = s.left.min(terms.budget) }
+            if s.bound == 0 { return nil }
+            let n = object.Name(kind: .thread, index: s.bound - 1)
+            _ = n.pinAlive().keep()
+            n
+        })
+        if let n = bound {
+            let t = thread.Thread.named(n)
+            t.updatePriority(&k)
+            if terms.budget == 0 { t.unthrottle(&k) }
+            n.unpin()
+        }
+    }
+
+    /// Takes `ran` from the budget, and refills it when that is due.
+    public func charge(_ s: inout State, _ ran: UInt64, _ now: UInt64) -> Credit {
+        let quantum = if s.fixed { NEVER } else { s.terms.quantum }
+        if s.terms.budget == 0 { return Credit(left: NEVER, wake: NEVER, quantum: quantum) }
+        s.left -= ran.min(s.left)
+        if now >= s.refillAt {
+            s.refillAt += ((now - s.refillAt) / s.terms.period + 1) * s.terms.period
+            s.left = s.terms.budget
+        }
+        Credit(left: s.left, wake: s.refillAt, quantum: quantum)
+    }
+}

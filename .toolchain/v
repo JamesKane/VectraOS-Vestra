@@ -1,0 +1,4 @@
+#!/bin/sh
+# The pinned compiler with its own standard library.
+d=$(cd "$(dirname "$0")" && pwd)
+VESTRA_STD="$d/std" exec "$d/vestrac" "$@"

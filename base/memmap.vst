@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Pure rules of the boot stage: the memory map and where the kernel goes.
+module base.handoff
+
+const MIB: UInt64 = 1 << 20
+const GIB: UInt64 = 1 << 30
+const PLACE_ALIGN: UInt64 = 2 * MIB
+
+/// Ranges of physical memory: sorted, apart from each other, and merged.
+public nonescaping struct MemoryMap {
+    private var range: MutSpan[MemoryRange]
+    private var used: Int
+    /// A range found no room, so the map is not to be trusted.
+    public var overflow: Bool
+
+    public static func over(_ storage: sink MutSpan[MemoryRange]) -> MemoryMap {
+        MemoryMap(range: storage, used: 0, overflow: false)
+    }
+
+    public func ranges() -> Span[MemoryRange] { self.range.slice(from: 0, to: self.used)! }
+
+    private inout func insert(_ at: Int, _ r: MemoryRange) {
+        if self.used == self.range.count {
+            self.overflow = true
+            return
+        }
+        var i = self.used
+        while i > at {
+            self.range[i] = self.range[i - 1]
+            i -= 1
+        }
+        self.range[at] = r
+        self.used += 1
+    }
+
+    private inout func erase(_ at: Int) {
+        self.used -= 1
+        for i in at..<self.used { self.range[i] = self.range[i + 1] }
+    }
+
+    /// Records a range as `kind`. Later calls override earlier ones where they
+    /// overlap.
+    public inout func set(_ base: UInt64, _ size: UInt64, _ kind: MemoryKind) {
+        let (end, past) = base.addingChecked(size)
+        if size == 0 || past { return }
+
+        // Cut away what the new range covers.
+        var i = 0
+        while i < self.used {
+            let r = self.range[i]
+            if r.end() <= base || r.base >= end {
+                i += 1
+                continue
+            }
+            self.erase(i)
+            if r.base < base {
+                self.insert(i, MemoryRange(base: r.base, size: base - r.base, kind: r.kind, reserved: 0))
+                i += 1
+            }
+            if r.end() > end {
+                self.insert(i, MemoryRange(base: end, size: r.end() - end, kind: r.kind, reserved: 0))
+                i += 1
+            }
+        }
+        var at = 0
+        while at < self.used && self.range[at].base < base { at += 1 }
+        self.insert(at, MemoryRange(base: base, size: size, kind: kind, reserved: 0))
+        if self.overflow { return }
+
+        // Merge with equal neighbours.
+        if at + 1 < self.used && self.range[at + 1].kind == kind && self.range[at + 1].base == end {
+            self.range[at].size += self.range[at + 1].size
+            self.erase(at + 1)
+        }
+        if at > 0 && self.range[at - 1].kind == kind && self.range[at - 1].end() == base {
+            self.range[at - 1].size += self.range[at].size
+            self.erase(at)
+        }
+    }
+
+    /// Where the kernel region goes (platform §4.1): the lowest place at or above
+    /// 4 GiB and under 128 GiB, else the highest below within the arch's low
+    /// window; 2 MiB aligned and within one GiB.
+    public func place(_ arch: Arch, _ size: UInt64) -> UInt64? {
+        for r in self.ranges() {
+            if r.kind != .free { continue }
+            if let at = lowest(r, size, from: 4 * GIB, to: 128 * GIB) { return at }
+        }
+        let (from, to) = match arch {
+            case .arm64: (GIB, 4 * GIB)
+            case .amd64: (16 * MIB, 2 * GIB)
+        }
+        var i = self.used
+        while i > 0 {
+            i -= 1
+            if self.range[i].kind != .free { continue }
+            if let at = highest(self.range[i], size, from: from, to: to) { return at }
+        }
+        nil
+    }
+}
+
+func down(_ address: UInt64) -> UInt64 { address / PLACE_ALIGN * PLACE_ALIGN }
+
+func sameGib(_ at: UInt64, _ size: UInt64) -> Bool { at / GIB == (at + size - 1) / GIB }
+
+/// The part of a range inside a window, its start aligned, if `size` fits.
+func clip(_ r: MemoryRange, _ size: UInt64, _ from: UInt64, _ to: UInt64) -> (UInt64, UInt64)? {
+    let high = if r.end() < to { r.end() } else { to }
+    let start = if r.base > from { r.base } else { from }
+    if start >= high { return nil }
+    let low = down(start + PLACE_ALIGN - 1)
+    if high < low || high - low < size { return nil }
+    (low, high)
+}
+
+func lowest(_ r: MemoryRange, _ size: UInt64, from: UInt64, to: UInt64) -> UInt64? {
+    if let (low, high) = clip(r, size, from, to) {
+        let at = if sameGib(low, size) { low } else { (low / GIB + 1) * GIB }
+        if at + size <= high { return at }
+    }
+    nil
+}
+
+func highest(_ r: MemoryRange, _ size: UInt64, from: UInt64, to: UInt64) -> UInt64? {
+    if let (low, high) = clip(r, size, from, to) {
+        let top = down(high - size)
+        let at = if sameGib(top, size) { top } else { down((top + size - 1) / GIB * GIB - size) }
+        if at >= low { return at }
+    }
+    nil
+}

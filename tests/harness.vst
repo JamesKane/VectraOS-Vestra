@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// What every test uses. A failed check is printed and counted; a trap ends the
+// run, which is how an access outside a buffer shows.
+module tests.harness
+forbid RawMemory, Mmio, Asm, Extern
+
+import std.fmt
+import std.io
+import std.process
+import std.text
+import std.time
+
+static FAILED: Atomic[Int] = Atomic(0)
+
+public func check(_ ok: Bool, _ what: StrConst) {
+    if ok { return }
+    _ = FAILED.fetchAdd(1)
+    _ = io.write("    failed: ".bytes())
+    io.print(what)
+}
+
+func holds(_ name: Span[UInt8], _ word: Span[UInt8]) -> Bool {
+    for i in 0..name.count {
+        if let rest = name.slice(from: i, to: name.count) { if text.startsWith(rest, word) { return true } }
+    }
+    false
+}
+
+public struct Runner {
+    private var ran: Int
+    private var bad: Int
+
+    public static func start() -> Runner { Runner(ran: 0, bad: 0) }
+
+    /// Runs a test, unless the command line names others.
+    public inout func run(_ name: StrConst, _ body: nonescaping () -> Unit) {
+        let args = process.CommandLine.arguments()
+        if args.count > 1 && !holds(name.bytes(), args.bytes(1)) { return }
+        let before = FAILED.load()
+        let start = time.monotonicNanos()
+        body()
+        self.ran += 1
+        let failed = FAILED.load() != before
+        if failed { self.bad += 1 }
+        var line = text.FixedText[128].empty()
+        _ = line.append(if failed { b"FAIL  ".span() } else { b"ok    ".span() })
+        _ = line.append(name.bytes())
+        _ = line.append(b"  ".span())
+        _ = fmt.decimal(&line, ((time.monotonicNanos() - start) / 1_000_000).to[UInt]())
+        _ = line.append(b" ms\n".span())
+        _ = io.write(line.bytes())
+    }
+
+    /// Says how it went, and gives the exit code.
+    public func finish() -> Int32 {
+        var line = text.FixedText[64].empty()
+        _ = fmt.decimal(&line, self.ran.to[UInt]())
+        _ = line.append(b" tests, ".span())
+        _ = fmt.decimal(&line, self.bad.to[UInt]())
+        _ = line.append(b" failed\n".span())
+        _ = io.write(line.bytes())
+        if self.bad > 0 || self.ran == 0 { 1 } else { 0 }
+    }
+}
+
+/// Numbers that are the same in every run.
+public struct Random {
+    private var state: UInt64
+
+    public static func seeded(_ seed: UInt64) -> Random { Random(state: seed) }
+
+    public inout func next() -> UInt64 {
+        self.state &+= 0x9E37_79B9_7F4A_7C15
+        var z = self.state
+        z = (z ^ z >> 30) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ z >> 27) &* 0x94D0_49BB_1331_11EB
+        z ^ z >> 31
+    }
+
+    public inout func below(_ n: Int) -> Int { (self.next() % n.to[UInt64]()).to[Int]() }
+    public inout func byte() -> UInt8 { self.next().toWrapping[UInt8]() }
+}
+
+/// Writes `size` bytes of `value` at `at`, lowest first.
+public func put(_ out: inout MutSpan[UInt8], _ at: Int, _ value: UInt64, _ size: Int) {
+    for i in 0..<size { out[at + i] = (value >> (i * 8)).toWrapping[UInt8]() }
+}

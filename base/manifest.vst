@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// What a slot holds (platform §3.2): file names, sizes and SHA-256 digests.
+//
+// Little-endian: "VXMF", version and arch (16 bits each), size, count, build (64),
+// commit (40 characters), then for each file a name (24), its size (64) and its
+// digest (32); a CRC-32 of all before it ends the manifest.
+module base.manifest
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.bytes
+import base.digest
+import base.handoff
+import std.text
+
+public const FILES_MAX: Int = 16
+public const NAME: Int = 24
+public const SIZE_MAX: Int = HEADER + FILES_MAX * ENTRY + 4
+
+const MAGIC: UInt32 = 0x464D_5856 // "VXMF"
+const HEADER: Int = 64
+const ENTRY: Int = 64
+
+@repr(C) struct Header {
+    let magic: UInt32
+    let version: UInt16
+    let arch: UInt16
+    let size: UInt32
+    let count: UInt32
+    let build: UInt64
+    let commit: [40]UInt8
+}
+
+@repr(C) public struct File {
+    public let name: [NAME]UInt8
+    public let size: UInt64
+    public let sha256: digest.Digest
+
+    public static func describe(_ name: Span[UInt8], _ data: Span[UInt8]) -> File {
+        File(name: bytes.field(name), size: data.count.to[UInt64](), sha256: digest.sha256(data))
+    }
+
+    /// Whether `data` is the file that is described.
+    public func matches(_ data: Span[UInt8]) -> Bool {
+        data.count.to[UInt64]() == self.size && digest.sha256(data) == self.sha256
+    }
+}
+
+comptime { assert(Type.of(Header).size == HEADER && Type.of(File).size == ENTRY, "manifest") }
+
+/// A manifest whose checksum and names have been checked.
+public nonescaping struct Manifest {
+    private let data: Span[UInt8]
+    public let arch: handoff.Arch
+    public let build: UInt64
+    public let count: Int
+
+    public static func open(_ data: Span[UInt8]) -> Manifest? {
+        let h = if let h = data.loadAs[Header](at: 0) { h } else { return nil }
+        if h.magic != MAGIC || h.version != 1 || h.count > 16 { return nil }
+        let count = h.count.to[Int]()
+        let arch = if let a = handoff.Arch.from(raw: h.arch) { a } else { return nil }
+        if data.count != HEADER + count * ENTRY + 4 || h.size.to[Int]() != data.count { return nil }
+        let (body, crc) = data.split(at: data.count - 4)
+        if crc.loadAs[UInt32](at: 0)! != digest.crc32(body) { return nil }
+
+        let m = Manifest(data: data, arch: arch, build: h.build, count: count)
+        for i in 0..<count {
+            let name = m.file(i).name
+            if name[0] == 0 || name[NAME - 1] != 0 { return nil }
+            for j in 0..<i {
+                if text.equal(bytes.untilZero(m.file(j).name.span()), bytes.untilZero(name.span())) { return nil }
+            }
+        }
+        m
+    }
+
+    public func file(_ i: Int) -> File { self.data.loadAs[File](at: HEADER + i * ENTRY)! }
+
+    public func find(_ name: Span[UInt8]) -> File? {
+        for i in 0..<self.count {
+            let f = self.file(i)
+            if text.equal(bytes.untilZero(f.name.span()), name) { return f }
+        }
+        nil
+    }
+}
+
+/// Writes a manifest to the front of `out` and gives its size.
+public func write(
+    _ out: sink MutSpan[UInt8], _ arch: handoff.Arch, build: UInt64, commit: Span[UInt8], _ files: Span[File]
+) -> Int {
+    let size = HEADER + files.count * ENTRY + 4
+    var w = bytes.Writer.over(out)
+    w.u32(MAGIC)
+    w.u16(1)
+    w.u16(arch.rawValue)
+    w.u32(size.to[UInt32]())
+    w.u32(files.count.to[UInt32]())
+    w.u64(build)
+    let text: [40]UInt8 = bytes.field(commit)
+    w.bytes(text.span())
+    for f in files {
+        w.bytes(f.name.span())
+        w.u64(f.size)
+        w.bytes(f.sha256.span())
+    }
+    let crc = digest.crc32(w.written())
+    w.u32(crc)
+    size
+}

@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Physical memory: one record for each page and a buddy allocator over them (M01-3
+// §2.1). A frame is zeroed when it is allocated. A pinned frame is not freed: its
+// release marks it, and the last unpin frees it.
+//
+// A record is made of atomics, so a wrong address can confuse the allocator, which
+// then panics, but not break the rules of memory.
+module kernel.frames
+forbid Mmio, Asm, Extern
+
+import base.abi
+import base.handoff
+import kernel.lock
+import kernel.machine
+import std.mem
+import std.math
+
+public const ORDER_MAX: Int = 10
+const REGIONS: Int = 32
+const CACHE: Int = 64
+const ORPHANED: UInt32 = 1 << 31
+
+const RESERVED: UInt32 = 0 // not ours to give out
+const FREE: UInt32 = 1
+const USED: UInt32 = 2
+const CACHED: UInt32 = 3 // on a core's list
+
+/// Links are indices plus one, so that 0 is none.
+struct Record {
+    let next: Atomic[UInt32]
+    let prev: Atomic[UInt32]
+    /// state, and the order above it from bit 8.
+    let tag: Atomic[UInt32]
+    /// pins:31, orphaned:1.
+    let pins: Atomic[UInt32]
+    /// Made visible to instruction fetch (M01-3 §4.2).
+    let published: Atomic[UInt32]
+}
+
+/// A run of pages and the records of them, which live before it. Indices count
+/// across the regions. Written once, before there is a second core.
+struct Region {
+    let page: Atomic[UInt64] // the first page's number
+    let records: Atomic[UInt64] // the physical address
+    let first: Atomic[UInt32]
+    let count: Atomic[UInt32]
+
+    func size() -> UInt32 { self.count.load(order: .relaxed) }
+    func swap(_ other: Region) {
+        other.page.store(self.page.exchange(other.page.load(order: .relaxed), order: .relaxed), order: .relaxed)
+        other.records.store(self.records.exchange(other.records.load(order: .relaxed), order: .relaxed), order: .relaxed)
+        other.first.store(self.first.exchange(other.first.load(order: .relaxed), order: .relaxed), order: .relaxed)
+        other.count.store(self.count.exchange(other.count.load(order: .relaxed), order: .relaxed), order: .relaxed)
+    }
+}
+
+func zero(_ pa: UInt64, _ bytes: Int) using RawMemory {
+    mem.fill(MutSpan.raw(machine.phys(pa).cast[UInt64](), count: bytes / 8), repeating: 0)
+}
+
+struct Lists { var head: [ORDER_MAX + 1]UInt32 }
+
+/// A core's single frames. Only the core itself touches them.
+struct Cache {
+    let n: Atomic[UInt32]
+    let index: [CACHE]Atomic[UInt32]
+}
+
+comptime func noCache() -> Cache { Cache(n: Atomic(0), index: [Atomic(0); CACHE]) }
+comptime func noRegion() -> Region {
+    Region(page: Atomic(0), records: Atomic(0), first: Atomic(0), count: Atomic(0))
+}
+
+/// The machine's memory. There is one.
+public unique struct Memory {
+    let regions: Atomic[UInt32]
+    let region: [REGIONS]Region
+    let lists: lock.Lock[Lists, lock.LEAF]
+    let free: Atomic[UInt64]
+    let total: Atomic[UInt64]
+    let cache: [abi.CORES_MAX]Cache
+
+    // ---- where things are ----
+
+    func record(_ index: UInt32) -> Span[Record] {
+        for r in 0..<self.regions.load(order: .relaxed).to[Int]() {
+            let first = self.region[r].first.load(order: .relaxed)
+            let count = self.region[r].count.load(order: .relaxed)
+            if index >= first && index - first < count {
+                // Safety: the region's records were set up by `start`, and stay.
+                with RawMemory {
+                    let all = machine.phys(self.region[r].records.load(order: .relaxed)).cast[Record]()
+                    return Span.raw(all.offset(by: (index - first).to[Int]()), count: 1)
+                }
+            }
+        }
+        panic("frames: no such record")
+    }
+
+    func pageOf(_ index: UInt32) -> UInt64 {
+        for r in 0..<self.regions.load(order: .relaxed).to[Int]() {
+            let first = self.region[r].first.load(order: .relaxed)
+            if index >= first && index - first < self.region[r].count.load(order: .relaxed) {
+                return self.region[r].page.load(order: .relaxed) + (index - first).to[UInt64]()
+            }
+        }
+        panic("frames: no such record")
+    }
+
+    func indexOf(_ page: UInt64) -> UInt32? {
+        for r in 0..<self.regions.load(order: .relaxed).to[Int]() {
+            let first = self.region[r].page.load(order: .relaxed)
+            if page >= first && page - first < self.region[r].count.load(order: .relaxed).to[UInt64]() {
+                return self.region[r].first.load(order: .relaxed) + (page - first).to[UInt32]()
+            }
+        }
+        nil
+    }
+
+    func indexAt(_ pa: UInt64) -> UInt32 {
+        let index = if let found = self.indexOf(pa / abi.PAGE64) { found } else { panic("frames: not memory") }
+        index
+    }
+
+    /// The 64-bit words of an allocated frame: a page table, or a node of a tree.
+    public func words(_ pa: UInt64) -> Span[Atomic[UInt64]] {
+        _ = self.indexAt(pa)
+        // Safety: it is a page of ours, and all that is ever seen of it as Vestra
+        // values are atomics.
+        with RawMemory { Span.raw(machine.phys(pa & ~(abi.PAGE64 - 1)).cast[Atomic[UInt64]](), count: 512) }
+    }
+
+    // ---- the lists, under the lock ----
+
+    func push(_ l: inout Lists, _ order: Int, _ index: UInt32) {
+        let f = self.record(index)
+        f[0].tag.store(FREE | order.to[UInt32]() << 8, order: .relaxed)
+        f[0].prev.store(0, order: .relaxed)
+        let next = l.head[order]
+        f[0].next.store(next, order: .relaxed)
+        if next != 0 { self.record(next - 1)[0].prev.store(index + 1, order: .relaxed) }
+        l.head[order] = index + 1
+    }
+
+    func unlink(_ l: inout Lists, _ order: Int, _ index: UInt32) {
+        let f = self.record(index)
+        let next = f[0].next.load(order: .relaxed)
+        let prev = f[0].prev.load(order: .relaxed)
+        if prev != 0 {
+            self.record(prev - 1)[0].next.store(next, order: .relaxed)
+        } else { l.head[order] = next }
+        if next != 0 { self.record(next - 1)[0].prev.store(prev, order: .relaxed) }
+    }
+
+    /// Merges with the buddy while that is free and whole. A buddy in another region
+    /// is none: regions do not touch, for the records are between them.
+    func merge(_ l: inout Lists, _ from: UInt32, _ size: Int) {
+        var index = from
+        var order = size
+        var page = self.pageOf(index)
+        self.record(index)[0].tag.store(RESERVED, order: .relaxed)
+        while order < ORDER_MAX {
+            let other = page ^ (1 << order)
+            let j = if let found = self.indexOf(other) { found } else { break }
+            let b = self.record(j)
+            if b[0].tag.load(order: .relaxed) != FREE | order.to[UInt32]() << 8 { break }
+            self.unlink(&l, order, j)
+            b[0].tag.store(RESERVED, order: .relaxed)
+            if other < page {
+                page = other
+                index = j
+            }
+            order += 1
+        }
+        self.push(&l, order, index)
+    }
+
+    func take(_ l: inout Lists, _ order: Int) -> UInt32? {
+        var have = order
+        while have <= ORDER_MAX && l.head[have] == 0 { have += 1 }
+        if have > ORDER_MAX { return nil }
+        let index = l.head[have] - 1
+        self.unlink(&l, have, index)
+        while have > order {
+            have -= 1
+            self.push(&l, have, index + (1 << have))
+        }
+        index
+    }
+
+    // ---- the interface ----
+
+    /// Takes over the free ranges of the sorted memory map. `false` if there are more
+    /// separate runs than it can track, or none that is usable.
+    public func start(_ ranges: Span[handoff.MemoryRange], _ k: inout lock.Held[0]) -> Bool {
+        var n = 0
+        var first: UInt32 = 0
+        for i in 0..<ranges.count {
+            if ranges[i].kind != handoff.MemoryKind.free { continue }
+            // Address 0 means "none" to those who keep addresses.
+            let from = ((ranges[i].base + abi.PAGE64 - 1) / abi.PAGE64).max(1)
+            let end = (ranges[i].base + ranges[i].size) / abi.PAGE64
+            if end <= from { continue }
+            let pages = end - from
+            let size = Type.of(Record).size.to[UInt64]()
+            let records = (pages * size + abi.PAGE64 - 1) / abi.PAGE64
+            if pages <= records + 1 { continue }
+            if n == REGIONS || pages > (UInt32.max - first - 1).to[UInt64]() { return false }
+            let count = (pages - records).to[UInt32]()
+            // Safety: the map says that this range is free, and we are the first to use
+            // it. Zero is a valid record.
+            with RawMemory { zero(from * abi.PAGE64, (records * abi.PAGE64).to[Int]()) }
+            self.region[n].records.store(from * abi.PAGE64, order: .relaxed)
+            self.region[n].page.store(from + records, order: .relaxed)
+            self.region[n].first.store(first, order: .relaxed)
+            self.region[n].count.store(count, order: .relaxed)
+            first += count
+            n += 1
+            // The largest first: a page is looked up at every step through a table, and is
+            // nearly always there.
+            var at = n - 1
+            while at > 0 && self.region[at].size() > self.region[at - 1].size() {
+                self.region[at].swap(self.region[at - 1])
+                at -= 1
+            }
+        }
+        self.regions.store(n.to[UInt32](), order: .relaxed)
+        for c in 0..<abi.CORES_MAX { self.cache[c].n.store(0, order: .relaxed) }
+        self.total.store(first.to[UInt64](), order: .relaxed)
+        self.free.store(first.to[UInt64](), order: .relaxed)
+        self.lists.hold(&k, { l, _ =>
+            l.head = [0; ORDER_MAX + 1]
+            for r in 0..<n {
+                var page = self.region[r].page.load(order: .relaxed)
+                var left = self.region[r].count.load(order: .relaxed).to[UInt64]()
+                var index = self.region[r].first.load(order: .relaxed)
+                while left != 0 {
+                    var order = ORDER_MAX
+                    while page & ((1 << order) - 1) != 0 || (1 << order) > left { order -= 1 }
+                    self.push(&l, order, index)
+                    page += 1 << order
+                    index += 1 << order
+                    left -= 1 << order
+                }
+            }
+        })
+        first != 0
+    }
+
+    /// The physical address of 2^order zeroed frames.
+    public func alloc[const H: Int](_ order: Int, _ k: inout lock.Held[H]) -> UInt64? where H < lock.LEAF {
+        k.atLeaf({ k => self.allocate(order, &k) })
+    }
+
+    func allocate(_ order: Int, _ k: inout lock.Held[lock.UNDER_LEAF]) -> UInt64? {
+        if order < 0 || order > ORDER_MAX { return nil }
+        let taken: UInt32? = if order == 0 { self.fromCache(&k) } else {
+            self.lists.hold(&k, { l, _ =>
+                let found = self.take(&l, order)
+                if let index = found { self.mark(index, USED, order) }
+                found
+            })
+        }
+        let index = if let found = taken { found } else { return nil }
+        self.mark(index, USED, order)
+        let f = self.record(index)
+        f[0].published.store(0, order: .relaxed)
+        f[0].pins.store(0, order: .relaxed)
+        _ = self.free.fetchSub(1 << order, order: .relaxed)
+        let pa = self.pageOf(index) * abi.PAGE64
+        // Safety: nobody else has these frames.
+        with RawMemory { zero(pa, abi.PAGE << order) }
+        pa
+    }
+
+    func mark(_ index: UInt32, _ state: UInt32, _ order: Int) {
+        self.record(index)[0].tag.store(state | order.to[UInt32]() << 8, order: .relaxed)
+    }
+
+    func fromCache(_ k: inout lock.Held[lock.UNDER_LEAF]) -> UInt32? {
+        let c = machine.core()
+        if self.cache[c].n.load(order: .relaxed) == 0 {
+            self.lists.hold(&k, { l, _ =>
+                for i in 0..<CACHE / 2 {
+                    let index = if let found = self.take(&l, 0) { found } else { break }
+                    self.mark(index, CACHED, 0)
+                    self.cache[c].index[i].store(index, order: .relaxed)
+                    self.cache[c].n.store(i.to[UInt32]() + 1, order: .relaxed)
+                }
+            })
+        }
+        let n = self.cache[c].n.load(order: .relaxed)
+        if n == 0 { return nil }
+        self.cache[c].n.store(n - 1, order: .relaxed)
+        self.cache[c].index[n.to[Int]() - 1].load(order: .relaxed)
+    }
+
+    public func give[const H: Int](back pa: UInt64, _ order: Int, _ k: inout lock.Held[H]) where H < lock.LEAF {
+        k.atLeaf({ k => self.giveBack(pa, order, &k) })
+    }
+
+    func giveBack(_ pa: UInt64, _ order: Int, _ k: inout lock.Held[lock.UNDER_LEAF]) {
+        let index = self.indexAt(pa)
+        let f = self.record(index)
+        if f[0].tag.load(order: .relaxed) != USED | order.to[UInt32]() << 8 { panic("frames: a bad free") }
+        if f[0].pins.load(order: .relaxed) != 0 { panic("frames: a free of a pinned frame") }
+        _ = self.free.fetchAdd(1 << order, order: .relaxed)
+        if order != 0 {
+            self.lists.hold(&k, { l, _ => self.merge(&l, index, order) })
+            return
+        }
+        self.mark(index, CACHED, 0)
+        let c = machine.core()
+        if self.cache[c].n.load(order: .relaxed).to[Int]() == CACHE {
+            self.lists.hold(&k, { l, _ =>
+                for i in CACHE / 2..<CACHE {
+                    self.merge(&l, self.cache[c].index[i].load(order: .relaxed), 0)
+                }
+            })
+            self.cache[c].n.store((CACHE / 2).to[UInt32](), order: .relaxed)
+        }
+        let n = self.cache[c].n.load(order: .relaxed)
+        self.cache[c].index[n.to[Int]()].store(index, order: .relaxed)
+        self.cache[c].n.store(n + 1, order: .relaxed)
+    }
+
+    /// Makes an allocation of 2^order into single frames, freed one by one.
+    public func split(_ pa: UInt64, _ order: Int) {
+        let first = self.indexAt(pa)
+        for i in 0..<(1 << order) { self.mark(first + i.to[UInt32](), USED, 0) }
+    }
+
+    public func pin(_ pa: UInt64) { _ = self.record(self.indexAt(pa))[0].pins.fetchAdd(1, order: .acqRel) }
+
+    public func unpin[const H: Int](_ pa: UInt64, _ k: inout lock.Held[H]) where H < lock.LEAF {
+        let was = self.record(self.indexAt(pa))[0].pins.fetchSub(1, order: .acqRel)
+        if was == ORPHANED | 1 { self.freeOrphan(pa, &k) }
+    }
+
+    /// Its owner is done with a single frame: freed now, or at the last unpin.
+    public func release[const H: Int](_ pa: UInt64, _ k: inout lock.Held[H]) where H < lock.LEAF {
+        let was = self.record(self.indexAt(pa))[0].pins.fetchOr(ORPHANED, order: .acqRel)
+        if was == 0 { self.freeOrphan(pa, &k) }
+    }
+
+    func freeOrphan[const H: Int](_ pa: UInt64, _ k: inout lock.Held[H]) where H < lock.LEAF {
+        self.record(self.indexAt(pa))[0].pins.store(0, order: .relaxed)
+        self.give(back: pa, 0, &k)
+    }
+
+    /// Whether instruction fetch may not yet see what the frame holds.
+    public func needsPublishing(_ pa: UInt64) -> Bool {
+        self.record(self.indexAt(pa))[0].published.load(order: .acquire) == 0
+    }
+    public func setPublished(_ pa: UInt64, _ is_: Bool) {
+        self.record(self.indexAt(pa))[0].published.store(if is_ { 1 } else { 0 }, order: .release)
+    }
+    public func isPinned(_ pa: UInt64) -> Bool { self.record(self.indexAt(pa))[0].pins.load(order: .acquire) != 0 }
+
+    /// The bytes of a frame that programs may be writing at the same time. `fixed`: of a
+    /// range that the kernel owns, which has no records.
+    public func cells(_ pa: UInt64, fixed: Bool) -> Span[Atomic[UInt8]] {
+        if !fixed { _ = self.indexAt(pa) }
+        // Safety: it is a page of ours or of a fixed memory, which was made of memory
+        // that the boot chain handed over; only atomics are ever seen of it.
+        with RawMemory { Span.raw(machine.phys(pa & ~(abi.PAGE64 - 1)).cast[Atomic[UInt8]](), count: abi.PAGE) }
+    }
+
+    public func isUsed(_ pa: UInt64) -> Bool {
+        let index = if let found = self.indexOf(pa / abi.PAGE64) { found } else { return false }
+        self.record(index)[0].tag.load(order: .relaxed) & 0xFF == USED
+    }
+
+    /// Frames that could be allocated now, and frames under management.
+    public func freeCount() -> UInt64 { self.free.load(order: .relaxed) }
+    public func totalCount() -> UInt64 { self.total.load(order: .relaxed) }
+}
+
+public static MEMORY: Memory = Memory(
+    regions: Atomic(0), region: [noRegion(); REGIONS], lists: lock.Lock.of(Lists(head: [0; ORDER_MAX + 1])),
+    free: Atomic(0), total: Atomic(0), cache: [noCache(); abi.CORES_MAX]
+)

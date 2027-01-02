@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Memory objects (M01-3 §2.2): pages in a tree, the list of the mappings of them,
+// anonymous fill. Pagers come with M2.
+module kernel.memory
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.account
+import kernel.field
+import kernel.frames
+import kernel.lock
+import kernel.machine
+import kernel.object
+import kernel.pool
+import kernel.space
+import kernel.tables
+
+typealias Status = abi.Status
+
+public const PAGES_MAX: UInt64 = 1 << 36
+/// Not a flag of the interface: the pages are a range that the kernel owns.
+public const FIXED: UInt32 = 1 << 31
+
+// The tree: four levels of 512, indexed by nine bits of the page number each. An inner
+// slot holds the frame of the node below; a leaf slot the page's frame, with bit 0 set.
+const LEVELS: Int = 4
+const PRESENT: UInt64 = 1
+
+/// What the memory's lock guards.
+public struct State {
+    public var pages: UInt64
+    var tree: UInt64
+    /// Mappings that may write.
+    public var writers: UInt32
+    /// The mappings, by index plus one.
+    public var first: UInt32
+    public var last: UInt32
+    /// One resize at a time.
+    public var resizing: Bool
+    /// Its caller has gone: the reclaim queue finishes it.
+    public var abandoned: Bool
+    /// Counts shrinks. Each mapping says which it has been stripped for.
+    public var shrink: UInt64
+}
+
+comptime func noState() -> State {
+    State(
+        pages: 0, tree: 0, writers: 0, first: 0, last: 0, resizing: false, abandoned: false, shrink: 0
+    )
+}
+
+public struct Body {
+    public let head: object.Header
+    let flags: field.F32
+    let most: field.F64
+    public let state: lock.Lock[State, lock.MEMORY]
+}
+extension Body: pool.Blank {
+    public static func blank() -> Body {
+        Body(
+            head: object.noHeader(), flags: field.F32.of(0), most: field.F64.of(0), state: lock.Lock.of(noState())
+        )
+    }
+}
+public static POOL: pool.Pool[Body] = pool.Pool[Body].of()
+
+func slotOf(_ n: UInt64, _ level: Int) -> Int {
+    let shift = 9 * (LEVELS - 1 - level)
+    (n >> shift & 511).to[Int]()
+}
+
+/// A memory object. The pages are reached with its state locked, which `s` shows.
+public struct Memory {
+    public let index: UInt32
+
+    public static func named(_ n: object.Name) -> Memory {
+        if n.kind != .memory { panic("memory: another kind") }
+        Memory(index: n.index)
+    }
+    public func name() -> object.Name { object.Name(kind: .memory, index: self.index) }
+    public func at() -> Span[Body] { POOL.at(self.index) }
+    public func flags() -> UInt32 { self.at()[0].flags.get() }
+    public func has(_ flag: UInt32) -> Bool { self.flags() & flag != 0 }
+    /// The most pages that it may ever have.
+    public func most() -> UInt64 { self.at()[0].most.get() }
+
+    /// `flags` are `abi.MEM_*`. A resizable memory may start empty and grows to `most`;
+    /// others have `pages` for good. An eager memory is whole only when `fill` says so.
+    public static func create(
+        _ payer: account.Account, pages: UInt64, flags: UInt32, most: UInt64, _ k: inout lock.Held[0]
+    ) throws(Status) -> object.Hold {
+        let resizable = flags & abi.MEM_RESIZABLE != 0
+        let known = abi.MEM_EAGER | abi.MEM_EXEC | abi.MEM_RESIZABLE | abi.MEM_UNCACHED | abi.MEM_CONTIGUOUS
+        let device = flags & (abi.MEM_UNCACHED | abi.MEM_CONTIGUOUS) != 0
+        if flags & ~known != 0 || device && flags & (abi.MEM_EXEC | abi.MEM_RESIZABLE) != 0 { throw .invalid }
+        if resizable {
+            if flags & abi.MEM_EAGER != 0 || pages > most || most == 0 || most > PAGES_MAX { throw .invalid }
+        } else if most != 0 || pages == 0 || pages > PAGES_MAX { throw .invalid }
+        let all = if device { flags | abi.MEM_EAGER } else { flags }
+        let made = try object.create(.memory, payer, &k)
+        let m = Memory.named(made.name)
+        m.begin(pages, all, if resizable { most } else { pages }, &k)
+        if flags & abi.MEM_CONTIGUOUS != 0 { try m.fillContiguous(&k) }
+        made
+    }
+
+    /// A range of memory that the kernel owns, such as the boot image.
+    public static func fixed(
+        _ payer: account.Account, _ pa: UInt64, pages: UInt64, _ k: inout lock.Held[0]
+    ) throws(Status) -> object.Hold {
+        let made = try object.create(.memory, payer, &k)
+        let m = Memory.named(made.name)
+        m.begin(pages, abi.MEM_EAGER | FIXED, pages, &k)
+        try m.at()[0].state.holdOrThrow(&k, { s, k =>
+            for n in 0..<pages {
+                let (node, i) = (try m.leaf(&s, n, make: true, &k))!
+                frames.MEMORY.words(node)[i].store(pa + n * abi.PAGE64 | PRESENT, order: .relaxed)
+            }
+        })
+        made
+    }
+
+    func begin(_ pages: UInt64, _ flags: UInt32, _ most: UInt64, _ k: inout lock.Held[0]) {
+        self.at()[0].flags.set(flags)
+        self.at()[0].most.set(most)
+        self.at()[0].state.hold(&k, { s, _ =>
+            s = noState()
+            s.pages = pages
+        })
+    }
+
+    /// The node that holds page `n`'s slot, and which slot, making nodes if `make`.
+    func leaf(
+        _ s: inout State, _ n: UInt64, make: Bool, _ k: inout lock.Held[lock.MEMORY]
+    ) throws(Status) -> (UInt64, Int)? {
+        if s.tree == 0 {
+            if !make { return nil }
+            s.tree = try self.frame(&k)
+        }
+        var node = s.tree
+        for level in 0..<LEVELS - 1 {
+            let slots = frames.MEMORY.words(node)
+            let i = slotOf(n, level)
+            var below = slots[i].load(order: .relaxed)
+            if below == 0 {
+                if !make { return nil }
+                below = try self.frame(&k)
+                slots[i].store(below, order: .relaxed)
+            }
+            node = below
+        }
+        (node, slotOf(n, LEVELS - 1))
+    }
+
+    func frame(_ k: inout lock.Held[lock.MEMORY]) throws(Status) -> UInt64 {
+        let payer = self.name().payer()
+        try payer.charge(abi.PAGE64, &k)
+        if let pa = frames.MEMORY.alloc(0, &k) { return pa }
+        payer.uncharge(abi.PAGE64, &k)
+        throw .noMemory
+    }
+
+    /// The frame of page `n`, if it is present.
+    public func present(_ s: inout State, _ n: UInt64) -> UInt64? {
+        if s.tree == 0 { return nil }
+        var node = s.tree
+        for level in 0..<LEVELS - 1 {
+            node = frames.MEMORY.words(node)[slotOf(n, level)].load(order: .relaxed)
+            if node == 0 { return nil }
+        }
+        let e = frames.MEMORY.words(node)[slotOf(n, LEVELS - 1)].load(order: .relaxed)
+        if e & PRESENT != 0 { e & ~PRESENT } else { nil }
+    }
+
+    /// The frame of page `n`, allocated and charged if it was absent.
+    public func page(_ s: inout State, _ n: UInt64, _ k: inout lock.Held[lock.MEMORY]) throws(Status) -> UInt64 {
+        let (node, i) = (try self.leaf(&s, n, make: true, &k))!
+        let slots = frames.MEMORY.words(node)
+        let e = slots[i].load(order: .relaxed)
+        if e & PRESENT != 0 { return e & ~PRESENT }
+        let pa = try self.frame(&k)
+        if self.has(abi.MEM_UNCACHED) { machine.flushCache(pa) }
+        slots[i].store(pa | PRESENT, order: .relaxed)
+        pa
+    }
+
+    /// Fills up to `steps` pages from `next` on. `true` when the memory is whole.
+    public func fill(_ next: inout UInt64, steps: Int, _ k: inout lock.Held[0]) throws(Status) -> Bool {
+        try self.at()[0].state.holdOrThrow(&k, { s, k =>
+            for _ in 0..<steps {
+                if next >= s.pages { break }
+                _ = try self.page(&s, next, &k)
+                next += 1
+            }
+            next >= s.pages
+        })
+    }
+
+    /// One physical run, taken at once.
+    func fillContiguous(_ k: inout lock.Held[0]) throws(Status) {
+        try self.at()[0].state.holdOrThrow(&k, { s, k =>
+            let pages = s.pages
+            var order = 0
+            while order <= frames.ORDER_MAX && (1 << order) < pages { order += 1 }
+            if order > frames.ORDER_MAX { throw .noMemory }
+            // The nodes first, so that nothing can fail once the run is taken.
+            var n: UInt64 = 0
+            while n < pages {
+                _ = try self.leaf(&s, n, make: true, &k)
+                n += 512
+            }
+            let payer = self.name().payer()
+            try payer.charge(pages * abi.PAGE64, &k)
+            let run = if let found = frames.MEMORY.alloc(order, &k) { found } else {
+                payer.uncharge(pages * abi.PAGE64, &k)
+                throw .noMemory
+            }
+            frames.MEMORY.split(run, order)
+            for i in 0..<(1 << order) {
+                let page = i.to[UInt64]()
+                let pa = run + page * abi.PAGE64
+                if page >= pages {
+                    frames.MEMORY.give(back: pa, 0, &k)
+                    continue
+                }
+                if self.has(abi.MEM_UNCACHED) { machine.flushCache(pa) }
+                let (node, slot) = (try self.leaf(&s, page, make: false, &k))!
+                frames.MEMORY.words(node)[slot].store(pa | PRESENT, order: .relaxed)
+            }
+        })
+    }
+
+    // ---- giving pages back ----
+
+    /// Releases up to `steps` present pages from page `from` on. `true` when none are
+    /// left there.
+    public func trim(_ s: inout State, from: UInt64, steps: Int, _ k: inout lock.Held[lock.MEMORY]) -> Bool {
+        if s.tree == 0 { return true }
+        var left = steps
+        self.trimNode(s.tree, 0, 0, from, &left, &k)
+    }
+
+    /// Under one node, which covers the pages from `base` on.
+    func trimNode(
+        _ node: UInt64, _ level: Int, _ base: UInt64, _ from: UInt64, _ left: inout Int,
+        _ k: inout lock.Held[lock.MEMORY]
+    ) -> Bool {
+        let slots = frames.MEMORY.words(node)
+        let shift = 9 * (LEVELS - 1 - level)
+        let span: UInt64 = 1 << shift
+        for i in 0..<512 {
+            let e = slots[i].load(order: .relaxed)
+            let first = base + i.to[UInt64]() * span
+            if e == 0 || first + span <= from { continue }
+            if level + 1 < LEVELS {
+                if !self.trimNode(e, level + 1, first, from, &left, &k) { return false }
+            } else {
+                if left == 0 { return false }
+                left -= 1
+                slots[i].store(0, order: .relaxed)
+                self.releasePage(e & ~PRESENT, &k)
+            }
+        }
+        true
+    }
+
+    func releasePage(_ pa: UInt64, _ k: inout lock.Held[lock.MEMORY]) {
+        // Of a fixed range neither the frame nor a charge for it is the memory's.
+        if self.has(FIXED) { return }
+        if self.has(abi.MEM_UNCACHED) { machine.flushCache(pa) }
+        frames.MEMORY.release(pa, &k)
+        self.name().payer().uncharge(abi.PAGE64, &k)
+    }
+
+    /// Nodes go after the pages under them.
+    func freeNodes(_ node: UInt64, _ level: Int, _ k: inout lock.Held[lock.MEMORY]) {
+        if level + 1 < LEVELS {
+            let slots = frames.MEMORY.words(node)
+            for i in 0..<512 {
+                let e = slots[i].load(order: .relaxed)
+                if e != 0 { self.freeNodes(e, level + 1, &k) }
+            }
+        }
+        frames.MEMORY.give(back: node, 0, &k)
+        self.name().payer().uncharge(abi.PAGE64, &k)
+    }
+
+    /// One step of its job.
+    public func step(_ k: inout lock.Held[0]) -> object.Step {
+        if self.name().isDead() { return self.destroy(&k) }
+        if !space.stepResize(self, &k) { return .again }
+        self.name().drop() // the abandoned resize's ref
+        return .parked
+    }
+
+    /// The destructor. No mapping is left: each holds a ref.
+    func destroy(_ k: inout lock.Held[0]) -> object.Step {
+        self.at()[0].state.hold(&k, { s, k =>
+            if !self.trim(&s, from: 0, steps: 64, &k) { return .again }
+            if s.tree != 0 { self.freeNodes(s.tree, 0, &k) }
+            s.tree = 0
+            object.Step.destroyed
+        })
+    }
+}

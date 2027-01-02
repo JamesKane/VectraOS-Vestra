@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Words that several cores share, as something that a protocol is written over.
+// In the system they are atomics and need nothing (`Env = ()`). In the tests they
+// are a model checker's, each operation is a point at which another thread may run,
+// and so `Env = (Suspend)`. The code between is the same code.
+module base.atomics
+
+public protocol Word {
+        using Env
+
+    func loadRelaxed() using Env -> UInt64
+    func loadAcquire() using Env -> UInt64
+    /// Sequentially consistent, as the other two that are called strong.
+    func loadStrong() using Env -> UInt64
+    func storeRelaxed(_ value: UInt64) using Env
+    func storeRelease(_ value: UInt64) using Env
+    func storeStrong(_ value: UInt64) using Env
+    /// Stores `next` if the value is `seen`. Gives whether it did, and what it found.
+    func replaceRelaxed(_ seen: UInt64, _ next: UInt64) using Env -> (Bool, UInt64)
+    func replaceAcqRel(_ seen: UInt64, _ next: UInt64) using Env -> (Bool, UInt64)
+    func replaceStrong(_ seen: UInt64, _ next: UInt64) using Env -> (Bool, UInt64)
+    func exchangeAcqRel(_ value: UInt64) using Env -> UInt64
+    /// Adds and wraps; gives the old value.
+    func addRelaxed(_ value: UInt64) using Env -> UInt64
+    func addAcqRel(_ value: UInt64) using Env -> UInt64
+}
+
+extension Atomic[UInt64]: Word {
+        using Env = ()
+    @nopanic public func loadRelaxed() -> UInt64 { self.load(order: .relaxed) }
+    @nopanic public func loadAcquire() -> UInt64 { self.load(order: .acquire) }
+    @nopanic public func storeRelaxed(_ value: UInt64) { self.store(value, order: .relaxed) }
+    @nopanic public func storeRelease(_ value: UInt64) { self.store(value, order: .release) }
+    @nopanic public func loadStrong() -> UInt64 { self.load(order: .seqCst) }
+    @nopanic public func storeStrong(_ value: UInt64) { self.store(value, order: .seqCst) }
+    @nopanic public func replaceRelaxed(_ seen: UInt64, _ next: UInt64) -> (Bool, UInt64) {
+        self.compareExchange(expected: seen, desired: next, success: .relaxed)
+    }
+    @nopanic public func replaceAcqRel(_ seen: UInt64, _ next: UInt64) -> (Bool, UInt64) {
+        self.compareExchange(expected: seen, desired: next, success: .acqRel, failure: .relaxed)
+    }
+    @nopanic public func replaceStrong(_ seen: UInt64, _ next: UInt64) -> (Bool, UInt64) {
+        self.compareExchange(expected: seen, desired: next)
+    }
+    @nopanic public func exchangeAcqRel(_ value: UInt64) -> UInt64 { self.exchange(value, order: .acqRel) }
+    @nopanic public func addRelaxed(_ value: UInt64) -> UInt64 { self.fetchAdd(value, order: .relaxed) }
+    @nopanic public func addAcqRel(_ value: UInt64) -> UInt64 { self.fetchAdd(value, order: .acqRel) }
+}
+
+/// Memory shared with a peer that is not trusted, as 64-bit words: `at` is the
+/// offset in bytes, a multiple of 8. There is no view of it, since a `Span` promises
+/// that nobody writes what it shows.
+public protocol SharedMemory: Discardable {
+        using Env
+
+    func size() -> Int
+    func loadRelaxed(at: Int) using Env -> UInt64
+    func loadAcquire(at: Int) using Env -> UInt64
+    func storeRelaxed(_ value: UInt64, at: Int) using Env
+    func storeRelease(_ value: UInt64, at: Int) using Env
+    func fenceAcquire() using Env
+    func fenceRelease() using Env
+    func fence() using Env
+}
+
+/// Memory that is mapped here.
+public struct Mapped {
+    private let base: Ptr[Atomic[UInt64]]
+    private let bytes: Int
+
+    /// The caller promises that `bytes` from `address`, which is a multiple of 8,
+    /// stay mapped and are reached by nothing but 64-bit atomics while this is used.
+    public static func at(_ address: UInt, bytes: Int) using RawMemory -> Mapped {
+        // Safety: the caller's promise.
+        Mapped(base: Ptr[Atomic[UInt64]].fromAddress(address), bytes: bytes)
+    }
+
+    private func word(_ at: Int) -> Span[Atomic[UInt64]] {
+        if !(at >= 0 && at % 8 == 0 && at < self.bytes) { panic("shared memory: a bad offset") }
+        // Safety: inside the mapped range, aligned, and only reached atomically.
+        with RawMemory { Span.raw(self.base.offset(by: at / 8), count: 1) }
+    }
+}
+
+extension Mapped: SharedMemory {
+        using Env = ()
+    public func size() -> Int { self.bytes }
+    public func loadRelaxed(at: Int) -> UInt64 { self.word(at)[0].load(order: .relaxed) }
+    public func loadAcquire(at: Int) -> UInt64 { self.word(at)[0].load(order: .acquire) }
+    public func storeRelaxed(_ value: UInt64, at: Int) { self.word(at)[0].store(value, order: .relaxed) }
+    public func storeRelease(_ value: UInt64, at: Int) { self.word(at)[0].store(value, order: .release) }
+    public func fenceAcquire() { atomicFence(.acquire) }
+    public func fenceRelease() { atomicFence(.release) }
+    public func fence() { atomicFence(.seqCst) }
+}

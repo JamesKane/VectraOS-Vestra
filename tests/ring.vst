@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: BSD-2-Clause
+module tests.ring
+
+import base.atomics
+import base.ring
+import tests.checker
+import tests.harness
+
+public func all(_ r: inout harness.Runner) {
+    r.run("ring.shape", { => shapes() })
+    r.run("ring.slots", { => slots() })
+    r.run("ring.overwrite", { => overwrite() })
+    r.run("ring.stream", { => stream() })
+    r.run("ring.model", { => models() })
+}
+
+const RECORDS: ring.Shape = ring.Shape(kind: .slots, slotSize: 16, slotCount: 4, format: 7)
+
+func memoryOf(_ words: inout MutSpan[UInt64], bytes: Int) -> atomics.Mapped {
+    for inout w in words { w = 0 }
+    // Safety: the tests reach these words only through the ring, and `peek`.
+    with RawMemory { atomics.Mapped.at(words.baseAddress, bytes: bytes) }
+}
+
+func shapes() {
+    harness.check(RECORDS.isValid(), "valid")
+    harness.check(!ring.Shape(kind: .slots, slotSize: 12, slotCount: 4, format: 7).isValid(), "slot size")
+    harness.check(!ring.Shape(kind: .slots, slotSize: 16, slotCount: 3, format: 7).isValid(), "slot count")
+    harness.check(!ring.Shape(kind: .stream, slotSize: 8, slotCount: 4, format: 7).isValid(), "no room in a slot")
+    var words: [56]UInt64 = [0; 56]
+    var w = words.mutSpan()
+    let m = memoryOf(&w, bytes: 448)
+    harness.check(ring.Producer[atomics.Mapped].attach(m, RECORDS) == nil, "no header")
+    RECORDS.create(m)
+    harness.check(ring.Producer[atomics.Mapped].attach(m, RECORDS) != nil, "attached")
+    let other = ring.Shape(kind: .slots, slotSize: 16, slotCount: 4, format: 8)
+    harness.check(ring.Producer[atomics.Mapped].attach(m, other) == nil, "another format")
+    // Safety: as in `memoryOf`.
+    let short = with RawMemory { atomics.Mapped.at(w.baseAddress, bytes: 440) }
+    harness.check(ring.Producer[atomics.Mapped].attach(short, RECORDS) == nil, "too short")
+}
+
+func slots() {
+    var words: [56]UInt64 = [0; 56]
+    var w = words.mutSpan()
+    let m = memoryOf(&w, bytes: 448)
+    RECORDS.create(m)
+    var p = ring.Producer[atomics.Mapped].attach(m, RECORDS)!
+    var c = ring.Consumer[atomics.Mapped].attach(m, RECORDS)!
+    harness.check(!c.hasItem(), "empty")
+    for round in 0..<3 {
+        for i in 0..<4 {
+            harness.check(p.hasRoom(), "room")
+            p.set(0, (i + 10 * round).to[UInt64]())
+            harness.check(!p.publish(), "nobody waits")
+        }
+        harness.check(!p.hasRoom(), "full")
+        for i in 0..<4 {
+            harness.check(c.hasItem() && c.get(0) == (i + 10 * round).to[UInt64](), "in order")
+            _ = c.release()
+        }
+        harness.check(!c.hasItem(), "empty again")
+    }
+    harness.check(c.waitBegin(), "the consumer may sleep")
+    harness.check(!p.waitBegin(), "the producer may not")
+    harness.check(p.hasRoom() && p.publish(), "the consumer is woken")
+    c.waitEnd()
+    harness.check(!c.waitBegin(), "there is work")
+
+    // A cursor that claims more than the ring holds breaks it for good.
+    m.storeRelaxed(1000, at: 0)
+    harness.check(!c.hasItem() && c.isBroken(), "broken")
+    m.storeRelaxed(0, at: 0)
+    harness.check(!c.hasItem(), "and stays so")
+}
+
+func overwrite() {
+    let shape = ring.Shape(kind: .overwrite, slotSize: 24, slotCount: 4, format: 0)
+    var words: [60]UInt64 = [0; 60]
+    var w = words.mutSpan()
+    let m = memoryOf(&w, bytes: 480)
+    shape.create(m)
+    var writer = ring.Writer[atomics.Mapped].attach(m, shape)!
+    var reader = ring.Reader[atomics.Mapped].attach(m, shape)!
+    var got: [2]UInt64 = [0; 2]
+    var out = got.mutSpan()
+    harness.check(!reader.read(into: &out), "nothing yet")
+    for i in 0..<10 {
+        let v = i.to[UInt64]()
+        writer.write([v, ~v].span())
+    }
+    for i in 6..<10 {
+        let v = i.to[UInt64]()
+        harness.check(reader.read(into: &out) && out[0] == v && out[1] == ~v, "the last four")
+    }
+    harness.check(!reader.read(into: &out) && reader.dropped == 6, "the rest is counted")
+    var late = ring.Reader[atomics.Mapped].attach(m, shape)!
+    harness.check(late.read(into: &out) && out[0] == 6, "a new reader starts at the oldest")
+    let short: [1]UInt64 = [5]
+    writer.write(short.span())
+    harness.check(reader.read(into: &out) && out[0] == 5 && out[1] == 0, "a short record is filled with zeroes")
+}
+
+func stream() {
+    let shape = ring.Shape(kind: .stream, slotSize: 16, slotCount: 4, format: 0)
+    var words: [56]UInt64 = [0; 56]
+    var w = words.mutSpan()
+    let m = memoryOf(&w, bytes: 448)
+    shape.create(m)
+    var p = ring.StreamWriter[atomics.Mapped].attach(m, shape)!
+    var c = ring.StreamReader[atomics.Mapped].attach(m, shape)!
+    let text = b"the quick brown fox jumps over the lazy dog"
+    var sent = 0
+    var received = 0
+    var closed = false
+    var ended = false
+    var rounds = 0
+    while !ended && rounds < 100 {
+        rounds += 1
+        sent += p.write(text.span().slice(from: sent, to: text.count)!).bytes
+        if sent == text.count && !closed { closed = p.finish() != nil }
+        // Read in small pieces, across slots.
+        var piece: [5]UInt8 = [0; 5]
+        var out = piece.mutSpan()
+        let moved = c.read(into: &out)
+        for i in 0..<moved.bytes { harness.check(out[i] == text[received + i], "the same bytes") }
+        received += moved.bytes
+        ended = moved.end
+    }
+    harness.check(ended && received == text.count, "all of it")
+
+    // Empty slots for ever: each call still returns.
+    for _ in 0..<4 {
+        p.ring.set(0, 0)
+        _ = p.ring.publish()
+    }
+    var piece: [4]UInt8 = [0; 4]
+    var out = piece.mutSpan()
+    harness.check(c.read(into: &out).bytes == 0 && !c.ring.isBroken(), "empty slots")
+    p.ring.set(0, 100)
+    _ = p.ring.publish()
+    harness.check(c.read(into: &out).bytes == 0 && c.ring.isBroken(), "a length that is too large")
+}
+
+// The ring's ordering, explored: no wake is lost, and a reader never keeps a torn
+// record. The mutation shows that the checker can fail.
+
+const SMALL: ring.Shape = ring.Shape(kind: .slots, slotSize: 8, slotCount: 2, format: 0)
+const SLEPT: Int = 100
+const WOKEN: Int = 101
+
+struct Wake { let fenceless: Bool }
+
+/// Sets the words that `create` would: it may suspend, and `setup` may not.
+func header(_ shape: ring.Shape) {
+    checker.Cell.at(32).set(0x474E_5256 | 1 << 32 | shape.kind.rawValue.to[UInt64]() << 48)
+    checker.Cell.at(33).set(shape.slotSize.to[UInt64]() | shape.slotCount.to[UInt64]() << 32)
+}
+
+extension Wake: checker.Model {
+    func threads() -> Int { 2 }
+    func buffers() -> Bool { true }
+    func preemptions() -> Int { 3 }
+    func setup() { header(SMALL) }
+    func thread(_ i: Int) using Suspend {
+        let m = checker.Memory.make(bytes: SMALL.bytes(), fenceless: self.fenceless)
+        if i == 0 {
+            var p = ring.Producer[checker.Memory].attach(m, SMALL)!
+            if p.hasRoom() && p.publish() { checker.Cell.at(WOKEN).set(1) }
+        } else {
+            var c = ring.Consumer[checker.Memory].attach(m, SMALL)!
+            if !c.hasItem() && c.waitBegin() { checker.Cell.at(SLEPT).set(1) }
+        }
+    }
+    /// Asleep with something in the ring and nobody to wake it: lost.
+    func done() {
+        checker.require(checker.Cell.at(SLEPT).get() == 0 || checker.Cell.at(WOKEN).get() == 1, "a wake is lost")
+    }
+}
+
+const OVER: ring.Shape = ring.Shape(kind: .overwrite, slotSize: 24, slotCount: 1, format: 0)
+
+struct Torn {}
+
+extension Torn: checker.Model {
+    func threads() -> Int { 2 }
+    func buffers() -> Bool { false }
+    func preemptions() -> Int { 4 }
+    func setup() {
+        header(OVER)
+        checker.Cell.at(0).set(1) // one record: sequence 0, then 1 and 1
+        checker.Cell.at(49).set(1)
+        checker.Cell.at(50).set(1)
+    }
+    func thread(_ i: Int) using Suspend {
+        let m = checker.Memory.make(bytes: OVER.bytes(), fenceless: false)
+        if i == 0 {
+            var w = ring.Writer[checker.Memory].attach(m, OVER)!
+            let record: [2]UInt64 = [2, 2]
+            w.write(record.span())
+        } else {
+            var r = ring.Reader[checker.Memory].attach(m, OVER)!
+            var got: [2]UInt64 = [0; 2]
+            var out = got.mutSpan()
+            if r.read(into: &out) { checker.require(out[0] == out[1], "a torn record") }
+        }
+    }
+    func done() {}
+}
+
+func models() {
+    let good = checker.explore(Wake(fenceless: false))
+    harness.check(good.failure == nil && good.executions > 10, good.failure ?? "explored")
+    harness.check(checker.explore(Wake(fenceless: true)).failure != nil, "a missing fence is caught")
+    let torn = checker.explore(Torn())
+    harness.check(torn.failure == nil && torn.executions > 10, torn.failure ?? "explored")
+}

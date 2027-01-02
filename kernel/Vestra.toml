@@ -1,0 +1,53 @@
+# The kernel (M1). `kernel.machine` is one of three: arm64, amd64, or the host's
+# model of a machine, on which the tests run the portable core.
+[package]
+name = "kernel"
+targets = ["aarch64-freestanding", "x86_64-freestanding", "aarch64-macos"]
+
+[modules]
+"kernel.machine" = ["host/machine.vst", "arm64/machine.vst", "amd64/machine.vst"]
+"kernel.lock" = ["lock.vst"]
+"kernel.protocols" = ["protocols.vst"]
+"kernel.frames" = ["frames.vst"]
+"kernel.pool" = ["pool.vst"]
+"kernel.account" = ["account.vst"]
+"kernel.field" = ["field.vst"]
+"kernel.object" = ["object.vst"]
+"kernel.memory" = ["memory.vst"]
+"kernel.tables" = ["tables.vst"]
+"kernel.asid" = ["asid.vst"]
+"kernel.space" = ["space.vst"]
+"kernel.handle" = ["handle.vst"]
+"kernel.domain" = ["domain.vst"]
+"kernel.context" = ["context.vst"]
+"kernel.thread" = ["thread.vst"]
+"kernel.sched" = ["sched.vst"]
+"kernel.trace" = ["trace.vst"]
+"kernel.log" = ["log.vst"]
+"kernel.random" = ["random.vst"]
+"kernel.record" = ["record.vst"]
+"kernel.calls" = ["calls.vst"]
+# What only the image has.
+"kernel.entry" = ["arm64/entry.vst", "amd64/entry.vst"]
+"kernel.console" = ["console.vst"]
+"kernel.facts" = ["facts.vst"]
+"kernel.stacks" = ["stacks.vst"]
+"kernel.kmap" = ["kmap.vst"]
+"kernel.panic" = ["panic.vst"]
+"kernel.userboot" = ["userboot.vst"]
+"kernel.main" = ["main.vst"]
+
+[dependencies]
+std = { toolchain = true }
+base = { path = "../base" }
+
+[build]
+nofp = true
+
+[[image]]
+name = "kernel"
+kind = "program"
+entry = "_start"
+pie = true
+linker-script = "image.ld"
+targets = ["aarch64-freestanding", "x86_64-freestanding"]

@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Fields of records that are found by index (see `kernel.pool`). Who may use one, and
+// under which lock, is the record's affair; here it is only certain that a mistake
+// reads an old value and not half of one.
+module kernel.field
+forbid RawMemory, Mmio, Asm, Extern
+
+public struct F32 {
+    private let a: Atomic[UInt32]
+    @nopanic public comptime static func of(_ v: UInt32) -> F32 { F32(a: Atomic(v)) }
+    @nopanic public func get() -> UInt32 { self.a.load(order: .relaxed) }
+    @nopanic public func set(_ v: UInt32) { self.a.store(v, order: .relaxed) }
+    /// Both give the old value.
+    @nopanic public func add(_ v: UInt32) -> UInt32 { self.a.fetchAdd(v, order: .acqRel) }
+    @nopanic public func sub(_ v: UInt32) -> UInt32 { self.a.fetchSub(v, order: .acqRel) }
+}
+
+public struct F64 {
+    private let a: Atomic[UInt64]
+    @nopanic public comptime static func of(_ v: UInt64) -> F64 { F64(a: Atomic(v)) }
+    @nopanic public func get() -> UInt64 { self.a.load(order: .relaxed) }
+    @nopanic public func set(_ v: UInt64) { self.a.store(v, order: .relaxed) }
+    @nopanic public func add(_ v: UInt64) -> UInt64 { self.a.fetchAdd(v, order: .acqRel) }
+}
+
+public struct Flag {
+    private let a: Atomic[Bool]
+    @nopanic public comptime static func of(_ v: Bool) -> Flag { Flag(a: Atomic(v)) }
+    @nopanic public func get() -> Bool { self.a.load(order: .relaxed) }
+    @nopanic public func set(_ v: Bool) { self.a.store(v, order: .relaxed) }
+}

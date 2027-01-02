@@ -1,0 +1,706 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// A domain's address space: mapping records in an ordered tree, and the page table that
+// follows them (M01-3 §2.3, §4). Each leaf entry's access is within its record's, and a
+// writable entry is never executable.
+module kernel.space
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.account
+import kernel.asid
+import kernel.domain
+import kernel.field
+import kernel.frames
+import kernel.lock
+import kernel.machine
+import kernel.memory
+import kernel.object
+import kernel.pool
+import kernel.tables
+
+typealias Status = abi.Status
+typealias F32 = field.F32
+typealias F64 = field.F64
+typealias K0 = lock.Held[0]
+typealias KSpace = lock.Held[lock.DOMAIN]
+typealias KMemory = lock.Held[lock.MEMORY]
+
+/// How many pages one step of a long operation handles.
+public const STEP: Int = 64
+/// How many absent pages a step may pass.
+const STEP_PAGES: UInt64 = 2048
+
+/// A mapping. It is a node of its space's tree (a treap by start), under the space's
+/// lock, and of its memory's list, under the memory's. What both use needs both to be
+/// changed. Links are indices plus one.
+public struct Record {
+    let left: F32
+    let right: F32
+    let priority: F32
+    let next: F32
+    let prev: F32
+    let start: F64
+    let pages: F64
+    let offset: F64 // in pages
+    let access: F32
+    let ceiling: F32
+    let memory: F32 // held
+    let owner: F32 // the domain
+    /// The shrink of the memory that its entries have been stripped for, and how far
+    /// the next has come.
+    let shrink: F64
+    let stripped: F64
+}
+extension Record: pool.Blank {
+    public static func blank() -> Record {
+        Record(
+            left: F32.of(0), right: F32.of(0), priority: F32.of(0), next: F32.of(0), prev: F32.of(0),
+            start: F64.of(0), pages: F64.of(0), offset: F64.of(0), access: F32.of(0), ceiling: F32.of(0),
+            memory: F32.of(0), owner: F32.of(0), shrink: F64.of(0), stripped: F64.of(0)
+        )
+    }
+}
+public static RECORDS: pool.Pool[Record] = pool.Pool[Record].of()
+static PRIORITIES: F32 = F32.of(0x9E37_79B9)
+
+func at(_ link: UInt32) -> Span[Record] { RECORDS.at(link - 1) }
+func endOf(_ link: UInt32) -> UInt64 {
+    let r = at(link)
+    r[0].start.get() + r[0].pages.get() * abi.PAGE64
+}
+func memoryOf(_ link: UInt32) -> memory.Memory { memory.Memory(index: at(link)[0].memory.get()) }
+
+// ---- the tree ----
+
+/// The records that start below `where`, and the rest.
+func split(_ t: UInt32, _ where_: UInt64) -> (UInt32, UInt32) {
+    if t == 0 { return (0, 0) }
+    let r = at(t)
+    if r[0].start.get() < where_ {
+        let (low, high) = split(r[0].right.get(), where_)
+        r[0].right.set(low)
+        (t, high)
+    } else {
+        let (low, high) = split(r[0].left.get(), where_)
+        r[0].left.set(high)
+        (low, t)
+    }
+}
+
+func join(_ low: UInt32, _ high: UInt32) -> UInt32 {
+    if low == 0 { return high }
+    if high == 0 { return low }
+    if at(low)[0].priority.get() > at(high)[0].priority.get() {
+        at(low)[0].right.set(join(at(low)[0].right.get(), high))
+        low
+    } else {
+        at(high)[0].left.set(join(low, at(high)[0].left.get()))
+        high
+    }
+}
+
+/// What the space's lock guards, besides the records.
+public struct State {
+    var root: UInt32
+    var count: UInt32
+    /// Being reaped: nothing is added (M01-2 §4.2).
+    var closed: Bool
+    var tables: tables.Tables?
+
+    inout func insert(_ r: UInt32) {
+        at(r)[0].left.set(0)
+        at(r)[0].right.set(0)
+        let (low, high) = split(self.root, at(r)[0].start.get())
+        self.root = join(join(low, r), high)
+        self.count += 1
+    }
+
+    inout func takeOut(_ r: UInt32) {
+        let start = at(r)[0].start.get()
+        let (low, rest) = split(self.root, start)
+        let (_, high) = split(rest, start + 1)
+        self.root = join(low, high)
+        self.count -= 1
+    }
+
+    /// The first record that ends above `va`, or 0.
+    func from(_ va: UInt64) -> UInt32 {
+        var best: UInt32 = 0
+        var t = self.root
+        while t != 0 {
+            if endOf(t) > va {
+                best = t
+                t = at(t)[0].left.get()
+            } else { t = at(t)[0].right.get() }
+        }
+        best
+    }
+
+    /// The record that holds `va`, or 0.
+    func holding(_ va: UInt64) -> UInt32 {
+        let r = self.from(va)
+        if r != 0 && at(r)[0].start.get() <= va { r } else { 0 }
+    }
+
+    func lowestFree(_ bytes: UInt64) -> UInt64? {
+        var va = abi.USER_LOW
+        while true {
+            let r = self.from(va)
+            if r == 0 { return if abi.USER_HIGH - va >= bytes { va } else { nil } }
+            let start = at(r)[0].start.get()
+            if start >= va && start - va >= bytes { return va }
+            va = endOf(r)
+        }
+    }
+}
+comptime func noState() -> State { State(root: 0, count: 0, closed: true, tables: nil) }
+
+/// Part of the domain's record.
+public struct Body {
+    let state: lock.Lock[State, lock.DOMAIN]
+    public let tag: asid.Tag
+}
+public comptime func noBody() -> Body { Body(state: lock.Lock.of(noState()), tag: asid.noTag()) }
+
+public enum Outcome {
+    /// Run the instruction again.
+    case mended
+    case failed(abi.Fault)
+}
+
+/// How far a call over a range has come: what is left of it.
+public struct Range {
+    public var va: UInt64
+    public var pages: UInt64
+}
+
+func inWindow(_ r: Range) -> Bool {
+    if r.va % abi.PAGE64 != 0 || r.pages == 0 || r.va < abi.USER_LOW || r.va >= abi.USER_HIGH { return false }
+    r.pages <= (abi.USER_HIGH - r.va) / abi.PAGE64
+}
+
+func isAccess(_ access: UInt32) -> Bool {
+    access & abi.READ != 0 && access < 8 && access & (abi.WRITE | abi.EXEC) != abi.WRITE | abi.EXEC
+}
+
+// ---- the memory's list, under its lock ----
+
+/// A new record has no entries past the memory's end, so it counts as stripped. Those
+/// that are not yet stripped come first in the list.
+func linkLast(_ s: inout memory.State, _ r: UInt32) {
+    at(r)[0].next.set(0)
+    at(r)[0].prev.set(s.last)
+    if s.last != 0 { at(s.last)[0].next.set(r) } else { s.first = r }
+    s.last = r
+}
+
+func linkAfter(_ s: inout memory.State, _ before: UInt32, _ r: UInt32) {
+    let next = at(before)[0].next.get()
+    if next == 0 {
+        linkLast(&s, r)
+        return
+    }
+    at(r)[0].prev.set(before)
+    at(r)[0].next.set(next)
+    at(before)[0].next.set(r)
+    at(next)[0].prev.set(r)
+}
+
+func unlink(_ s: inout memory.State, _ r: UInt32) {
+    let next = at(r)[0].next.get()
+    let prev = at(r)[0].prev.get()
+    if prev != 0 { at(prev)[0].next.set(next) } else { s.first = next }
+    if next != 0 { at(next)[0].prev.set(prev) } else { s.last = prev }
+}
+
+func countWriter(_ s: inout memory.State, _ access: UInt32, _ added: Bool) {
+    if access & abi.WRITE == 0 { return }
+    if added { s.writers += 1 } else { s.writers -= 1 }
+}
+
+// ---- code ----
+
+/// A frame that is about to be executed is made visible to instruction fetch. That is
+/// remembered only while nothing can write the frame (M01-3 §4.2).
+func publish(_ s: inout memory.State, _ pa: UInt64) {
+    let keep = s.writers == 0 && !frames.MEMORY.isPinned(pa)
+    if keep && !frames.MEMORY.needsPublishing(pa) { return }
+    machine.publishCode(pa)
+    frames.MEMORY.setPublished(pa, keep)
+}
+
+/// The frame may now be written: it has to be published again before it runs. A fixed
+/// range has no frame records, and is never executed.
+func written(_ m: memory.Memory, _ pa: UInt64) {
+    if !m.has(memory.FIXED) { frames.MEMORY.setPublished(pa, false) }
+}
+
+/// The address space of a domain.
+public struct Space {
+    public let owner: domain.Domain
+
+    func body() -> Span[Body] { Span.of(self.owner.at()[0].space) }
+    public func tag() -> Span[asid.Tag] { Span.of(self.body()[0].tag) }
+
+    public func start(_ k: inout K0) throws(Status) {
+        let payer = self.owner.account()
+        let made = try k.atLeafOrThrow({ k => try tables.Tables.make(payer, &k) })
+        self.tag()[0].reset(made.root)
+        self.body()[0].state.hold(&k, { s, _ =>
+            s = noState()
+            s.closed = false
+            s.tables = made
+        })
+    }
+
+    /// Maps a page that belongs to the kernel, outside the user window, so that no call
+    /// can name it.
+    public func mapSupport(_ va: UInt64, _ pa: UInt64, _ k: inout K0) throws(Status) {
+        try self.body()[0].state.holdOrThrow(&k, { s, k =>
+            try k.atLeafOrThrow({ k => try s.tables!.map(va, pa, abi.READ, .normal, &k) })
+        })
+    }
+
+    /// How many mappings it has.
+    public func count(_ k: inout K0) -> UInt32 { self.body()[0].state.hold(&k, { s, _ => s.count }) }
+
+    // ---- records ----
+
+    func newRecord[const H: Int](_ k: inout lock.Held[H]) throws(Status) -> UInt32 where H < lock.LEAF {
+        let payer = self.owner.account()
+        try payer.charge(pool.Pool[Record].bytes(), &k)
+        if let index = RECORDS.take(&k) { return index + 1 }
+        payer.uncharge(pool.Pool[Record].bytes(), &k)
+        throw .noMemory
+    }
+
+    func freeRecord[const H: Int](_ r: UInt32, _ k: inout lock.Held[H]) where H < lock.LEAF {
+        RECORDS.give(back: r - 1, &k)
+        self.owner.account().uncharge(pool.Pool[Record].bytes(), &k)
+    }
+
+    /// `r` becomes what is below `where_`, and `tail` the rest. The tail holds the memory
+    /// too.
+    func splitRecord(_ s: inout State, _ r: UInt32, _ where_: UInt64, _ tail: UInt32, _ k: inout KSpace) {
+        let a = at(r)
+        let b = at(tail)
+        let first = (where_ - a[0].start.get()) / abi.PAGE64
+        b[0].start.set(where_)
+        b[0].offset.set(a[0].offset.get() + first)
+        b[0].priority.set(PRIORITIES.add(0x61C8_8647))
+        b[0].access.set(a[0].access.get())
+        b[0].ceiling.set(a[0].ceiling.get())
+        b[0].memory.set(a[0].memory.get())
+        b[0].owner.set(a[0].owner.get())
+        let m = memoryOf(r)
+        // The record's own hold shows that it has not ended.
+        let ref = m.name().hold()!
+        _ = ref.keep()
+        m.at()[0].state.hold(&k, { ms, _ =>
+            b[0].pages.set(a[0].pages.get() - first)
+            a[0].pages.set(first)
+            b[0].shrink.set(a[0].shrink.get())
+            b[0].stripped.set(a[0].stripped.get())
+            linkAfter(&ms, r, tail)
+            countWriter(&ms, a[0].access.get(), true)
+        })
+        s.insert(tail)
+    }
+
+    /// Splits, so that records begin and end at the edges. All or nothing.
+    func splitAtEdges(_ s: inout State, _ va: UInt64, _ end: UInt64, _ k: inout KSpace) throws(Status) {
+        let a = s.holding(va)
+        let b = s.holding(end - 1)
+        let first = a != 0 && at(a)[0].start.get() < va
+        let last = b != 0 && endOf(b) > end
+        let more: UInt32 = (if first { 1 } else { 0 }) + (if last { 1 } else { 0 })
+        if s.count + more > abi.MAPPINGS_MAX { throw .limit }
+        let low: UInt32 = if first { try self.newRecord(&k) } else { 0 }
+        if last {
+            let high = do { try self.newRecord(&k) } catch let why {
+                if first { self.freeRecord(low, &k) }
+                throw why
+            }
+            self.splitRecord(&s, b, end, high, &k)
+        }
+        if first { self.splitRecord(&s, a, va, low, &k) }
+    }
+
+    /// Writes the leaf for a page of the record's memory.
+    func enter(
+        _ s: inout State, _ ms: inout memory.State, _ r: UInt32, _ va: UInt64, _ pa: UInt64, _ k: inout KMemory
+    ) throws(Status) {
+        let access = at(r)[0].access.get()
+        let m = memoryOf(r)
+        if access & abi.EXEC != 0 { publish(&ms, pa) } else if access & abi.WRITE != 0 { written(m, pa) }
+        let type: machine.MemoryType = if m.has(abi.MEM_UNCACHED) { .uncached } else { .normal }
+        let t = s.tables!
+        try k.atLeafOrThrow({ k => try t.map(va, pa, access, type, &k) })
+    }
+
+    // ---- operations ----
+
+    /// Maps `pages` of a memory from page `offset` on, at `hint` or, if that is 0, in the
+    /// lowest free range. The caller has checked the access against its handle.
+    public func map(
+        _ m: memory.Memory, offset: UInt64, pages: UInt64, hint: UInt64, access: UInt32, ceiling: UInt32,
+        _ k: inout K0
+    ) throws(Status) -> UInt64 {
+        let most = m.most()
+        if !isAccess(access) || pages == 0 || offset > most || pages > most - offset { throw .invalid }
+        if pages > (abi.USER_HIGH - abi.USER_LOW) / abi.PAGE64 { throw .invalid }
+        if hint != 0 && !inWindow(Range(va: hint, pages: pages)) { throw .invalid }
+        let exec = access & abi.EXEC != 0
+        if exec && !m.has(abi.MEM_EXEC) { throw .noRights }
+
+        let start = try self.body()[0].state.holdOrThrow(&k, { s, k =>
+            if s.closed { throw .revoked }
+            if s.count >= abi.MAPPINGS_MAX { throw .limit }
+            let va = if hint != 0 { hint } else {
+                if let free = s.lowestFree(pages * abi.PAGE64) { free } else { throw .limit }
+            }
+            let next = s.from(va)
+            if next != 0 && at(next)[0].start.get() < va + pages * abi.PAGE64 { throw .invalid }
+            let r = try self.newRecord(&k)
+            if let ref = m.name().hold() { _ = ref.keep() } else {
+                self.freeRecord(r, &k)
+                throw .revoked
+            }
+            let rec = at(r)
+            rec[0].priority.set(PRIORITIES.add(0x61C8_8647))
+            rec[0].access.set(access)
+            rec[0].ceiling.set(ceiling)
+            rec[0].start.set(va)
+            rec[0].pages.set(pages)
+            rec[0].offset.set(offset)
+            rec[0].memory.set(m.index)
+            rec[0].owner.set(self.owner.index)
+            s.insert(r)
+            m.at()[0].state.hold(&k, { ms, k =>
+                rec[0].shrink.set(ms.shrink)
+                rec[0].stripped.set(0)
+                linkLast(&ms, r)
+                countWriter(&ms, access, true)
+                if !m.has(abi.MEM_EAGER) { return }
+                // Present pages need no fault: up to a step of them. If one fails, a
+                // later fault fills it or says why not.
+                for i in 0..<pages.min(STEP.to[UInt64]()) {
+                    if offset + i >= ms.pages { return }
+                    if let pa = m.present(&ms, offset + i) {
+                        do { try self.enter(&s, &ms, r, va + i * abi.PAGE64, pa, &k) } catch { return }
+                    }
+                }
+            })
+            va
+        })
+        if exec { machine.syncCores(self.tag()) }
+        start
+    }
+
+    /// Removes the entries of a step of present pages of [va, end). Gives where it
+    /// stopped.
+    func strip(_ s: inout State, _ from: UInt64, _ end: UInt64) -> UInt64 {
+        let t = s.tables!
+        let most = end.min(from + STEP_PAGES * abi.PAGE64)
+        var va = from
+        var done = 0
+        while va < most && done < STEP {
+            if t.walk(va) != nil {
+                t.unmap(va)
+                done += 1
+            }
+            va += abi.PAGE64
+        }
+        if done != 0 { machine.flushTlb(self.tag(), from, (va - from) / abi.PAGE64) }
+        va
+    }
+
+    /// Strips a step of a record's entries, and removes the part that is done: entries
+    /// first, the flush, and only then the record and its hold. Gives where it stopped.
+    func removeStep(_ s: inout State, _ r: UInt32, _ k: inout KSpace) -> UInt64 {
+        let rec = at(r)
+        let start = rec[0].start.get()
+        let end = endOf(r)
+        let stop = self.strip(&s, start, end)
+        let m = memoryOf(r)
+        s.takeOut(r)
+        if stop == end {
+            m.at()[0].state.hold(&k, { ms, _ =>
+                unlink(&ms, r)
+                countWriter(&ms, rec[0].access.get(), false)
+            })
+            self.freeRecord(r, &k)
+            m.name().drop()
+        } else {
+            let n = (stop - start) / abi.PAGE64
+            m.at()[0].state.hold(&k, { _, _ =>
+                rec[0].start.set(stop)
+                rec[0].pages.set(rec[0].pages.get() - n)
+                rec[0].offset.set(rec[0].offset.get() + n)
+            })
+            s.insert(r)
+        }
+        stop
+    }
+
+    /// One step: gives what is left, with no pages when it is done.
+    public func unmap(_ range: Range, _ k: inout K0) throws(Status) -> Range {
+        if !inWindow(range) { throw .invalid }
+        let end = range.va + range.pages * abi.PAGE64
+        try self.body()[0].state.holdOrThrow(&k, { s, k =>
+            if s.closed { throw .revoked }
+            let first = s.from(range.va)
+            if first == 0 || at(first)[0].start.get() >= end { return Range(va: end, pages: 0) }
+            try self.splitAtEdges(&s, range.va, end, &k)
+            let stop = self.removeStep(&s, s.from(range.va), &k)
+            rest(&s, stop, end)
+        })
+    }
+
+    public func protect(_ range: Range, access: UInt32, _ k: inout K0) throws(Status) -> Range {
+        if !inWindow(range) || !isAccess(access) { throw .invalid }
+        let end = range.va + range.pages * abi.PAGE64
+        let exec = access & abi.EXEC != 0
+        let left = try self.body()[0].state.holdOrThrow(&k, { s, k =>
+            if s.closed { throw .revoked }
+            let first = s.from(range.va)
+            if first == 0 || at(first)[0].start.get() >= end { return Range(va: end, pages: 0) }
+            // Nothing changes if any mapping in the range does not allow it.
+            var check = first
+            while check != 0 && at(check)[0].start.get() < end {
+                if access & ~at(check)[0].ceiling.get() != 0 { throw .noRights }
+                if exec && !memoryOf(check).has(abi.MEM_EXEC) { throw .noRights }
+                check = s.from(endOf(check))
+            }
+            try self.splitAtEdges(&s, range.va, end, &k)
+            let r = s.from(range.va)
+            let start = at(r)[0].start.get()
+            if at(r)[0].pages.get() > STEP.to[UInt64]() {
+                if s.count >= abi.MAPPINGS_MAX { throw .limit }
+                let tail = try self.newRecord(&k)
+                self.splitRecord(&s, r, start + STEP.to[UInt64]() * abi.PAGE64, tail, &k)
+            }
+            let pages = at(r)[0].pages.get()
+            self.change(&s, r, start, pages, access, &k)
+            rest(&s, start + pages * abi.PAGE64, end)
+        })
+        if exec && left.pages == 0 { machine.syncCores(self.tag()) }
+        left
+    }
+
+    func change(
+        _ s: inout State, _ r: UInt32, _ start: UInt64, _ pages: UInt64, _ access: UInt32, _ k: inout KSpace
+    ) {
+        let t = s.tables!
+        // Entries lose write before anything is published or becomes executable.
+        for i in 0..<pages { t.protect(start + i * abi.PAGE64, abi.READ) }
+        machine.flushTlb(self.tag(), start, pages)
+        memoryOf(r).at()[0].state.hold(&k, { ms, k =>
+            countWriter(&ms, at(r)[0].access.get(), false)
+            at(r)[0].access.set(access)
+            countWriter(&ms, access, true)
+            for i in 0..<pages {
+                let va = start + i * abi.PAGE64
+                if let (pa, _) = t.walk(va) {
+                    do { try self.enter(&s, &ms, r, va, pa, &k) } catch { panic("space: a present leaf needs no table") }
+                }
+            }
+        })
+        machine.flushTlb(self.tag(), start, pages)
+    }
+
+    /// The running thread touched `va` and wanted `access`, one of `abi.READ`, `WRITE` and
+    /// `EXEC`.
+    public func fault(_ va: UInt64, _ access: UInt32, _ k: inout K0) -> Outcome {
+        if va < abi.USER_LOW || va >= abi.USER_HIGH { return .failed(.unmapped) }
+        let page = va & ~(abi.PAGE64 - 1)
+        self.body()[0].state.hold(&k, { s, k =>
+            let r = s.holding(va)
+            if r == 0 { return .failed(.unmapped) }
+            if access & ~at(r)[0].access.get() != 0 { return .failed(.permission) }
+            if let (_, have) = s.tables!.walk(page) {
+                if access & ~have == 0 {
+                    // Another core got there, or what this one holds is stale.
+                    machine.flushTlb(self.tag(), page, 1)
+                    return .mended
+                }
+            }
+            let m = memoryOf(r)
+            let n = at(r)[0].offset.get() + (page - at(r)[0].start.get()) / abi.PAGE64
+            m.at()[0].state.hold(&k, { ms, k =>
+                if n >= ms.pages { return .failed(.bus) }
+                do {
+                    let pa = try m.page(&ms, n, &k)
+                    try self.enter(&s, &ms, r, page, pa, &k)
+                    return .mended
+                } catch { return .failed(.noMemory) }
+            })
+        })
+    }
+
+    // ---- the kernel's copies ----
+    //
+    // They take only what the program itself could reach, and never use its addresses.
+
+    func chunk(
+        _ va: UInt64, _ n: Int, _ access: UInt32, _ k: inout K0,
+        _ body: nonescaping (Span[Atomic[UInt8]]) -> Unit
+    ) throws(Status) {
+        try self.body()[0].state.holdOrThrow(&k, { s, k =>
+            let r = s.holding(va)
+            if r == 0 || access & ~at(r)[0].access.get() != 0 { throw .invalid }
+            let m = memoryOf(r)
+            // Uncached, contiguous and window mappings are no call buffers.
+            if m.has(abi.MEM_UNCACHED | abi.MEM_CONTIGUOUS) { throw .invalid }
+            let page = at(r)[0].offset.get() + (va - at(r)[0].start.get()) / abi.PAGE64
+            try m.at()[0].state.holdOrThrow(&k, { ms, k =>
+                if page >= ms.pages { throw .invalid }
+                let pa = try m.page(&ms, page, &k)
+                let cells = frames.MEMORY.cells(pa, fixed: m.has(memory.FIXED))
+                let first = (va % abi.PAGE64).to[Int]()
+                body(cells.slice(from: first, to: first + n)!)
+                if access == abi.WRITE { written(m, pa) }
+            })
+        })
+    }
+
+    func isRange(_ va: UInt64, _ n: Int) -> Bool {
+        va >= abi.USER_LOW && va <= abi.USER_HIGH && n.to[UInt64]() <= abi.USER_HIGH - va
+    }
+
+    public func copyIn(_ to: sink MutSpan[UInt8], from va: UInt64, _ k: inout K0) throws(Status) {
+        if !self.isRange(va, to.count) { throw .invalid }
+        var done = 0
+        while done < to.count {
+            let from = va + done.to[UInt64]()
+            let n = (abi.PAGE - (from % abi.PAGE64).to[Int]()).min(to.count - done)
+            try self.chunk(from, n, abi.READ, &k, { cells =>
+                for i in 0..<n { to[done + i] = cells[i].load(order: .relaxed) }
+            })
+            done += n
+        }
+    }
+
+    public func copyOut(_ va: UInt64, _ from: Span[UInt8], _ k: inout K0) throws(Status) {
+        if !self.isRange(va, from.count) { throw .invalid }
+        var done = 0
+        while done < from.count {
+            let to = va + done.to[UInt64]()
+            let n = (abi.PAGE - (to % abi.PAGE64).to[Int]()).min(from.count - done)
+            try self.chunk(to, n, abi.WRITE, &k, { cells =>
+                for i in 0..<n { cells[i].store(from[done + i], order: .relaxed) }
+            })
+            done += n
+        }
+    }
+
+    // ---- the end ----
+
+    /// Closes the space and removes a step of mappings. `true` when it is empty.
+    public func close(_ k: inout K0) -> Bool {
+        self.body()[0].state.hold(&k, { s, k =>
+            s.closed = true
+            if s.root != 0 { _ = self.removeStep(&s, s.from(0), &k) }
+            s.root == 0
+        })
+    }
+
+    /// Once no core runs it, or if the domain was never made.
+    public func destroy(_ k: inout K0) {
+        let gone = self.body()[0].state.hold(&k, { s, _ =>
+            let t = s.tables
+            s = noState()
+            t
+        })
+        if let t = gone {
+            machine.retireSpace(self.tag())
+            k.atLeaf({ k => t.destroy(&k) })
+        }
+    }
+}
+
+/// What is left of [.., end) after a step that came to `stop`.
+func rest(_ s: inout State, _ stop: UInt64, _ end: UInt64) -> Range {
+    let r = s.from(stop)
+    if r == 0 || at(r)[0].start.get() >= end { return Range(va: end, pages: 0) }
+    let next = at(r)[0].start.get().max(stop)
+    Range(va: next, pages: (end - next) / abi.PAGE64)
+}
+
+// ---- changing a memory's size ----
+
+/// Sets the size, and gives the old one. The size comes first: from here on no new entry
+/// or copy reaches the tail. Nothing if a shrink that was abandoned is still being
+/// finished: a grow never shows old contents.
+public func startResize(_ m: memory.Memory, pages: UInt64, _ k: inout K0) throws(Status) -> UInt64? {
+    if !m.has(abi.MEM_RESIZABLE) || pages > m.most() { throw .invalid }
+    try m.at()[0].state.holdOrThrow(&k, { s, _ =>
+        if s.resizing { if s.abandoned { return nil } else { throw .busy } }
+        s.resizing = true
+        let old = s.pages
+        if pages < old { s.shrink += 1 }
+        s.pages = pages
+        old
+    })
+}
+
+enum Next { case done; case more; case strip(UInt32, domain.Domain) }
+
+/// One step of the resize. `true` when no mapping or frame is left past the size.
+public func stepResize(_ m: memory.Memory, _ k: inout K0) -> Bool {
+    let next: Next = m.at()[0].state.hold(&k, { s, k =>
+        let r = s.first
+        if r != 0 && at(r)[0].shrink.get() != s.shrink {
+            // The record keeps its domain from being reaped, so it may be pinned.
+            let d = domain.Domain(index: at(r)[0].owner.get())
+            _ = d.name().pinAlive().keep()
+            return .strip(r, d)
+        }
+        if !m.trim(&s, from: s.pages, steps: STEP, &k) { return .more }
+        s.resizing = false
+        s.abandoned = false
+        return .done
+    })
+    match next {
+        case .done: true
+        case .more: false
+        case .strip(let r, let d): {
+            stripRecord(m, r, Space(owner: d), &k)
+            d.name().unpin()
+            false
+        }
+    }
+}
+
+/// Strips a step of one record's entries past the memory's size. Stripped records go to
+/// the end of the list.
+func stripRecord(_ m: memory.Memory, _ r: UInt32, _ space: Space, _ k: inout K0) {
+    space.body()[0].state.hold(&k, { s, k =>
+        m.at()[0].state.hold(&k, { ms, _ =>
+            // Still the first, and still this space's?
+            if ms.first != r || at(r)[0].owner.get() != space.owner.index { return }
+            if at(r)[0].shrink.get() == ms.shrink || s.tables == nil { return }
+            let offset = at(r)[0].offset.get()
+            let keep = if ms.pages > offset { (ms.pages - offset).min(at(r)[0].pages.get()) } else { 0 }
+            let end = endOf(r)
+            let from = (at(r)[0].start.get() + keep * abi.PAGE64).max(at(r)[0].stripped.get())
+            let stop = if from < end { space.strip(&s, from, end) } else { end }
+            if stop < end {
+                at(r)[0].stripped.set(stop)
+                return
+            }
+            at(r)[0].stripped.set(0)
+            at(r)[0].shrink.set(ms.shrink)
+            unlink(&ms, r)
+            linkLast(&ms, r)
+        })
+    })
+}
+
+/// The caller of a resize has gone: this core's reclaim queue does what is left, and
+/// another resize waits for it.
+public func abandonResize(_ m: memory.Memory, _ k: inout K0) {
+    m.at()[0].state.hold(&k, { s, _ => s.abandoned = true })
+    let ref = m.name().hold()!
+    ref.keep().queue(.reclaim)
+}

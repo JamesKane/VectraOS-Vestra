@@ -1,0 +1,619 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// arm64 at EL1: system registers, PL011, GICv3, the virtual timer, translation tables
+// and PSCI.
+@when(cfg.arch == .aarch64 && cfg.os == .freestanding)
+module kernel.machine
+
+import base.abi
+import base.handoff
+import kernel.asid
+import kernel.console
+import kernel.field
+import kernel.lock
+
+typealias F32 = field.F32
+typealias F64 = field.F64
+
+// ---- instructions ----
+
+@nopanic @inline(.always) public func get[const R: StrConst]() -> UInt64 {
+    var v: UInt64
+    // Safety: reading the system registers used here changes nothing.
+    with Asm { asm(const: [r: R], out: [v: &v]) { "mrs {v}, {r}" } }
+    v
+}
+/// Without a barrier.
+@nopanic @inline(.always) public func set[const R: StrConst](_ v: UInt64) {
+    // Safety: each caller says why its value is right.
+    with Asm { asm(const: [r: R], in: [v: v]) { "msr {r}, {v}" } }
+}
+@nopanic @inline(.always) public func isb() {
+    // Safety: barriers change nothing.
+    with Asm { asm { "isb" } }
+}
+
+@nopanic func read32(_ address: UInt64) -> UInt32 {
+    // Safety: each caller gives a device register that `kmap` has mapped.
+    with RawMemory, Mmio { volatileLoad(Ptr[UInt32].fromAddress(address.to[UInt]())) }
+}
+@nopanic func write32(_ address: UInt64, _ v: UInt32) {
+    // Safety: as above.
+    with RawMemory, Mmio { volatileStore(MutPtr[UInt32].fromAddress(address.to[UInt]()), v) }
+}
+
+// ---- cores ----
+
+/// What a core has to itself. The entry code finds it through TPIDR_EL1.
+/// Its size, a power of two, makes `core` a shift.
+@repr(C) @repr(align(64)) public struct Cpu {
+    /// The address of the running thread's registers.
+    public let regs: F64
+    /// The top of the stack that entries from user mode start on.
+    public let stack: F64
+    /// The top of the one for exceptions in the kernel.
+    public let fatal: F64
+    let affinity: F64 // MPIDR's
+    let redistributor: F64
+    /// Full flushes asked of this core, and answered.
+    let requested: Atomic[UInt64]
+    let done: Atomic[UInt64]
+}
+comptime { assert(Type.of(Cpu).size == 64, "`core` counts on it") }
+comptime func noCpu() -> Cpu {
+    Cpu(
+        regs: F64.of(0), stack: F64.of(0), fatal: F64.of(0), affinity: F64.of(0),
+        redistributor: F64.of(0), requested: Atomic(0), done: Atomic(0)
+    )
+}
+public static CPUS: [abi.CORES_MAX]Cpu = [noCpu(); abi.CORES_MAX]
+static RUNNING: F32 = F32.of(1)
+static STOPPING: Atomic[Bool] = Atomic(false)
+
+@nopanic @inline(.always) public func core() -> Int {
+    ((get["tpidr_el1"]() &- addr(CPUS).address.to[UInt64]()) / 64).toWrapping[Int]()
+}
+
+/// Gives this core its number and its own data: the first thing it does.
+public func startCpu(_ index: Int, fatal: UInt64) {
+    let c = Span.of(CPUS[index])
+    c[0].fatal.set(fatal)
+    c[0].affinity.set(get["mpidr_el1"]() & 0xFF_00FF_FFFF)
+    set["tpidr_el1"](addr(CPUS[index]).address.to[UInt64]())
+    isb()
+}
+public func setRunning(_ n: Int) { RUNNING.set(n.to[UInt32]()) }
+public func setAffinity(_ core: Int, _ mpidr: UInt64) { CPUS[core].affinity.set(mpidr) }
+
+/// Where the image runs, and where it is.
+static REGION: F64 = F64.of(0)
+static COUNTER_HZ: F64 = F64.of(1)
+
+public const KERNEL_BASE: UInt64 = handoff.KERNEL_BASE_ARM64
+public const DIRECT_BASE: UInt64 = 0xFFFF_FF80_0000_0000
+
+/// The physical address of something in the image.
+@nopanic public func physicalOf(_ address: UInt) -> UInt64 {
+    address.to[UInt64]() &- KERNEL_BASE &+ REGION.get()
+}
+public func phys(_ pa: UInt64) using RawMemory -> MutPtr[UInt8] {
+    MutPtr[UInt8].fromAddress((DIRECT_BASE + pa).to[UInt]())
+}
+
+// ---- console and power ----
+
+static UART: F64 = F64.of(0)
+static PSCI: F32 = F32.of(0) // 1 smc, 2 hvc
+
+public func startConsole(_ info: Span[handoff.BootInfo]) {
+    REGION.set(info[0].kernelRegion)
+    COUNTER_HZ.set(info[0].counterHz.max(1))
+    if info[0].hasPsci != 0 { PSCI.set(if info[0].psciHvc != 0 { 2 } else { 1 }) }
+    if info[0].console.kind == .pl011 { UART.set(DIRECT_BASE + info[0].console.base) }
+}
+
+@nopanic public func send(_ text: Span[UInt8]) {
+    let uart = UART.get()
+    if uart == 0 { return }
+    for b in text {
+        while read32(uart &+ 0x18) & 0x20 != 0 {} // the transmit FIFO is full
+        write32(uart, b.to[UInt32]())
+    }
+}
+
+@nopanic public func psci(_ function: UInt64, _ a: UInt64, _ b: UInt64, _ c: UInt64) -> UInt64 {
+    var out = function
+    // Safety: the firmware keeps to the SMC convention, in which x4 and up survive but
+    // for x17 and the ones named here.
+    with Asm {
+        if PSCI.get() == 2 {
+            asm(inout: ["x0": &out], in: ["x1": a, "x2": b, "x3": c], clobbers: [
+                "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+            ]) { "hvc #0" }
+        } else {
+            asm(inout: ["x0": &out], in: ["x1": a, "x2": b, "x3": c], clobbers: [
+                "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+            ]) { "smc #0" }
+        }
+    }
+    out
+}
+public func canStartCores() -> Bool { PSCI.get() != 0 }
+
+@nopanic public func halt() -> Never {
+    // Safety: interrupts are masked, so this core does nothing more.
+    with Asm { asm(options: [noreturn]) { "2: wfi\nb 2b" } }
+}
+@nopanic public func off() -> Never {
+    if PSCI.get() != 0 { _ = psci(0x8400_0008, 0, 0, 0) }
+    halt()
+}
+@nopanic public func reset() -> Never {
+    if PSCI.get() != 0 { _ = psci(0x8400_0009, 0, 0, 0) }
+    halt()
+}
+
+/// A core that has been told to stop does so here.
+@nopanic public func parkIfStopped() { if STOPPING.load(order: .acquire) { halt() } }
+/// Every other core stops, those in the kernel at their next wait. For a panic.
+public func stopOthers() {
+    STOPPING.store(true, order: .seqCst)
+    for i in 0..<RUNNING.get().to[Int]() { if i != core() { interrupt(i, SGI_STOP) } }
+}
+
+/// Words of the processor's own random source, if it has one.
+public func randomWord() -> UInt64? {
+    if get["id_aa64isar0_el1"]() >> 60 == 0 { return nil }
+    for _ in 0..<16 {
+        var v: UInt64
+        var ok: UInt64
+        // Safety: reads RNDR, which the core has; the flags say whether it is random.
+        with Asm { asm(out: [v: &v, ok: &ok]) { "mrs {v}, s3_3_c2_c4_0\ncset {ok}, ne" } }
+        if ok != 0 { return v }
+    }
+    nil
+}
+
+public func stackPointer() -> UInt64 {
+    var v: UInt64
+    // Safety: reads a register.
+    with Asm { asm(out: [v: &v]) { "mov {v}, sp" } }
+    v
+}
+/// Is the instruction before this one a call? The address is in the image's code.
+public func isAfterCall(_ a: UInt64) -> Bool {
+    if a % 4 != 0 { return false }
+    // Safety: the code is mapped readable, and `a` is past its first byte.
+    let i = with RawMemory { Ptr[UInt32].fromAddress((a - 4).to[UInt]()).load() }
+    i >> 26 == 0b100101 || i & 0xFFFF_FC1F == 0xD63F_0000 // BL, BLR
+}
+
+// ---- caches ----
+
+func dataLine() -> UInt64 { 4 << (get["ctr_el0"]() >> 16 & 15) }
+
+/// To memory, so that it is there after a reset, or for one who reads without the MMU.
+public func clean(_ address: UInt, _ bytes: Int) {
+    let line = dataLine()
+    var at = address.to[UInt64]() & ~(line - 1)
+    while at < address.to[UInt64]() + bytes.to[UInt64]() {
+        // Safety: cleaning a line changes no contents.
+        with Asm { asm(in: [a: at]) { "dc civac, {a}" } }
+        at += line
+    }
+    // Safety: a barrier.
+    with Asm { asm { "dsb sy" } }
+}
+/// Cleans and invalidates a frame that is mapped uncached.
+public func flushCache(_ pa: UInt64) { clean((DIRECT_BASE + pa).to[UInt](), abi.PAGE) }
+
+/// Makes instruction fetch see the bytes of a frame.
+public func publishCode(_ pa: UInt64) {
+    let line = dataLine()
+    var at: UInt64 = 0
+    while at < abi.PAGE64 {
+        // Safety: cleaning a line changes no contents.
+        with Asm { asm(in: [a: DIRECT_BASE + pa + at]) { "dc cvau, {a}" } }
+        at += line
+    }
+    // Safety: the whole instruction cache, as it may be indexed by virtual address.
+    with Asm { asm { "dsb ish\nic ialluis\ndsb ish\nisb" } }
+}
+
+// ---- time ----
+
+public const COUNTER_KIND: UInt64 = 1
+const SECOND: UInt64 = 1_000_000_000
+
+public func ticks() -> UInt64 {
+    isb()
+    get["cntvct_el0"]()
+}
+/// Nanoseconds on the counter's clock.
+public func now() -> UInt64 {
+    let c = ticks()
+    let hz = COUNTER_HZ.get()
+    c / hz * SECOND + c % hz * SECOND / hz
+}
+/// Interrupts this core at `ns`; never for the highest value.
+public func setTimer(_ ns: UInt64) {
+    if ns == UInt64.max { set["cntv_ctl_el0"](0) } else {
+        let hz = COUNTER_HZ.get()
+        set["cntv_cval_el0"](ns / SECOND * hz + ns % SECOND * hz / SECOND + 1)
+        set["cntv_ctl_el0"](1)
+    }
+    isb()
+}
+@nopanic public func stopTimer() { set["cntv_ctl_el0"](0) }
+
+// ---- the interrupt controller ----
+
+public const TIMER: UInt64 = 27
+const SGI_KICK: UInt64 = 1
+public const SGI_FLUSH: UInt64 = 2
+public const SGI_STOP: UInt64 = 3
+const STRIDE: UInt64 = 0x20000
+const SGI_FRAME: UInt64 = 0x10000
+
+// The SBSA generic watchdog: its control frame. Writing the offset restarts it, which
+// also serves where the refresh frame does not (CIX Sky1).
+static WATCHDOG: F64 = F64.of(0)
+static WATCHDOG_TICKS: F32 = F32.of(0)
+
+/// The devices that the kernel needs mapped: an address and a size, or 0 for none.
+public func devices(_ info: Span[handoff.BootInfo]) -> [4]handoff.Extent {
+    let i = info[0].watchdogControl
+    if i != 0 {
+        WATCHDOG.set(DIRECT_BASE + i)
+        WATCHDOG_TICKS.set((info[0].counterHz * 15).min(UInt32.max.to[UInt64]()).to[UInt32]())
+    }
+    let uart = info[0].console.kind == .pl011
+    [
+        handoff.Extent(address: info[0].gicd, size: 0x10000),
+        handoff.Extent(address: info[0].gicr, size: info[0].gicrLength),
+        handoff.Extent(address: i, size: if i != 0 { abi.PAGE64 } else { 0 }),
+        handoff.Extent(address: info[0].console.base & ~(abi.PAGE64 - 1), size: if uart { abi.PAGE64 } else { 0 }),
+    ]
+}
+public func hasWatchdog() -> Bool { WATCHDOG.get() != 0 }
+public func refreshWatchdog() {
+    if hasWatchdog() { write32(WATCHDOG.get() + 8, WATCHDOG_TICKS.get()) }
+}
+
+/// Finds this core's redistributor and enables the timer's interrupt and ours.
+public func startInterrupts(_ info: Span[handoff.BootInfo]) {
+    let c = Span.of(CPUS[core()])
+    let gicd = DIRECT_BASE + info[0].gicd
+    // Affinity routing, and group 1.
+    if core() == 0 { write32(gicd, read32(gicd) | 1 << 4 | 1 << 1) }
+    let a = c[0].affinity.get()
+    let want = a & 0xFF_FFFF | a >> 8 & 0xFF00_0000
+    var at: UInt64 = 0
+    var mine: UInt64 = 0
+    while mine == 0 && at + STRIDE <= info[0].gicrLength {
+        let r = DIRECT_BASE + info[0].gicr + at
+        if read32(r + 12).to[UInt64]() == want { mine = r }
+        if read32(r + 8) & 1 << 4 != 0 { break } // the last
+        at += STRIDE
+    }
+    if mine == 0 { panic("machine: no redistributor for this core") }
+    c[0].redistributor.set(mine)
+    write32(mine + 0x14, read32(mine + 0x14) & ~2) // awake
+    while read32(mine + 0x14) & 4 != 0 {}
+    let sgi = mine + SGI_FRAME
+    let ours: UInt32 = 1 << 27 | 1 << 1 | 1 << 2 | 1 << 3
+    write32(sgi + 0x80, read32(sgi + 0x80) | ours)
+    for i in [0, 24] { write32(sgi + 0x400 + i.to[UInt64](), 0x8080_8080) } // priorities
+    write32(sgi + 0x100, ours)
+
+    set["icc_sre_el1"](get["icc_sre_el1"]() | 1)
+    isb()
+    set["icc_pmr_el1"](0xFF)
+    set["icc_igrpen1_el1"](1)
+    isb()
+}
+
+func interrupt(_ core: Int, _ sgi: UInt64) {
+    let a = CPUS[core].affinity.get()
+    let one: UInt64 = 1
+    let target = one << (a & 15) | (a >> 4 & 15) << 44
+    let cluster = (a >> 8 & 0xFF) << 16 | (a >> 16 & 0xFF) << 32 | (a >> 32 & 0xFF) << 48
+    // Safety: what was written before is seen by the one interrupted.
+    with Asm { asm { "dsb ishst" } }
+    set["icc_sgi1r_el1"](sgi << 24 | target | cluster)
+    isb()
+}
+public func kick(_ other: Int) {
+    if other < RUNNING.get().to[Int]() && other != core() { interrupt(other, SGI_KICK) }
+}
+
+/// The pending interrupt, or `nil`.
+public func acknowledge() -> UInt64? {
+    let id = get["icc_iar1_el1"]() & 0xFF_FFFF
+    if id >= 1020 { nil } else { id }
+}
+public func endInterrupt(_ id: UInt64) { set["icc_eoir1_el1"](id) }
+
+// ---- translations ----
+
+/// The root for a core that runs no program.
+@repr(align(4096)) struct Table { let entry: [512]Atomic[UInt64] }
+static EMPTY: Table = Table(entry: [Atomic(0); 512])
+@nopanic func emptyRoot() -> UInt64 { physicalOf(addr(EMPTY).address) }
+
+/// Answers the flushes asked of this core. Its root is the empty one until it enters a
+/// thread again.
+@nopanic public func serve() {
+    _ = CPUS.span().withElement(at: core(), { c =>
+        let r = c.requested.load(order: .seqCst)
+        if r == c.done.load(order: .relaxed) { return }
+        leaveSpace()
+        // Safety: every translation of this core is made anew.
+        with Asm { asm { "tlbi vmalle1\ndsb nsh\nisb" } }
+        c.done.store(r, order: .seqCst)
+    })
+}
+
+/// One turn of a wait.
+@nopanic public func spin() {
+    parkIfStopped()
+    serve()
+    // Safety: a hint.
+    with Asm { asm { "yield" } }
+}
+
+/// Every core drops all its translations, and loads its root anew before it runs user
+/// code again. Returns when all have.
+public func flushAllCores() {
+    let n = RUNNING.get().to[Int]()
+    var want: [abi.CORES_MAX]UInt32 = [0; abi.CORES_MAX] // the low half is enough to compare
+    for i in 0..<n {
+        want[i] = (CPUS[i].requested.fetchAdd(1, order: .seqCst) &+ 1).toWrapping[UInt32]()
+        if i != core() { interrupt(i, SGI_FLUSH) }
+    }
+    serve()
+    for i in 0..<n {
+        // Not there yet if the difference is below zero.
+        while (CPUS[i].done.load(order: .seqCst).toWrapping[UInt32]() &- want[i]) >> 31 != 0 { spin() }
+    }
+}
+
+@nopanic public func leaveSpace() {
+    set["ttbr0_el1"](emptyRoot())
+    isb()
+}
+public func enterSpace[const H: Int](_ tag: Span[asid.Tag], _ k: inout lock.Held[H]) where H < lock.LEAF {
+    let id = tag[0].get(&k).to[UInt64]()
+    set["ttbr0_el1"](tag[0].root.get() | id << 48)
+    isb()
+}
+/// Is its root the one that this core has loaded?
+public func isEntered(_ tag: Span[asid.Tag]) -> Bool {
+    get["ttbr0_el1"]() & 0xFFFF_FFFF_F000 == tag[0].root.get()
+}
+
+/// Returns when no core can use an old translation of these pages.
+public func flushTlb(_ tag: Span[asid.Tag], _ va: UInt64, _ pages: UInt64) {
+    barrier()
+    // The last id, of an old generation too: a core may still use it until it has
+    // answered the flush that began the new one.
+    let id = tag[0].last().to[UInt64]()
+    if id == 0 { return }
+    if pages > 512 { forget(id) } else {
+        for i in 0..<pages {
+            // Safety: translations are made anew.
+            with Asm { asm(in: [a: id << 48 | (va + i * abi.PAGE64) >> 12]) { "tlbi vale1is, {a}" } }
+        }
+    }
+    complete()
+}
+@nopanic func barrier() {
+    // Safety: a barrier: what was written before is seen by every core's table walker.
+    with Asm { asm { "dsb ishst" } }
+}
+@nopanic func complete() {
+    // Safety: a barrier: every core has done what was asked of it.
+    with Asm { asm { "dsb ish\nisb" } }
+}
+/// Every translation with this id.
+@nopanic func forget(_ id: UInt64) {
+    // Safety: translations are made anew.
+    with Asm { asm(in: [a: id << 48]) { "tlbi aside1is, {a}" } }
+}
+/// No core runs it, and its tables are about to go.
+public func retireSpace(_ tag: Span[asid.Tag]) {
+    let id = tag[0].last().to[UInt64]()
+    if id == 0 { return }
+    barrier()
+    forget(id)
+    complete()
+}
+/// Every core that runs the space serialises before it runs user code again: each passes
+/// an exception entry and return.
+public func syncCores(_ tag: Span[asid.Tag]) { flushAllCores() }
+
+/// Address-space ids, the empty root's included.
+public func asids() -> UInt32 { if get["id_aa64mmfr0_el1"]() >> 4 & 15 == 2 { 1 << 16 } else { 1 << 8 } }
+
+// ---- page tables ----
+
+public enum MemoryType: UInt8 { case normal = 0; case device = 1; case uncached = 2 }
+derive(Eq) for MemoryType
+
+public const LEVELS: Int = 3
+/// The user's tables are their own root: the kernel's half is in TTBR1.
+public const USER_ENTRIES: Int = 512
+public func prepareRoot(_ root: UInt64) { _ = root }
+
+const VALID: UInt64 = 1
+const TABLE: UInt64 = 2 // also: a page at the last level
+const USER: UInt64 = 1 << 6
+const READ_ONLY: UInt64 = 1 << 7
+const SHARED: UInt64 = 3 << 8
+const ACCESSED: UInt64 = 1 << 10
+const NOT_GLOBAL: UInt64 = 1 << 11
+const PXN: UInt64 = 1 << 53
+const UXN: UInt64 = 1 << 54
+
+/// The raw values are the indices in MAIR_EL1.
+func typeBits(_ t: MemoryType) -> UInt64 {
+    t.rawValue.to[UInt64]() << 2 | (if t == .device { 0 } else { SHARED })
+}
+public func tableEntry(_ pa: UInt64) -> UInt64 { pa | VALID | TABLE }
+public func leafEntry(_ pa: UInt64, _ access: UInt32, _ type: MemoryType, user: Bool) -> UInt64 {
+    if access & abi.WRITE != 0 && access & abi.EXEC != 0 { panic("machine: writable and executable") }
+    var e = pa | VALID | TABLE | ACCESSED | typeBits(type) | PXN
+    if user { e |= USER | NOT_GLOBAL }
+    if !user || access & abi.EXEC == 0 { e |= UXN }
+    if access & abi.WRITE == 0 { e |= READ_ONLY }
+    e
+}
+/// A leaf of the kernel's half: a page, or 2 MiB.
+public func kernelEntry(_ pa: UInt64, _ access: UInt32, _ type: MemoryType, block: Bool) -> UInt64 {
+    var e = pa | VALID | ACCESSED | typeBits(type) | UXN
+    if !block { e |= TABLE }
+    if access & abi.EXEC == 0 { e |= PXN }
+    if access & abi.WRITE == 0 { e |= READ_ONLY }
+    e
+}
+public func isPresent(_ e: UInt64) -> Bool { e & VALID != 0 }
+public func isBlock(_ e: UInt64) -> Bool { e & TABLE == 0 }
+public func isForUser(_ e: UInt64) -> Bool { e & USER != 0 || e & UXN == 0 }
+public func addressOf(_ e: UInt64) -> UInt64 { e & 0xFFFF_FFFF_F000 }
+public func accessOf(_ e: UInt64) -> UInt32 {
+    let fetch = if e & USER != 0 { e & UXN == 0 } else { e & PXN == 0 }
+    abi.READ | (if e & READ_ONLY == 0 { abi.WRITE } else { 0 }) | (if fetch { abi.EXEC } else { 0 })
+}
+public func typeOf(_ e: UInt64) -> MemoryType { MemoryType.from(raw: (e >> 2 & 7).to[UInt8]()) ?? .device }
+/// New entries become visible to the table walker.
+public func commitTables() {
+    // Safety: a barrier.
+    with Asm { asm { "dsb ishst\nisb" } }
+}
+
+static KERNEL_ROOT: F64 = F64.of(0)
+public func kernelRoot() -> UInt64 { KERNEL_ROOT.get() }
+
+/// Runs on the new kernel tables from here on; nothing is left mapped below.
+public func useKernelTables(_ root: UInt64) {
+    KERNEL_ROOT.set(root)
+    commitTables()
+    // Safety: `root` maps all that the kernel uses at the same addresses as before.
+    with Extern { switchTables(root, emptyRoot(), physicalOf(0)) }
+}
+
+// Safety: runs at its identity address while the high half is away, so that blocks and
+// pages never both translate one address. Keeps to the C convention.
+@naked @extern("C") func switchTables(_ root: UInt64, _ empty: UInt64, _ toPhysical: UInt64) {
+    // Safety: as said above.
+    with Asm {
+        asm {
+            """
+            adr x3, 2f
+            add x3, x3, x2
+            br x3
+            2: msr ttbr1_el1, x1
+            isb
+            tlbi vmalle1
+            dsb nsh
+            isb
+            msr ttbr1_el1, x0
+            isb
+            adr x3, 3f
+            sub x3, x3, x2
+            br x3
+            3: msr ttbr0_el1, x1
+            isb
+            tlbi vmalle1
+            dsb nsh
+            isb
+            ret
+            """
+        }
+    }
+}
+
+// ---- registers ----
+
+/// x0-x30, then the stack pointer, the program counter and the processor state.
+@repr(C) public struct Registers { public let r: [34]Atomic[UInt64] }
+public comptime func noRegisters() -> Registers { Registers(r: [Atomic(0); 34]) }
+/// q0-q31, FPSR and FPCR.
+@repr(C) @repr(align(16)) public struct Vectors { let v: [66]Atomic[UInt64] }
+public comptime func noVectors() -> Vectors { Vectors(v: [Atomic(0); 66]) }
+typealias Saved = Span[Registers]
+const SP: Int = 31
+public const PC: Int = 32
+const STATE: Int = 33
+
+@inline(.always) func put(_ s: Saved, _ i: Int, _ v: UInt64) { s[0].r[i].store(v, order: .relaxed) }
+@inline(.always) func take(_ s: Saved, _ i: Int) -> UInt64 { s[0].r[i].load(order: .relaxed) }
+
+public func startRegisters(_ s: Saved, entry: UInt64, sp: UInt64, arg: UInt64) {
+    for i in 0..<34 { put(s, i, 0) }
+    put(s, 0, arg)
+    put(s, PC, entry)
+    put(s, SP, sp)
+}
+public func callNumber(_ s: Saved) -> UInt64 { take(s, 8) }
+public func callArgument(_ s: Saved, _ i: Int) -> UInt64 { take(s, i) }
+public func setArgument(_ s: Saved, _ i: Int, _ v: UInt64) { put(s, i, v) }
+public func setResult(_ s: Saved, _ status: UInt32, _ result: [4]UInt64) {
+    put(s, 0, status.to[UInt64]())
+    for i in 0..<4 { put(s, 1 + i, result[i]) }
+}
+public func rewind(_ s: Saved) { put(s, PC, take(s, PC) &- 4) }
+public func programCounter(_ s: Saved) -> UInt64 { take(s, PC) }
+/// Only the condition flags and a few harmless bits are the program's (M01-4 §4.1): user
+/// mode, interrupts on.
+public func tame(_ s: Saved) { put(s, STATE, take(s, STATE) & (0xF000_0000 | 1 << 24 | 1 << 12 | 1 << 25 | 3 << 10)) }
+
+public func startVectors(_ v: Span[Vectors]) { for i in 0..<66 { v[0].v[i].store(0, order: .relaxed) } }
+public func saveVectors(_ v: Span[Vectors]) { storeVectors(v.baseAddress) }
+public func loadVectors(_ v: Span[Vectors]) { fetchVectors(v.baseAddress) }
+public func loadTls(_ v: UInt64) { set["tpidr_el0"](v) }
+
+const PAIRS: StrConst = """
+    \\op q0, q1, [x0, #0]
+    \\op q2, q3, [x0, #32]
+    \\op q4, q5, [x0, #64]
+    \\op q6, q7, [x0, #96]
+    \\op q8, q9, [x0, #128]
+    \\op q10, q11, [x0, #160]
+    \\op q12, q13, [x0, #192]
+    \\op q14, q15, [x0, #224]
+    \\op q16, q17, [x0, #256]
+    \\op q18, q19, [x0, #288]
+    \\op q20, q21, [x0, #320]
+    \\op q22, q23, [x0, #352]
+    \\op q24, q25, [x0, #384]
+    \\op q26, q27, [x0, #416]
+    \\op q28, q29, [x0, #448]
+    \\op q30, q31, [x0, #480]
+    .endr
+    """
+
+// Safety: both keep to the C convention but for the vector registers, which no compiled
+// code of the kernel uses.
+@naked @extern("C") func storeVectors(_ area: UInt) {
+    // Safety: as said above.
+    with Asm {
+        asm(const: [pairs: PAIRS]) {
+            ".arch_extension fp\n.arch_extension simd\n.irp op, stp"
+            "{pairs}"
+            "mrs x1, fpsr\nmrs x2, fpcr\nstr x1, [x0, #512]\nstr x2, [x0, #520]\nret"
+        }
+    }
+}
+@naked @extern("C") func fetchVectors(_ area: UInt) {
+    // Safety: as said above.
+    with Asm {
+        asm(const: [pairs: PAIRS]) {
+            ".arch_extension fp\n.arch_extension simd\n.irp op, ldp"
+            "{pairs}"
+            "ldr x1, [x0, #512]\nldr x2, [x0, #520]\nmsr fpsr, x1\nmsr fpcr, x2\nret"
+        }
+    }
+}
+
+/// Shows a line of the log on the console.
+public func echo(_ text: Span[UInt8]) { console.show(text) }

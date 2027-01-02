@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Lines on the kernel's console. One core writes at a time; a panic does not wait.
+@when(cfg.os == .freestanding)
+module kernel.console
+forbid RawMemory, Mmio, Asm, Extern
+
+import kernel.machine
+import std.fmt
+import std.text
+
+static BUSY: Atomic[Bool] = Atomic(false)
+
+/// A whole line, in one piece.
+public func show(_ bytes: Span[UInt8]) {
+    while BUSY.exchange(true, order: .acquire) { machine.spin() }
+    machine.send(bytes)
+    machine.send(b"\n".span())
+    BUSY.store(false, order: .release)
+}
+
+/// A line being put together. What does not fit is left out.
+public struct Line {
+    var text: text.FixedText[240]
+
+    public static func of(_ s: Str) -> Line {
+        var l = Line(text: text.FixedText.empty())
+        l.add(s)
+        l
+    }
+    public inout func add(_ s: Str) { _ = self.text.append(s.bytes()) }
+    public inout func bytes(_ b: Span[UInt8]) { _ = self.text.append(b) }
+    public inout func number(_ v: UInt64) { _ = fmt.decimal(&self.text, v.to[UInt]()) }
+    public inout func hex(_ v: UInt64) { _ = fmt.hex(&self.text, v.to[UInt](), prefix: false) }
+    public func written() -> Span[UInt8] { self.text.bytes() }
+    public func send() { show(self.written()) }
+}
+
+public func say(_ s: Str) { show(s.bytes()) }
+
+/// The result of a check, as the harness reads it.
+public func verdict(_ name: Str, _ passes: Bool) {
+    var l = Line.of("vx-check: ")
+    l.add(name)
+    l.add(if passes { " pass" } else { " fail" })
+    l.send()
+}

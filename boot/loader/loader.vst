@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The loader (platform §4.1): small, rarely replaced. It knows the slot record, the
+// manifest and the handover, and nothing of ACPI, ELF or the boot info.
+module loader
+forbid RawMemory, Mmio, Asm
+
+import base.bytes
+import base.efi
+import base.handoff
+import base.manifest
+import base.slot
+import std.text
+
+@when(cfg.arch == .aarch64) const ARCH: handoff.Arch = .arm64
+@when(cfg.arch == .x86_64) const ARCH: handoff.Arch = .amd64
+
+const FILE_MAX: UInt64 = 96 << 20
+const NODE_MAX: UInt64 = 1 << 20
+const PATH: Int = 96
+typealias Path = text.FixedText[PATH]
+
+@panic_handler @nopanic func onPanic(_ file: StrConst, _ line: UInt32) -> Never {
+    efi.say("panic: ")
+    efi.say(file.str())
+    efi.say(":")
+    efi.number(line.to[UInt64]())
+    efi.say("\n")
+    while true {}
+}
+
+func say(_ parts: Span[StrConst]) {
+    efi.say("loader: ")
+    for p in parts { efi.say(p.str()) }
+    efi.say("\n")
+}
+
+func nameOf(_ s: slot.Slot) -> StrConst { match s { case .a: "a"; case .b: "b" } }
+
+func path(_ directory: Str, _ name: Span[UInt8]) -> Path {
+    var p = Path.empty()
+    _ = p.append(b"\\vectra\\".span())
+    _ = p.append(directory.bytes())
+    _ = p.push(b'\\')
+    _ = p.append(name)
+    p
+}
+
+// ---- the record ----
+
+const COPIES: [2]StrConst = ["\\vectra\\record.0", "\\vectra\\record.1"]
+
+/// The slot record on the boot volume, in two copies.
+unique struct Store {
+    let root: efi.File
+    var record: slot.Record?
+    /// The copy to write next.
+    var older: Int
+
+    static func open(_ root: sink efi.File) -> Store {
+        var sector: [2][slot.SECTOR]UInt8 = [[0; slot.SECTOR]; 2]
+        for i in 0..<2 {
+            if let f = root.open(COPIES[i].str().bytes()) {
+                var out = sector[i].mutSpan()
+                _ = f.read(&out)
+            }
+        }
+        let (record, older) = slot.newer(sector[0].span(), sector[1].span())
+        Store(root: root, record: record, older: older)
+    }
+
+    /// Writes `next` over the older copy and flushes. On success it is the record.
+    inout func write(_ next: slot.Record) -> Bool {
+        var r = next
+        r.seq = (if let now = self.record { now.seq } else { 0 }) + 1
+        let f = if let f = self.root.open(COPIES[self.older].str().bytes(), writable: true) { f } else { return false }
+        if !f.write(r.encode().span()) { return false }
+        self.record = r
+        self.older = 1 - self.older
+        true
+    }
+}
+
+// ---- slots ----
+
+/// What a slot's files are handed over as. The pages are given back with it: each
+/// allocation knows its own size, whatever the file turned out to have.
+unique struct Files {
+    var hand: [1]handoff.Handover
+    var pages: [handoff.HANDOVER_FILES]efi.Pages
+
+    static func none(_ partition: [16]UInt8) -> Files {
+        Files(
+            hand: [handoff.Handover(
+                magic: handoff.HANDOVER_MAGIC, size: Type.of(handoff.Handover).size.to[UInt32](), arch: ARCH.rawValue,
+                slot: 0, trial: 0, bootPartition: partition, loaderBuild: 0, files: 0, reserved: 0,
+                file: [handoff.HandoverFile.NONE; handoff.HANDOVER_FILES]
+            )],
+            pages: [efi.Pages.NONE; handoff.HANDOVER_FILES]
+        )
+    }
+
+    /// Reads a file of at most `size` bytes. Page buffers come from as high as the
+    /// firmware will give them, so that they are not where the kernel goes.
+    inout func add(_ root: efi.File, _ at: Path, called name: Path, size: UInt64) -> Int? {
+        let i = self.hand[0].files.to[Int]()
+        if i == handoff.HANDOVER_FILES || size > FILE_MAX || name.count() >= 32 { return nil }
+        let f = if let f = root.open(at.bytes()) { f } else { return nil }
+        let n = size.to[Int]()
+        var p = if let p = efi.allocate(n.max(1), .below(0xFF_FFFF_FFFF)) { p } else { return nil }
+        var all = p.mutBytes()
+        var out = all.slice(from: 0, to: n)!
+        let got = if let got = f.read(&out) { got } else { return nil }
+        self.hand[0].file[i] = handoff.HandoverFile(
+            name: bytes.field(name.bytes()), address: p.address, size: got.to[UInt64]()
+        )
+        self.pages[i] = p
+        self.hand[0].files += 1
+        got
+    }
+
+    func contents(_ i: Int) -> Span[UInt8] {
+        let n = self.hand[0].file[i].size.to[Int]()
+        self.pages[i].bytes().slice(from: 0, to: n)!
+    }
+}
+
+/// Every file that the manifest lists, read and checked. What is checked is what is used:
+/// the boot stage reads no files.
+func loadSlot(_ root: efi.File, _ s: slot.Slot, _ m: manifest.Manifest, _ into: inout Files) -> Bool {
+    let name = nameOf(s)
+    for needed in ["boot.efi", "kernel.elf", "bootfs.img", "cmdline"] {
+        if m.find(needed.str().bytes()) == nil {
+            say(["slot ", name, " lists no ", needed].span())
+            return false
+        }
+    }
+    for i in 0..<m.count {
+        let want = m.file(i)
+        let file = bytes.untilZero(want.name.span())
+        var as_ = Path.empty()
+        _ = as_.append(file)
+        let read = into.add(root, path(name.str(), file), called: as_, size: want.size)
+        if read == nil || !want.matches(into.contents(i)) {
+            efi.say("loader: slot ")
+            efi.say(name.str())
+            efi.say(": ")
+            efi.text(file)
+            efi.say(" does not match its manifest\n")
+            return false
+        }
+    }
+    true
+}
+
+/// The node files, whatever they are.
+func loadNode(_ root: efi.File, _ into: inout Files) {
+    let directory = if let d = root.open("\\vectra\\node".bytes()) { d } else { return }
+    var name: [26]UInt8 = [0; 26]
+    var out = name.mutSpan()
+    while let (length, size) = directory.nextFile(&out) {
+        if size > NODE_MAX { continue }
+        let file = out.slice(from: 0, to: length)!
+        var as_ = Path.empty()
+        _ = as_.append("node/".bytes())
+        _ = as_.append(file)
+        _ = into.add(root, path("node", file), called: as_, size: size)
+    }
+}
+
+/// Reads a manifest. It stays in `buffer`.
+func readManifest(_ root: efi.File, _ s: slot.Slot, _ buffer: inout MutSpan[UInt8]) -> Int {
+    if let f = root.open(path(nameOf(s).str(), b"manifest".span()).bytes()) { f.read(&buffer) ?? 0 } else { 0 }
+}
+@bounded(by: data) func manifestIn(_ data: Span[UInt8], _ n: Int) -> manifest.Manifest? {
+    let m = if let m = manifest.Manifest.open(data.slice(from: 0, to: n)!) { m } else { return nil }
+    if m.arch == ARCH { m } else { nil }
+}
+
+/// The UEFI entry that the record asks to start once (platform §4.1).
+func startOther(_ store: inout Store, _ r: slot.Record) {
+    var next = r
+    next.other = slot.NO_OTHER
+    if !store.write(next) { return }
+    if !efi.setBootNext(r.other) {
+        say(["cannot set BootNext"].span())
+        return
+    }
+    efi.resetCold()
+}
+
+// Safety: the firmware calls it, once, with its handle and its system table.
+@extern("efiapi") func efi_main(_ handle: Ptr[UInt8], _ system: Ptr[UInt8]) -> UInt {
+    efi.start(system.address.to[UInt64]())
+    run(handle.address.to[UInt64]())
+    efi.LOAD_ERROR.to[UInt]()
+}
+
+/// Returns if no slot can be started.
+func run(_ handle: UInt64) {
+    let found = efi.Image.of(handle)
+    let opened = if let i = found { i.volume() } else { nil }
+    let root = if let r = sink opened { r } else {
+        say(["cannot open the boot volume"].span())
+        return
+    }
+    let image = found!
+    var store = Store.open(root)
+    let now = store.record
+    if let r = now { if r.other != slot.NO_OTHER { startOther(&store, r) } }
+
+    var buffers: [2][manifest.SIZE_MAX]UInt8 = [[0; manifest.SIZE_MAX]; 2]
+    var lengths: [2]Int = [0; 2]
+    var builds: [2]UInt64 = [0; 2]
+    for i in 0..<2 {
+        var out = buffers[i].mutSpan()
+        lengths[i] = readManifest(store.root, if i == 0 { .a } else { .b }, &out)
+        if let m = manifestIn(buffers[i].span(), lengths[i]) { builds[i] = m.build }
+    }
+
+    var world = slot.World.of(store.record, build: builds)
+    // Each pass starts a slot or gives one up, so this ends.
+    for _ in 0..<6 {
+        world.record = store.record
+        let plan = if let p = world.choose() { p } else { break }
+        if let next = plan.write {
+            if !store.write(next) {
+                say(["the record cannot be written"].span())
+                world.unwritable = true
+                continue
+            }
+        }
+        let name = nameOf(plan.slot)
+        say(["slot ", name, if plan.trial { ", trial" } else { "" }].span())
+        let i = plan.slot.rawValue.to[Int]()
+        if let m = manifestIn(buffers[i].span(), lengths[i]) {
+            var files = Files.none(image.partition())
+            files.hand[0].slot = plan.slot.rawValue
+            files.hand[0].trial = if plan.trial { 1 } else { 0 }
+            if loadSlot(store.root, plan.slot, m, &files) {
+                loadNode(store.root, &files)
+                for k in 0..<m.count {
+                    if !text.equal(bytes.untilZero(m.file(k).name.span()), b"boot.efi".span()) { continue }
+                    if let status = image.run(files.contents(k), files.hand.span(), seconds: 60) {
+                        efi.say("loader: the boot stage returned ")
+                        efi.hex(status)
+                        efi.say("\n")
+                    } else { say(["the boot stage cannot be loaded"].span()) }
+                }
+            }
+        } else { say(["slot ", name, " has no valid manifest"].span()) }
+        world.record = store.record
+        if world.giveUp(plan.slot) { if let r = world.record { if !store.write(r) { world.unwritable = true } } }
+    }
+    say(["no slot can be started"].span())
+    efi.stall(5_000_000)
+}

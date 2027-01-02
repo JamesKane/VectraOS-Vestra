@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// What `vx` needs of the system beyond files: other programs, pipes, directories, the
+// environment. This is the only module of the tool that calls C.
+module vx.os
+forbid Mmio, Asm
+
+import std.heap
+import std.io
+import std.text
+import std.vec
+
+public typealias Bytes = vec.Vec[UInt8, heap.Heap]
+public typealias Path = text.FixedText[1024]
+public func bytes() -> Bytes { Bytes.make(heap.Heap.make()) }
+
+// The C library, by the prototypes of its headers.
+@extern("C") @symbol("posix_spawn") func cSpawn(
+    _ pid: MutPtr[Int32], _ path: Ptr[UInt8], _ actions: Ptr[UInt], _ attributes: Ptr[UInt], _ args: Ptr[UInt],
+    _ environment: UInt
+) -> Int32
+@extern("C") @symbol("posix_spawn_file_actions_init") func cActionsInit(_ a: MutPtr[UInt]) -> Int32
+@extern("C") @symbol("posix_spawn_file_actions_destroy") func cActionsDestroy(_ a: MutPtr[UInt]) -> Int32
+@extern("C") @symbol("posix_spawn_file_actions_adddup2") func cAddDup(_ a: MutPtr[UInt], _ from: Int32, _ to: Int32) -> Int32
+@extern("C") @symbol("posix_spawnattr_init") func cAttrInit(_ a: MutPtr[UInt]) -> Int32
+@extern("C") @symbol("posix_spawnattr_destroy") func cAttrDestroy(_ a: MutPtr[UInt]) -> Int32
+@extern("C") @symbol("posix_spawnattr_setflags") func cAttrFlags(_ a: MutPtr[UInt], _ flags: Int16) -> Int32
+@extern("C") @symbol("waitpid") func cWait(_ pid: Int32, _ status: MutPtr[Int32], _ options: Int32) -> Int32
+@extern("C") @symbol("kill") func cKill(_ pid: Int32, _ signal: Int32) -> Int32
+@extern("C") @symbol("pipe") func cPipe(_ fds: MutPtr[Int32]) -> Int32
+@extern("C") @symbol("poll") func cPoll(_ fds: MutPtr[UInt64], _ n: UInt32, _ ms: Int32) -> Int32
+@extern("C") @symbol("read") func cRead(_ fd: Int32, _ into: MutPtr[UInt8], _ count: UInt) -> Int
+@extern("C") @symbol("close") func cClose(_ fd: Int32) -> Int32
+@extern("C") @symbol("open") func cOpen(_ path: Ptr[UInt8], _ flags: Int32, ...) -> Int32
+@extern("C") @symbol("flock") func cFlock(_ fd: Int32, _ op: Int32) -> Int32
+@extern("C") @symbol("mkdir") func cMkdir(_ path: Ptr[UInt8], _ mode: UInt16) -> Int32
+@extern("C") @symbol("access") func cAccess(_ path: Ptr[UInt8], _ mode: Int32) -> Int32
+@extern("C") @symbol("unlink") func cUnlink(_ path: Ptr[UInt8]) -> Int32
+@extern("C") @symbol("getenv") func cGetenv(_ name: Ptr[UInt8]) -> Ptr[UInt8]?
+@extern("C") @symbol("exit") func cExit(_ status: Int32) -> Never
+@extern("C") @symbol("calloc") func cCalloc(_ n: UInt, _ size: UInt) -> MutPtr[UInt8]?
+@extern("C") @symbol("free") func cFree(_ p: MutPtr[UInt8])
+// Safety: the program's environment, which nothing here changes.
+@extern("C") static environ: UInt
+
+// ---- messages ----
+
+/// Text put together from parts.
+public func join[const N: Int](_ parts: [N]Span[UInt8]) -> Bytes {
+    var out = bytes()
+    for p in parts { out.append(p) }
+    out
+}
+/// A line on the standard output.
+public func say[const N: Int](_ parts: [N]Span[UInt8]) {
+    var out = join(parts)
+    out.push(10)
+    _ = io.write(out.span())
+}
+public func complain[const N: Int](_ parts: [N]Span[UInt8]) {
+    var out = bytes()
+    out.append(b"vx: ".span())
+    for p in parts { out.append(p) }
+    out.push(10)
+    _ = io.writeError(out.span())
+}
+/// Ends the tool: nothing that it does is worth going on without.
+public func die[const N: Int](_ parts: [N]Span[UInt8]) -> Never {
+    complain(parts)
+    // Safety: ends the process.
+    with Extern { cExit(1) }
+}
+
+/// The path with a zero byte after it, which is what C takes.
+func ended(_ path: Span[UInt8]) -> Bytes {
+    var out = bytes()
+    out.append(path)
+    out.push(0)
+    out
+}
+
+// ---- files ----
+
+public func exists(_ path: Span[UInt8]) -> Bool {
+    let p = ended(path)
+    // Safety: a string that ends.
+    with Extern { cAccess(p.span().pointer, 0) == 0 }
+}
+public func remove(_ path: Span[UInt8]) {
+    let p = ended(path)
+    // Safety: as above.
+    with Extern { _ = cUnlink(p.span().pointer) }
+}
+/// Makes the directories that `path` is in.
+public func makeDirectories(_ path: Span[UInt8]) {
+    for i in 1..<path.count {
+        if path[i] != 47 { continue }
+        let p = ended(path.slice(from: 0, to: i)!)
+        // Safety: as above. One that is there is as good.
+        with Extern { _ = cMkdir(p.span().pointer, 0o777) }
+    }
+}
+/// Holds a file locked until the process ends, or says that another does.
+public func lock(_ path: Span[UInt8]) -> Bool {
+    let p = ended(path)
+    let mode: UInt32 = 0o666
+    // Safety: as above. The descriptor stays open on purpose: it is the lock.
+    with Extern {
+        let fd = cOpen(p.span().pointer, 0x100_0202, mode) // read and write, make, close on exec
+        fd >= 0 && cFlock(fd, 6) == 0
+    }
+}
+
+/// What a variable of the environment says, or nil if it is not set or empty.
+public func environment(_ name: Span[UInt8]) -> Path? {
+    let n = ended(name)
+    // Safety: a string that ends, and so does what is given; it is copied at once.
+    let found = with Extern { cGetenv(n.span().pointer) }
+    let at = if let p = found { p } else { return nil }
+    var out = Path.empty()
+    // Safety: as above.
+    with RawMemory {
+        var i = 0
+        while at.offset(by: i).load() != 0 {
+            _ = out.push(at.offset(by: i).load())
+            i += 1
+        }
+    }
+    if out.count() == 0 { nil } else { out }
+}
+
+// ---- memory ----
+
+/// Zeroes, of which the system gives only the pages that are written.
+public unique struct Zeroes {
+    private let at: MutPtr[UInt8]
+    private let count: Int
+
+    public static func make(_ count: Int) -> Zeroes {
+        // Safety: any size may be asked for.
+        let got = with Extern { cCalloc(count.to[UInt](), 1) }
+        Zeroes(at: if let p = got { p } else { die([b"out of memory".span()]) }, count: count)
+    }
+    public func bytes() -> Span[UInt8] {
+        // Safety: this value's memory, which was zeroed.
+        with RawMemory { Span.raw(Ptr[UInt8].fromAddress(self.at.address), count: self.count) }
+    }
+    public inout func mutBytes() -> MutSpan[UInt8] {
+        // Safety: as above, and `self` is held exclusively.
+        with RawMemory { MutSpan.raw(self.at, count: self.count) }
+    }
+    deinit {
+        // Safety: from `calloc`, and freed once.
+        with Extern { cFree(self.at) }
+    }
+}
+
+// ---- programs ----
+
+/// The arguments of a program, the first of which is its path.
+public unique struct Command {
+    private var text: Bytes
+    private var starts: vec.Vec[Int, heap.Heap]
+
+    public static func of[const N: Int](_ parts: [N]Span[UInt8]) -> Command {
+        var c = Command(text: bytes(), starts: vec.Vec[Int, heap.Heap].make(heap.Heap.make()))
+        c.add(parts)
+        c
+    }
+    public inout func add[const N: Int](_ parts: [N]Span[UInt8]) {
+        for p in parts {
+            self.starts.push(self.text.count())
+            self.text.append(p)
+            self.text.push(0)
+        }
+    }
+    /// All of it, as what a build is known by.
+    public func bytesOfAll() -> Span[UInt8] { self.text.span() }
+
+    /// Starts it, with its output and its messages where the descriptors say, or where
+    /// this program's go. It gets no other descriptor.
+    public func start(output: Int32 = 1, messages: Int32 = 2) -> Child {
+        let base = self.text.span().baseAddress
+        var args = vec.Vec[UInt, heap.Heap].make(heap.Heap.make())
+        for s in self.starts.span() { args.push(base + s.to[UInt]()) }
+        args.push(0)
+        var actions: [1]UInt = [0]
+        var attributes: [1]UInt = [0]
+        var pid: [1]Int32 = [0]
+        // Safety: everything passed lives until the call is over, and the vector of
+        // arguments ends in a null. 0x4000 closes what is not named.
+        let failed = with Extern, RawMemory {
+            let a = actions.mutSpan().pointer
+            let t = attributes.mutSpan().pointer
+            _ = cActionsInit(a)
+            _ = cAttrInit(t)
+            _ = cAttrFlags(t, 0x4000)
+            _ = cAddDup(a, output, 1)
+            _ = cAddDup(a, messages, 2)
+            let r = cSpawn(
+                pid.mutSpan().pointer, self.text.span().pointer, Ptr[UInt].fromAddress(a.address),
+                Ptr[UInt].fromAddress(t.address), args.span().pointer, addr(environ).load()
+            )
+            _ = cActionsDestroy(a)
+            _ = cAttrDestroy(t)
+            r
+        }
+        if failed != 0 { die([b"cannot start ".span(), self.text.span().slice(from: 0, to: self.nameLength())!]) }
+        Child(pid: pid[0])
+    }
+    private func nameLength() -> Int {
+        var n = 0
+        while self.text.span()[n] != 0 { n += 1 }
+        n
+    }
+    /// Runs it to its end, and gives its status: 0 for success.
+    public func run() -> Int32 { self.start().wait() }
+
+    /// Runs it, and gives its status and all that it says.
+    public func capture() -> (Int32, Bytes) {
+        var pipe = Pipe.open()
+        let child = self.start(output: pipe.write, messages: pipe.write)
+        pipe.closeWrite()
+        var out = bytes()
+        while pipe.read(into: &out, ms: 0 - 1) != .ended {}
+        (child.wait(), out)
+    }
+}
+
+/// A program that runs. It is killed with the value, so that none is left behind.
+public unique struct Child {
+    private let pid: Int32
+
+    public sink func wait() -> Int32 {
+        let Child(pid: pid) = self
+        reap(pid)
+    }
+    deinit {
+        // Safety: a child of this process that has not been waited for, so the number
+        // is still its own.
+        with Extern { _ = cKill(self.pid, 9) }
+        _ = reap(self.pid)
+    }
+}
+func reap(_ pid: Int32) -> Int32 {
+    var status: [1]Int32 = [0]
+    while true {
+        // Safety: `status` takes the answer.
+        let got = with Extern { cWait(pid, status.mutSpan().pointer, 0) }
+        if got == pid { return status[0] }
+    }
+}
+
+public enum Reading { case some_; case nothing; case ended }
+derive(Eq) for Reading
+
+public unique struct Pipe {
+    private let fd: Int32
+    public var write: Int32
+
+    public static func open() -> Pipe {
+        var fds: [2]Int32 = [0; 2]
+        // Safety: room for two descriptors.
+        let failed = with Extern { cPipe(fds.mutSpan().pointer) }
+        if failed != 0 { die([b"cannot make a pipe".span()]) }
+        Pipe(fd: fds[0], write: fds[1])
+    }
+    /// Without this, reading never comes to an end.
+    public inout func closeWrite() {
+        // Safety: this value owns it, and forgets it.
+        with Extern { if self.write >= 0 { _ = cClose(self.write) } }
+        self.write = 0 - 1
+    }
+    /// Waits at most `ms` and adds what there is.
+    public func read(into out: inout Bytes, ms: Int32) -> Reading {
+        // struct pollfd: the descriptor, and POLLIN in the two bytes after it.
+        var poll: [1]UInt64 = [self.fd.to[UInt64]() | 1 << 32]
+        // Safety: one record.
+        let ready = with Extern { cPoll(poll.mutSpan().pointer, 1, ms) }
+        if ready <= 0 { return .nothing }
+        var part: [4096]UInt8 = [0; 4096]
+        // Safety: as many bytes as there is room for.
+        let n = with Extern { cRead(self.fd, part.mutSpan().pointer, 4096) }
+        if n <= 0 { return .ended }
+        out.append(part.span().slice(from: 0, to: n)!)
+        return .some_
+    }
+    deinit {
+        // Safety: this value owns both.
+        with Extern {
+            _ = cClose(self.fd)
+            if self.write >= 0 { _ = cClose(self.write) }
+        }
+    }
+}
+
+// ---- text ----
+
+public func find(_ all: Span[UInt8], _ what: Span[UInt8], from: Int = 0) -> Int? {
+    var i = from
+    while i + what.count <= all.count {
+        if all[i] == what[0] && text.startsWith(all.slice(from: i, to: all.count)!, what) { return i }
+        i += 1
+    }
+    nil
+}
+public func has(_ all: Span[UInt8], _ what: Span[UInt8]) -> Bool { find(all, what) != nil }
+/// From `from` to the end of its line.
+public func lineAt(_ all: Span[UInt8], _ from: Int) -> Span[UInt8] {
+    var to = from
+    while to < all.count && all[to] != 10 && all[to] != 13 { to += 1 }
+    all.slice(from: from, to: to)!
+}

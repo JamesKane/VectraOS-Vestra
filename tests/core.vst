@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Handles, memory, address spaces and domains on the host's machine (M01-2 §7, M01-3 §7).
+module tests.core
+
+import base.abi
+import kernel.account
+import kernel.domain
+import kernel.frames
+import kernel.lock
+import kernel.machine
+import kernel.memory
+import kernel.object
+import kernel.space
+import tests.harness
+import tests.kernel
+
+public func all(_ r: inout harness.Runner) {
+    r.run("core.handles", { => handles() })
+    r.run("core.space", { => spaces() })
+    r.run("core.space-random", { => spaceRandom() })
+    r.run("core.resize", { => resizes() })
+    r.run("core.resize-abandoned", { => abandoned() })
+    r.run("core.domains", { => domains() })
+    r.run("core.budget", { => budgets() })
+    r.run("core.fixed", { => fixed() })
+    r.run("core.zeroed", { => zeroed() })
+    r.run("core.copies", { => copies() })
+    r.run("core.publish", { => publishing() })
+}
+
+typealias Key = kernel.Key
+typealias Status = abi.Status
+const MIB: UInt64 = 1 << 20
+const PAGE: UInt64 = abi.PAGE64
+public const R: UInt32 = abi.READ
+public const RW: UInt32 = abi.READ | abi.WRITE
+public const RX: UInt32 = abi.READ | abi.EXEC
+
+/// Does all the work that is queued.
+public func drain(_ k: inout Key) {
+    for _ in 0..<100_000 {
+        if !object.work(steps: 8, reclaims: 1, &k) { return }
+        harness.check(machine.tlbIsSound(), "a translation to a freed frame")
+    }
+    harness.check(false, "the work ends")
+}
+
+/// The first domain, which the tests never end: its ref is kept by name.
+public func first(_ k: inout Key) -> domain.Domain {
+    domain.Domain.named((try! domain.Domain.first(budget: 32 * MIB, &k)).keep())
+}
+
+func plain(_ d: domain.Domain, _ pages: UInt64, _ flags: UInt32, _ k: inout Key) -> object.Hold {
+    try! memory.Memory.create(d.account(), pages: pages, flags: flags, most: 0, &k)
+}
+
+func mapAll(_ d: domain.Domain, _ m: memory.Memory, _ access: UInt32, _ k: inout Key) -> UInt64 {
+    try! d.space().map(m, offset: 0, pages: m.most(), hint: 0, access: access, ceiling: 7, &k)
+}
+
+func unmapAll(_ d: domain.Domain, _ va: UInt64, _ pages: UInt64, _ k: inout Key) -> Int {
+    var left = space.Range(va: va, pages: pages)
+    var steps = 0
+    while left.pages != 0 {
+        left = try! d.space().unmap(left, &k)
+        harness.check(machine.tlbIsSound(), "a translation to a freed frame")
+        steps += 1
+    }
+    steps
+}
+
+func protectAll(_ d: domain.Domain, _ va: UInt64, _ pages: UInt64, _ access: UInt32, _ k: inout Key) -> Int {
+    var left = space.Range(va: va, pages: pages)
+    var steps = 0
+    while left.pages != 0 {
+        left = try! d.space().protect(left, access: access, &k)
+        steps += 1
+    }
+    steps
+}
+
+func touch(_ d: domain.Domain, _ va: UInt64, _ access: UInt32, _ k: inout Key) -> abi.Fault? {
+    match d.space().fault(va, access, &k) {
+        case .mended: nil
+        case .failed(let why): why
+    }
+}
+
+func sees(_ d: domain.Domain, _ va: UInt64, _ access: UInt32) -> UInt64? {
+    machine.translate(d.space().tag()[0].root.get(), va, access)
+}
+
+func handles() {
+    var k = kernel.boot()
+    let d = first(&k)
+    let t = d.handles()
+    let kind = abi.Kind.memory.bit()
+    let made = plain(d, 4, 0, &k)
+    let n = made.name
+    let h = try! t.install(made, abi.rights.MEMORY_MAP_READ, &k)
+    if true {
+        let f = try! t.get(h, kinds: kind, &k)
+        harness.check(f.pin.name == n && f.rights == abi.rights.MEMORY_MAP_READ, "what was put in")
+        let other = abi.Kind.domain.bit()
+        harness.check(kernel.status({ => try t.get(h, kinds: other, &k) }) == .badHandle, "another kind")
+        harness.check(kernel.status({ => try t.get(h + (1 << 24), kinds: kind, &k) }) == .badHandle, "another time")
+        harness.check(kernel.status({ => try t.get(100_000, kinds: kind, &k) }) == .badHandle, "no slot")
+        // Ended early: the handle answers so, and can still be closed.
+        n.end()
+        harness.check(kernel.status({ => try t.get(h, kinds: kind, &k) }) == .revoked, "an ended object")
+    }
+    try! t.close(h, &k)
+    harness.check(kernel.status({ => try t.close(h, &k) }) == .badHandle, "closed once")
+    drain(&k)
+    let h2 = try! t.install(plain(d, 1, 0, &k), 0, &k)
+    harness.check(h2 != h && h2 & 0xFF_FFFF == h & 0xFF_FFFF, "the slot again, with another value")
+
+    // As many as the interface promises, and no more.
+    let m = plain(d, 1, 0, &k)
+    for _ in 1..<abi.HANDLES_MAX { _ = try! t.install(m.name.hold()!, 1, &k) }
+    harness.check(kernel.status({ => try t.install(m.name.hold()!, 1, &k) }) == .limit, "the limit")
+    harness.check(kernel.status({ => try t.attenuate(h2, 1, &k) }) == .invalid, "rights only go down")
+    while !t.closeAll(steps: 64, &k) {}
+    harness.check(kernel.status({ => try t.install(m.name.hold()!, 1, &k) }) == .revoked, "a closed table")
+}
+
+func spaces() {
+    var k = kernel.boot()
+    let d = first(&k)
+    let s = d.space()
+    let data = plain(d, 8, 0, &k)
+    let m = memory.Memory.named(data.name)
+    let code = plain(d, 200, abi.MEM_EXEC, &k)
+    let c = memory.Memory.named(code.name)
+    let va = mapAll(d, m, RW, &k)
+    harness.check(va == abi.USER_LOW, "the lowest free range")
+    harness.check(refused(m, s, 8, va + PAGE, RW, &k) == .invalid, "an overlap")
+    harness.check(refused(m, s, 9, 0, RW, &k) == .invalid, "past the memory's end")
+    harness.check(refused(c, s, 1, 0, RW | abi.EXEC, &k) == .invalid, "writable and executable")
+    harness.check(refused(m, s, 1, 0, RX, &k) == .noRights, "not made to be executed")
+    harness.check(refused(m, s, 1, 0x1000, RW, &k) == .invalid, "below the window")
+    harness.check(refused(m, s, 1, abi.SUPPORT_PAGE, R, &k) == .invalid, "the support page")
+
+    harness.check(sees(d, va, R) == nil, "nothing is there yet")
+    harness.check(touch(d, va, abi.WRITE, &k) == nil && sees(d, va, abi.WRITE) != nil, "filled on demand")
+    harness.check(touch(d, va + 8 * PAGE, R, &k) == .unmapped, "past the mapping")
+    harness.check(touch(d, va, abi.EXEC, &k) == .permission, "no code")
+
+    // Protect splits.
+    harness.check(protectAll(d, va + 2 * PAGE, 2, R, &k) == 1, "one step")
+    harness.check(touch(d, va + 2 * PAGE, abi.WRITE, &k) == .permission, "no longer writable")
+    harness.check(touch(d, va + 4 * PAGE, abi.WRITE, &k) == nil, "the rest is")
+    harness.check(s.count(&k) == 3, "three records")
+    let one = space.Range(va: va, pages: 1)
+    harness.check(kernel.status({ => try s.protect(one, access: RX, &k) }) == .noRights, "not made to be executed")
+
+    // The entry has gone from the TLB before the call returns.
+    harness.check(touch(d, va + PAGE, R, &k) == nil && sees(d, va + PAGE, R) != nil, "present")
+    _ = unmapAll(d, va + PAGE, 1, &k)
+    harness.check(sees(d, va + PAGE, R) == nil && machine.tlbIsSound(), "gone")
+    _ = unmapAll(d, va, 8, &k)
+    harness.check(s.count(&k) == 0 && writers(m, &k) == 0, "nothing is left")
+
+    // Code: written, then made executable; never both.
+    let cva = mapAll(d, c, RW, &k)
+    for i in 0..<200 { harness.check(touch(d, cva + i.to[UInt64]() * PAGE, abi.WRITE, &k) == nil, "filled") }
+    machine.PUBLISHED.store(0, order: .relaxed)
+    machine.SYNCED.store(0, order: .relaxed)
+    harness.check(protectAll(d, cva, 200, RX, &k) == 4, "four steps")
+    harness.check(machine.PUBLISHED.load(order: .relaxed) == 200, "each page once")
+    harness.check(machine.SYNCED.load(order: .relaxed) == 1, "the cores once")
+    harness.check(sees(d, cva, abi.EXEC) != nil && sees(d, cva, abi.WRITE) == nil, "code")
+}
+
+func writers(_ m: memory.Memory, _ k: inout Key) -> UInt32 { m.at()[0].state.hold(&k, { s, _ => s.writers }) }
+
+/// Random calls against a plain list of what each page should be.
+func spaceRandom() {
+    var k = kernel.boot()
+    let d = first(&k)
+    var r = harness.Random.seeded(3)
+    let a = plain(d, 64, 0, &k)
+    let b = plain(d, 64, 0, &k)
+    // For each page of the window: 0, or 1 + memory * 64 + page, and its access.
+    var what: [96]Int = [0; 96]
+    var how: [96]UInt32 = [0; 96]
+    for _ in 0..<6000 {
+        let at = r.below(96)
+        let n = 1 + r.below(12)
+        let va = abi.USER_LOW + at.to[UInt64]() * PAGE
+        if at + n > 96 { continue }
+        let range = space.Range(va: va, pages: n.to[UInt64]())
+        match r.below(4) {
+            case 0: {
+                let second = r.below(2)
+                let from = r.below(64 - n)
+                let m = memory.Memory.named(if second == 1 { b.name } else { a.name })
+                var free = true
+                for i in at..<at + n { if what[i] != 0 { free = false } }
+                let got = kernel.status({ =>
+                    try d.space().map(
+                        m, offset: from.to[UInt64](), pages: range.pages, hint: va, access: RW, ceiling: RW, &k
+                    )
+                })
+                harness.check(got == (if free { nil } else { Status.invalid }), "map")
+                if free {
+                    for i in 0..<n {
+                        what[at + i] = 1 + second * 64 + from + i
+                        how[at + i] = RW
+                    }
+                }
+            }
+            case 1: {
+                _ = unmapAll(d, va, range.pages, &k)
+                for i in at..<at + n { what[i] = 0 }
+            }
+            case 2: {
+                let access = if r.below(2) == 0 { R } else { RW }
+                _ = protectAll(d, va, range.pages, access, &k)
+                for i in at..<at + n { how[i] = access }
+            }
+            case _: for i in at..<at + n {
+                let p = abi.USER_LOW + i.to[UInt64]() * PAGE
+                let want: abi.Fault? = if what[i] == 0 { .unmapped } else if how[i] == R { .permission } else { nil }
+                harness.check(touch(d, p, abi.WRITE, &k) == want, "a write")
+                if want == nil {
+                    let m = memory.Memory.named(if what[i] > 64 { b.name } else { a.name })
+                    let page = ((what[i] - 1) % 64).to[UInt64]()
+                    let pa = m.at()[0].state.hold(&k, { s, _ => m.present(&s, page) })
+                    harness.check(sees(d, p, abi.WRITE) == pa && pa != nil, "the page that was mapped")
+                }
+            }
+        }
+    }
+    _ = unmapAll(d, abi.USER_LOW, 96, &k)
+    harness.check(d.space().count(&k) == 0, "all records have gone")
+    harness.check(writers(memory.Memory.named(a.name), &k) == 0, "and all writers")
+}
+
+func growable(_ d: domain.Domain, _ most: UInt64, _ k: inout Key) -> object.Hold {
+    try! memory.Memory.create(d.account(), pages: 0, flags: abi.MEM_RESIZABLE, most: most, &k)
+}
+
+func resize(_ m: memory.Memory, _ pages: UInt64, _ k: inout Key) -> UInt64 {
+    let old = (try! space.startResize(m, pages: pages, &k))!
+    while !space.stepResize(m, &k) {}
+    old
+}
+
+func resizes() {
+    var k = kernel.boot()
+    let d = first(&k)
+    let held = growable(d, 1000, &k)
+    let m = memory.Memory.named(held.name)
+    let a = mapAll(d, m, RW, &k)
+    harness.check(touch(d, a, R, &k) == .bus, "past the size")
+    harness.check(resize(m, 300, &k) == 0, "the old size")
+    let b = try! d.space().map(m, offset: 100, pages: 200, hint: 0, access: RW, ceiling: RW, &k)
+    for i in 0..<300 { _ = touch(d, a + i.to[UInt64]() * PAGE, abi.WRITE, &k) }
+    _ = touch(d, b + 150 * PAGE, R, &k)
+    harness.check(sees(d, a + 299 * PAGE, abi.WRITE) != nil && sees(d, b + 150 * PAGE, R) != nil, "both see it")
+
+    let free = frames.MEMORY.freeCount()
+    harness.check((try! space.startResize(m, pages: 10, &k))! == 300, "the old size")
+    harness.check(kernel.status({ => try space.startResize(m, pages: 20, &k) }) == .busy, "one at a time")
+    var steps = 0
+    while !space.stepResize(m, &k) {
+        // A mapping that is split meanwhile, and a new one.
+        if steps == 2 { _ = unmapAll(d, a + 100 * PAGE, 1, &k) }
+        if steps == 3 { _ = mapAll(d, m, R, &k) }
+        harness.check(machine.tlbIsSound(), "a translation to a freed frame")
+        steps += 1
+    }
+    harness.check(steps > 8, "in steps")
+    harness.check(frames.MEMORY.freeCount() >= free + 290, "the frames are back")
+    harness.check(sees(d, a + 299 * PAGE, R) == nil && sees(d, b + 150 * PAGE, R) == nil, "nobody sees them")
+    harness.check(touch(d, a + 10 * PAGE, R, &k) == .bus, "past the size")
+}
+
+/// A caller that goes away in the middle: the reclaim queue finishes, the next resize
+/// waits for that, and nothing old is seen when it grows again.
+func abandoned() {
+    var k = kernel.boot()
+    let d = first(&k)
+    let held = growable(d, 1000, &k)
+    let m = memory.Memory.named(held.name)
+    let a = mapAll(d, m, RW, &k)
+    _ = resize(m, 600, &k)
+    let mark: [4]UInt8 = [1, 2, 3, 4]
+    for i in 0..<600 { try! d.space().copyOut(a + i.to[UInt64]() * PAGE, mark.span(), &k) }
+    _ = try! space.startResize(m, pages: 0, &k)
+    _ = space.stepResize(m, &k)
+    space.abandonResize(m, &k)
+    harness.check((try! space.startResize(m, pages: 600, &k)) == nil, "it waits")
+    drain(&k)
+    _ = try! space.startResize(m, pages: 600, &k)
+    harness.check(kernel.status({ => try space.startResize(m, pages: 1, &k) }) == .busy, "nobody left this one")
+    while !space.stepResize(m, &k) {}
+    for i in 0..<600 {
+        var back: [4]UInt8 = [9; 4]
+        try! d.space().copyIn(back.mutSpan(), from: a + i.to[UInt64]() * PAGE, &k)
+        harness.check(back == [0; 4], "old contents")
+    }
+    // The memory goes with its last ref, in the middle too.
+    _ = try! space.startResize(m, pages: 0, &k)
+    space.abandonResize(m, &k)
+    _ = unmapAll(d, a, 1000, &k)
+    m.name().drop()
+    _ = held.keep()
+    drain(&k)
+    harness.check(m.name().isDead(), "gone")
+}
+
+/// A child with memory that is mapped and handles that are held is killed and reaped.
+func life(_ parent: domain.Domain, _ k: inout Key) {
+    let made = try! parent.child(authorities: 0, maxPriority: 10, budget: 4 * MIB, &k)
+    let c = domain.Domain.named(made.name)
+    let handle = try! parent.handles().install(made, abi.rights.MANAGE, &k)
+    let data = plain(c, 300, abi.MEM_EAGER, &k)
+    let m = memory.Memory.named(data.name)
+    var next: UInt64 = 0
+    while !(try! m.fill(&next, steps: 64, &k)) {}
+    let va = mapAll(c, m, RW, &k)
+    harness.check(sees(c, va, abi.WRITE) != nil, "present at once")
+    _ = try! c.handles().install(data, 0, &k)
+    // A grandchild ends with its parent's last MANAGE handle.
+    let inner = try! c.child(authorities: 0, maxPriority: 10, budget: MIB, &k)
+    _ = try! c.handles().install(inner, abi.rights.MANAGE, &k)
+
+    c.kill(.killed, 7)
+    c.kill(.exit, 8) // only the first counts
+    harness.check(!c.isDead(), "not at once")
+    drain(&k)
+    harness.check(c.info().cause == .killed && c.info().code == 7, "as it was killed")
+    try! parent.handles().close(handle, &k)
+    drain(&k)
+}
+
+func domains() {
+    var k = kernel.boot()
+    let d = first(&k)
+    life(d, &k) // grows the pools
+    let used = d.account().used()
+    let free = frames.MEMORY.freeCount()
+    let accounts = account.count(&k)
+    for _ in 0..<20 { life(d, &k) }
+    harness.check(d.account().used() == used && account.count(&k) == accounts, "nothing is charged")
+    harness.check(frames.MEMORY.freeCount() == free, "every frame is back")
+
+    // Two domains that hold each other keep nothing alive.
+    let first = try! d.child(authorities: 0, maxPriority: 10, budget: MIB, &k)
+    let second = try! d.child(authorities: 0, maxPriority: 10, budget: MIB, &k)
+    let a = domain.Domain.named(first.name)
+    let b = domain.Domain.named(second.name)
+    _ = try! a.handles().install(second.name.hold()!, abi.rights.MANAGE, &k)
+    _ = try! b.handles().install(first.name.hold()!, abi.rights.MANAGE, &k)
+    let ha = try! d.handles().install(first, abi.rights.MANAGE, &k)
+    let hb = try! d.handles().install(second, abi.rights.MANAGE, &k)
+    try! d.handles().close(ha, &k)
+    drain(&k)
+    harness.check(a.isDead() && !b.isDead(), "one of them")
+    try! d.handles().close(hb, &k)
+    drain(&k)
+    harness.check(d.account().used() == used && account.count(&k) == accounts, "and the other")
+}
+
+/// Every step of making things under a budget that runs out leaves nothing.
+func budgets() {
+    var k = kernel.boot()
+    let d = first(&k)
+    life(d, &k)
+    let used = d.account().used()
+    let accounts = account.count(&k)
+    var made = 0
+    for step in 0..<400 {
+        let budget = step.to[UInt64]() * 1024
+        do {
+            let child = try d.child(authorities: 0, maxPriority: 1, budget: budget, &k)
+            made += 1
+            let c = domain.Domain.named(child.name)
+            do {
+                let m = try memory.Memory.create(c.account(), pages: 40, flags: 0, most: 0, &k)
+                let it = memory.Memory.named(m.name)
+                do {
+                    let va = try c.space().map(it, offset: 0, pages: 40, hint: 0, access: RW, ceiling: RW, &k)
+                    for i in 0..<40 {
+                        let why = touch(c, va + i.to[UInt64]() * PAGE, abi.WRITE, &k)
+                        harness.check(why == nil || why == .noMemory, "filled, or without memory")
+                    }
+                } catch {}
+                _ = try c.handles().install(m, 0, &k)
+            } catch {}
+            c.kill(.killed, 0)
+            drain(&k)
+        } catch let why { harness.check(why == .budget, "the budget") }
+        drain(&k)
+        harness.check(d.account().used() == used && account.count(&k) == accounts, "nothing is left")
+    }
+    harness.check(made > 300 && made < 400, "some were made, and some not")
+}
+
+/// A range that the kernel owns, outside the frames that it gives out.
+func fixed() {
+    var k = kernel.boot()
+    let d = first(&k)
+    var free: UInt64 = 0
+    var used: UInt64 = 0
+    for round in 0..<2 {
+        let held = try! memory.Memory.fixed(d.account(), 0x1000, pages: 2, &k)
+        let m = memory.Memory.named(held.name)
+        let va = try! d.space().map(m, offset: 0, pages: 2, hint: 0x40_0000, access: RW, ceiling: RW, &k)
+        harness.check(touch(d, va + PAGE, abi.WRITE, &k) == nil, "mapped")
+        harness.check(sees(d, va + PAGE, abi.WRITE) == 0x2000, "where it is")
+        _ = unmapAll(d, va, 2, &k)
+        m.name().drop()
+        _ = held.keep()
+        drain(&k)
+        // The first round made the pools and the tables.
+        if round == 0 {
+            free = frames.MEMORY.freeCount()
+            used = d.account().used()
+        }
+    }
+    harness.check(frames.MEMORY.freeCount() == free && d.account().used() == used, "nothing is freed or charged")
+}
+
+/// What one memory held is not seen in the next.
+func zeroed() {
+    var k = kernel.boot()
+    let d = first(&k)
+    let secret: [4096]UInt8 = [0x5A; 4096]
+    for _ in 0..<3 {
+        let held = plain(d, 64, 0, &k)
+        let va = mapAll(d, memory.Memory.named(held.name), RW, &k)
+        for i in 0..<64 {
+            let at = va + i.to[UInt64]() * PAGE
+            var back: [4096]UInt8 = [1; 4096]
+            try! d.space().copyIn(back.mutSpan(), from: at, &k)
+            harness.check(back == [0; 4096], "zeroed")
+            try! d.space().copyOut(at, secret.span(), &k)
+        }
+        _ = unmapAll(d, va, 64, &k)
+    }
+}
+
+/// The kernel's copies take only what the program itself could reach.
+func copies() {
+    var k = kernel.boot()
+    let d = first(&k)
+    let s = d.space()
+    let held = plain(d, 3, 0, &k)
+    let va = mapAll(d, memory.Memory.named(held.name), RW, &k)
+    var out: [5000]UInt8 = [0; 5000]
+    for i in 0..<5000 { out[i] = (i % 251).to[UInt8]() }
+    try! s.copyOut(va + 4093, out.span(), &k)
+    var back: [5000]UInt8 = [0; 5000]
+    try! s.copyIn(back.mutSpan(), from: va + 4093, &k)
+    harness.check(back == out, "unaligned, over two boundaries")
+    _ = unmapAll(d, va + PAGE, 1, &k)
+    harness.check(reads(s, va + PAGE - 8, 4112, &k) == .invalid, "a hole")
+    harness.check(reads(s, 0xFFFF_FFC0_0008_0000, 8, &k) == .invalid, "the kernel's addresses")
+    harness.check(reads(s, 0xFFFF_8000_0000_0000, 8, &k) == .invalid, "on both machines")
+    harness.check(reads(s, abi.USER_HIGH - 4, 8, &k) == .invalid, "the window's end")
+    harness.check(reads(s, UInt64.max - 7, 16, &k) == .invalid, "a range that wraps")
+    harness.check(reads(s, 0, 1, &k) == .invalid, "address 0")
+    _ = protectAll(d, va, 1, R, &k)
+    harness.check(kernel.status({ => try s.copyOut(va, out.span(), &k) }) == .invalid, "read-only")
+}
+
+/// A frame is published again whenever something could have written it since.
+func publishing() {
+    var k = kernel.boot()
+    let d = first(&k)
+    let held = plain(d, 1, abi.MEM_EXEC, &k)
+    let m = memory.Memory.named(held.name)
+    let code = mapAll(d, m, RW, &k)
+    _ = touch(d, code, abi.WRITE, &k)
+    let alias = mapAll(d, m, RW, &k)
+    let x: [1]UInt8 = [1]
+    _ = published()
+    _ = protectAll(d, code, 1, RX, &k)
+    harness.check(published() == 1, "made executable")
+    try! d.space().copyOut(alias, x.span(), &k)
+    _ = protectAll(d, code, 1, RX, &k)
+    harness.check(published() == 1, "written through the alias")
+    // The program itself may write there, and the kernel does not see that.
+    _ = touch(d, alias, abi.WRITE, &k)
+    _ = protectAll(d, code, 1, RX, &k)
+    _ = published()
+    _ = protectAll(d, code, 1, RX, &k)
+    harness.check(published() == 1, "a writable entry is there")
+    _ = unmapAll(d, alias, 1, &k)
+    _ = unmapAll(d, code, 1, &k)
+    let again = mapAll(d, m, RW, &k)
+    try! d.space().copyOut(again, x.span(), &k)
+    _ = unmapAll(d, again, 1, &k)
+    _ = published()
+    let last = mapAll(d, m, RX, &k)
+    harness.check(touch(d, last, abi.EXEC, &k) == nil && published() == 1, "written by a mapping that has gone")
+    _ = unmapAll(d, last, 1, &k)
+    let quiet = mapAll(d, m, RX, &k)
+    harness.check(touch(d, quiet, abi.EXEC, &k) == nil && published() == 0, "nobody has written it since")
+}
+
+func refused(_ m: memory.Memory, _ s: space.Space, _ n: UInt64, _ hint: UInt64, _ a: UInt32, _ k: inout Key) -> Status? {
+    kernel.status({ => try s.map(m, offset: 0, pages: n, hint: hint, access: a, ceiling: 7, &k) })
+}
+
+func reads(_ s: space.Space, _ va: UInt64, _ n: Int, _ k: inout Key) -> Status? {
+    var out: [5000]UInt8 = [0; 5000]
+    kernel.status({ => try s.copyIn(out.mutSpan().slice(from: 0, to: n)!, from: va, &k) })
+}
+
+func published() -> UInt64 { machine.PUBLISHED.exchange(0, order: .relaxed) }

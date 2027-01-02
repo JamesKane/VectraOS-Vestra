@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: BSD-2-Clause
+module tests.elf
+
+import base.elf
+import tests.harness
+
+public func all(_ r: inout harness.Runner) {
+    r.run("elf.load", { => load() })
+    r.run("elf.refusals", { => refusals() })
+    r.run("elf.truncations", { => truncations() })
+}
+
+// A small good image: headers and code, then data with a dynamic section and one
+// relative relocation.
+const SIZE: Int = 0x1100
+const HEADERS: Int = 64
+const DYNAMIC: Int = 0x1000
+const RELA: Int = 0x1080
+const TARGET: Int = 0x10a0
+
+func segment(
+    _ f: inout MutSpan[UInt8], _ i: Int, _ type: UInt64, _ flags: UInt64, _ offset: UInt64, _ file: UInt64,
+    _ memory: UInt64
+) {
+    let p = HEADERS + 56 * i
+    harness.put(&f, p, type, 4)
+    harness.put(&f, p + 4, flags, 4)
+    harness.put(&f, p + 8, offset, 8)
+    harness.put(&f, p + 16, offset, 8)
+    harness.put(&f, p + 32, file, 8)
+    harness.put(&f, p + 40, memory, 8)
+}
+
+func good() -> [SIZE]UInt8 {
+    var file: [SIZE]UInt8 = [0; SIZE]
+    var f = file.mutSpan()
+    for i in 0..<7 { f[i] = b"\x7fELF\x02\x01\x01" [i] }
+    harness.put(&f, 16, 3, 2)
+    harness.put(&f, 18, 183, 2)
+    harness.put(&f, 24, 0x200, 8)
+    harness.put(&f, 32, 64, 8)
+    harness.put(&f, 54, 56, 2)
+    harness.put(&f, 56, 3, 2)
+    segment(&f, 0, 1, 5, 0, 0x400, 0x400) // code
+    segment(&f, 1, 1, 6, 0x1000, 0x100, 0x2000) // data
+    segment(&f, 2, 2, 6, 0x1000, 0x40, 0x40) // dynamic
+    harness.put(&f, DYNAMIC, 7, 8)
+    harness.put(&f, DYNAMIC + 8, 0x1080, 8)
+    harness.put(&f, DYNAMIC + 16, 8, 8)
+    harness.put(&f, DYNAMIC + 24, 24, 8)
+    harness.put(&f, RELA, 0x10a0, 8)
+    harness.put(&f, RELA + 8, 1027, 8)
+    harness.put(&f, RELA + 16, 0x234, 8)
+    file
+}
+
+/// What loading gives: `nil` if it works.
+func attempt(_ file: Span[UInt8]) -> elf.Error? {
+    var memory: [0x3000]UInt8 = [0xaa; 0x3000]
+    do {
+        let e = try elf.Image.open(file, machine: .arm64, atMost: 1 << 20)
+        var m = memory.mutSpan().slice(from: 0, to: e.memorySize.to[Int]())!
+        try e.load(into: &m, at: 0x4000_0000)
+        nil
+    } catch let error { error }
+}
+
+func load() {
+    let file = good()
+    var memory: [0x3000]UInt8 = [0xaa; 0x3000]
+    do {
+        let e = try elf.Image.open(file.span(), machine: .arm64, atMost: 1 << 20)
+        harness.check(e.entry == 0x200 && e.memorySize == 0x3000, "entry and size")
+        var m = memory.mutSpan()
+        try e.load(into: &m, at: 0x4000_0000)
+        harness.check(m.loadAs[UInt64](at: TARGET)! == 0x4000_0234, "relocated")
+        harness.check(m[0x2fff] == 0 && m[0x800] == 0, "the rest is zero")
+        harness.check(e.segment(0)!.execute && e.segment(1)!.write, "segments")
+        harness.check(e.segment(1)!.size == 0x2000 && e.segment(2) == nil, "segment sizes")
+    } catch let error { harness.check(false, error.text()) }
+}
+
+func refuse(_ want: elf.Error?, _ what: StrConst, _ change: nonescaping (inout MutSpan[UInt8]) -> Unit) {
+    var file = good()
+    var f = file.mutSpan()
+    change(&f)
+    harness.check(attempt(f) == want, what)
+}
+
+func refusals() {
+    refuse(nil, "unchanged", { f => () })
+    refuse(.notElf64, "magic", { f => f[0] = 0 })
+    refuse(.notElf64, "class", { f => f[4] = 1 })
+    refuse(.wrongMachine, "machine", { f => harness.put(&f, 18, 62, 2) })
+    refuse(.notPie, "type", { f => harness.put(&f, 16, 2, 2) })
+    refuse(.interpreter, "interpreter", { f => segment(&f, 2, 3, 4, 0x300, 8, 8) })
+    refuse(.badSegment, "no segments", { f => harness.put(&f, 56, 0, 2) })
+    refuse(.badSegment, "many segments", { f => harness.put(&f, 56, 17, 2) })
+    refuse(.truncated, "headers at the end", { f => harness.put(&f, 32, 0x10F8, 8) })
+    refuse(.truncated, "headers far away", { f => harness.put(&f, 32, UInt64.max - 8, 8) })
+    refuse(.writableCode, "writable code", { f => segment(&f, 0, 1, 7, 0, 0x400, 0x400) })
+    refuse(.badSegment, "unaligned", { f => segment(&f, 1, 1, 6, 0x800, 0x100, 0x100) })
+    refuse(.badSegment, "shared page", { f => segment(&f, 1, 1, 6, 0, 0x100, 0x100) })
+    refuse(.badSegment, "more file than memory", { f => segment(&f, 1, 1, 6, 0x1000, 0x200, 0x100) })
+    refuse(.truncated, "file part outside", { f => segment(&f, 1, 1, 6, 0x1000, 0x1000, 0x2000) })
+    refuse(.badSegment, "wrapping size", { f => segment(&f, 1, 1, 6, 0x1000, 0x100, UInt64.max) })
+    refuse(.tooLarge, "too large", { f => segment(&f, 1, 1, 6, 0x1000, 0x100, 1 << 21) })
+    refuse(.badEntry, "entry in data", { f => harness.put(&f, 24, 0x1000, 8) })
+    refuse(.badDynamic, "large relocation table", { f => harness.put(&f, DYNAMIC + 24, 1 << 20, 8) })
+    refuse(.badDynamic, "needs a library", { f => harness.put(&f, DYNAMIC + 32, 1, 8) })
+    refuse(.badRelocation, "relocation type", { f => harness.put(&f, RELA + 8, 257, 8) })
+    refuse(.badRelocation, "relocation in code", { f => harness.put(&f, RELA, 0x100, 8) })
+    refuse(nil, "unaligned relocation", { f => harness.put(&f, RELA, 0x10a1, 8) })
+    refuse(.badRelocation, "relocation past the end", { f => harness.put(&f, RELA, 0x2ffc, 8) })
+    refuse(.badRelocation, "relocation that wraps", { f => harness.put(&f, RELA, UInt64.max - 7, 8) })
+}
+
+func truncations() {
+    let file = good()
+    for size in 0..<SIZE {
+        if attempt(file.span().slice(from: 0, to: size)!) == nil { harness.check(false, "a truncated file loads") }
+    }
+}

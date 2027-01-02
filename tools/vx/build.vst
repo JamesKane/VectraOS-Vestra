@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// What is built, from what, and whether it has to be built again. The compiler builds one
+// package at a time and remembers nothing, so the images are built side by side, and each
+// is known by the digest of everything that it is made from.
+module vx.build
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.digest
+import base.elf
+import base.handoff
+import std.fs
+import std.heap
+import std.text
+import std.vec
+import vx.os
+
+typealias Arch = handoff.Arch
+
+public const COMPILER: StrConst = ".toolchain/v"
+
+public struct Config {
+    public var isRelease: Bool
+    public var arm64: Bool
+    public var amd64: Bool
+    /// Where all that is made goes.
+    public var directory: StrConst
+
+    public func variant() -> StrConst { if self.isRelease { "release" } else { "debug" } }
+    public func has(_ a: Arch) -> Bool { match a { case .arm64: self.arm64; case .amd64: self.amd64 } }
+}
+
+public func name(_ a: Arch) -> StrConst { match a { case .arm64: "arm64"; case .amd64: "amd64" } }
+
+public struct Image {
+    public let source: StrConst
+    public let file: StrConst
+    public let isUefi: Bool
+}
+public const KERNEL: Image = Image(source: "kernel", file: "kernel.elf", isUefi: false)
+public const USERBOOT: Image = Image(source: "user", file: "userboot.elf", isUefi: false)
+public const LOADER: Image = Image(source: "boot/loader", file: "loader.efi", isUefi: true)
+public const STAGE: Image = Image(source: "boot/stage", file: "stage.efi", isUefi: true)
+public const STAGE_HANGS: Image = Image(source: "tests/stagehang", file: "stagehang.efi", isUefi: true)
+public const STAGE_RETURNS: Image = Image(source: "tests/stagereturn", file: "stagereturn.efi", isUefi: true)
+public const IMAGES: [6]Image = [KERNEL, USERBOOT, LOADER, STAGE, STAGE_HANGS, STAGE_RETURNS]
+
+public func pathOf(_ c: Config, _ a: Arch, _ file: Span[UInt8]) -> os.Bytes {
+    let slash = b"/".span()
+    os.join([
+        c.directory.str().bytes(), slash, c.variant().str().bytes(), slash, name(a).str().bytes(), slash, file
+    ])
+}
+
+public func read(_ path: Span[UInt8]) -> fs.Contents {
+    with fs.Files = fs.Files.system() {
+        do { return try fs.read(path) } catch { os.die([b"cannot read ".span(), path]) }
+    }
+}
+public func write(_ path: Span[UInt8], _ data: Span[UInt8]) {
+    os.makeDirectories(path)
+    with fs.Files = fs.Files.system() { do { try fs.write(path, data) } catch { os.die([b"cannot write ".span(), path]) } }
+}
+
+// ---- what an image is made from ----
+
+public typealias Paths = vec.Vec[os.Path, heap.Heap]
+
+func addOnce(_ all: inout Paths, _ p: os.Path) {
+    for i in 0..<all.count() { if all.span()[i] == p { return } }
+    all.push(copy p)
+}
+/// `../x` from `a/b` is `a/x`.
+func below(_ directory: Span[UInt8], _ name: Span[UInt8]) -> os.Path {
+    var base = directory.count
+    var from = 0
+    while text.startsWith(name.slice(from: from, to: name.count)!, b"../".span()) {
+        while base > 0 && directory[base - 1] != 47 { base -= 1 }
+        if base > 0 { base -= 1 }
+        from += 3
+    }
+    var out = os.Path.empty()
+    _ = out.append(directory.slice(from: 0, to: base)!)
+    if base != 0 { _ = out.push(47) }
+    _ = out.append(name.slice(from: from, to: name.count)!)
+    out
+}
+func endsWith(_ s: Span[UInt8], _ end: Span[UInt8]) -> Bool {
+    s.count >= end.count && text.equal(s.slice(from: s.count - end.count, to: s.count)!, end)
+}
+
+/// The packages that `source` is made from, itself first. A manifest names every file of
+/// its source, and the compiler refuses one that is not named, so the manifests are
+/// enough to know all the files.
+public func packagesOf(_ source: Span[UInt8]) -> Paths {
+    var all = Paths.make(heap.Heap.make())
+    all.push(os.Path.of(source)!)
+    var i = 0
+    while i < all.count() {
+        let directory = copy all.span()[i]
+        let manifest = read(below(directory.bytes(), b"Vestra.toml".span()).bytes())
+        let words = quoted(manifest.bytes())
+        for k in 0..<words.count() {
+            let (from, to) = words.span()[k]
+            let isPath = endsWith(manifest.bytes().slice(from: 0, to: from - 1)!, b"path = ".span())
+            if isPath { addOnce(&all, below(directory.bytes(), manifest.bytes().slice(from: from, to: to)!)) }
+        }
+        i += 1
+    }
+    all
+}
+func quoted(_ s: Span[UInt8]) -> vec.Vec[(Int, Int), heap.Heap] {
+    var out = vec.Vec[(Int, Int), heap.Heap].make(heap.Heap.make())
+    var i = 0
+    while i < s.count {
+        if s[i] == 35 { while i < s.count && s[i] != 10 { i += 1 } } // a comment
+        if i < s.count && s[i] == 34 {
+            let from = i + 1
+            i = from
+            while i < s.count && s[i] != 34 { i += 1 }
+            out.push((from, i))
+        }
+        i += 1
+    }
+    out
+}
+/// The files of one source, its manifest first.
+public func filesOf(_ source: Span[UInt8]) -> Paths {
+    var all = Paths.make(heap.Heap.make())
+    all.push(below(source, b"Vestra.toml".span()))
+    let manifest = read(all.span()[0].bytes())
+    let words = quoted(manifest.bytes())
+    for k in 0..<words.count() {
+        let (from, to) = words.span()[k]
+        let word = manifest.bytes().slice(from: from, to: to)!
+        if endsWith(word, b".vst".span()) || endsWith(word, b".ld".span()) { addOnce(&all, below(source, word)) }
+    }
+    all
+}
+
+func hexOf(_ d: digest.Digest) -> [64]UInt8 {
+    var out: [64]UInt8 = [0; 64]
+    for i in 0..<64 {
+        let four = d[i / 2] >> (if i % 2 == 0 { 4 } else { 0 }) & 15
+        out[i] = if four < 10 { 48 + four } else { 87 + four }
+    }
+    out
+}
+func known(_ source: Span[UInt8], _ command: os.Command) -> [64]UInt8 {
+    var s = digest.Sha256.start()
+    s.update(read(b".toolchain/PIN".span()).bytes())
+    s.update(command.bytesOfAll())
+    let packages = packagesOf(source)
+    for p in 0..<packages.count() {
+        let files = filesOf(packages.span()[p].bytes())
+        for f in 0..<files.count() {
+            let path = copy files.span()[f]
+            s.update(path.bytes())
+            s.update(read(path.bytes()).bytes())
+        }
+    }
+    hexOf(s.finish())
+}
+
+// ---- building ----
+
+unique struct Work {
+    let child: os.Child
+    let out: os.Bytes
+    let stamp: os.Bytes
+    let digest: [64]UInt8
+}
+unique struct Works {
+    var all: vec.Vec[Work, heap.Heap]
+
+    static func none() -> Works { Works(all: vec.Vec[Work, heap.Heap].make(heap.Heap.make())) }
+
+    /// Starts a build, unless what it would give is there.
+    inout func add(_ source: Span[UInt8], _ target: Span[UInt8], isRelease: Bool, _ out: sink os.Bytes) {
+        var c = os.Command.of([
+            COMPILER.str().bytes(), b"build".span(), b"--package".span(), source, b"--target".span(), target,
+            b"-o".span(), out.span(),
+        ])
+        if isRelease { c.add([b"--release".span()]) }
+        let digest = known(source, c)
+        let stamp = os.join([out.span(), b".made-from".span()])
+        if os.exists(out.span()) && os.exists(stamp.span()) {
+            if text.equal(read(stamp.span()).bytes(), digest.span()) { return }
+        }
+        os.makeDirectories(out.span())
+        os.remove(stamp.span())
+        self.all.push(Work(child: c.start(), out: out, stamp: stamp, digest: digest))
+    }
+    /// Waits for them all. The stamp is written last, so that a build that was cut is
+    /// made again.
+    sink func finish() {
+        let Works(all: all) = self
+        var left = all
+        var failed = 0
+        while let work = sink left.pop() {
+            let Work(child: child, out: out, stamp: stamp, digest: digest) = work
+            if child.wait() == 0 {
+                write(stamp.span(), digest.span())
+            } else {
+                os.complain([b"failed to make ".span(), out.span()])
+                failed += 1
+            }
+        }
+        if failed != 0 { os.die([b"the build failed".span()]) }
+    }
+}
+
+public func all(_ c: Config) {
+    var works = Works.none()
+    for a in [Arch.arm64, Arch.amd64] {
+        if !c.has(a) { continue }
+        for i in IMAGES {
+            let target = match a {
+                case .arm64: if i.isUefi { b"aarch64-uefi".span() } else { b"aarch64-freestanding".span() }
+                case .amd64: if i.isUefi { b"x86_64-uefi".span() } else { b"x86_64-freestanding".span() }
+            }
+            works.add(i.source.str().bytes(), target, isRelease: c.isRelease, pathOf(c, a, i.file.str().bytes()))
+        }
+    }
+    works.finish()
+    for a in [Arch.arm64, Arch.amd64] {
+        if c.has(a) {
+            _ = loadable(c, a, KERNEL)
+            _ = loadable(c, a, USERBOOT)
+        }
+    }
+}
+
+/// The host tests: always the release build, since it keeps every check of the language
+/// and the model checker has much to do.
+public func tests(_ c: Config) -> os.Bytes {
+    var works = Works.none()
+    let directory = c.directory.str().bytes()
+    works.add(b"tests".span(), b"aarch64-macos".span(), isRelease: true, os.join([directory, b"/host/tests".span()]))
+    works.finish()
+    os.join([directory, b"/host/tests".span()])
+}
+
+/// An image must be what its loader accepts (M00-1 §3.3). Gives the bytes of the file
+/// that are loaded (platform §5, size.kernel).
+public func loadable(_ c: Config, _ a: Arch, _ i: Image) -> UInt64 {
+    let path = pathOf(c, a, i.file.str().bytes())
+    let file = read(path.span())
+    let machine: elf.Machine = match a { case .arm64: .arm64; case .amd64: .amd64 }
+    var size: UInt64 = 0
+    do {
+        let e = try elf.Image.open(file.bytes(), machine: machine, atMost: 1 << 28)
+        var memory = os.Zeroes.make(e.memorySize.to[Int]())
+        var into = memory.mutBytes()
+        try e.load(into: &into, at: 0x10_0000)
+        size = e.loadedFile()
+    } catch let why { os.die([path.span(), b": ".span(), why.text().str().bytes()]) }
+    size
+}
