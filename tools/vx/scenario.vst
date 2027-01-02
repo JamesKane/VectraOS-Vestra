@@ -13,6 +13,7 @@ public enum Damage {
     case badKernel // listed by the manifest, but no kernel
     case stageReturns
     case stageHangs
+    case padded // no damage: each file is longer than what it holds
 }
 derive(Eq) for Damage
 
@@ -38,15 +39,21 @@ public struct Scenario {
     /// Time counted in instructions, which makes the longest masked section a property of
     /// the kernel and not of the emulator: it may not pass this. 0 for the usual time.
     public let maskedLimit: UInt64
+    /// In MiB.
+    public let memory: StrConst
+    /// The run counts a try, and on arm64 writes no other sector: on amd64 the firmware
+    /// keeps its variables in a file there.
+    public let oneSector: Bool
 
     static func of(
         _ name: StrConst, _ record: slot.Record, up: slot.Slot, damage: Damage = .whole, line: StrConst? = nil,
         panics: Bool = false, expect: [3]StrConst = ["", "", ""], arch: handoff.Arch? = nil, cpu: StrConst? = nil,
-        maskedLimit: UInt64 = 0, torn: slot.Record? = nil
+        maskedLimit: UInt64 = 0, torn: slot.Record? = nil, memory: StrConst = "512",
+        oneSector: Bool = false
     ) -> Scenario {
         Scenario(
             name: name, record: record, torn: torn, damage: damage, line: line, slot: up, panics: panics,
-            expect: expect, arch: arch, cpu: cpu, maskedLimit: maskedLimit
+            expect: expect, arch: arch, cpu: cpu, maskedLimit: maskedLimit, memory: memory, oneSector: oneSector
         )
     }
     /// Whether a reset is a part of it.
@@ -62,7 +69,7 @@ func trialOfA(_ tries: UInt8) -> slot.Record {
     r
 }
 
-public const COUNT: Int = 14
+public const COUNT: Int = 18
 public func all() -> [COUNT]Scenario {
     let onB = slot.Record.committed(.b, seq: 2)
     [
@@ -71,6 +78,14 @@ public func all() -> [COUNT]Scenario {
         Scenario.of(
             "boot stage returns", usual(), up: .b, damage: .stageReturns, expect: ["the boot stage returned", "", ""]
         ),
+        Scenario.of(
+            "boot stage panics", usual(), up: .b, line: "test.stage=panic\n", panics: true,
+            expect: ["panic: ", "the boot stage returned", "slot b is not known to work"]
+        ),
+        Scenario.of("a try is one sector", trialOfA(3), up: .a, oneSector: true),
+        Scenario.of("files of a fixed size", usual(), up: .a, damage: .padded),
+        // Memory above 4 GiB, where the kernel then is, with every core.
+        Scenario.of("much memory", usual(), up: .a, expect: ["userboot: up on 4 cores", "", ""], memory: "6144"),
         Scenario.of("boot stage hangs", trialOfA(1), up: .b, damage: .stageHangs),
         Scenario.of("no kernel", trialOfA(2), up: .b, damage: .badKernel, expect: ["the kernel is refused", "", ""]),
         Scenario.of("kernel that dies", trialOfA(1), up: .b, line: "test.panic=early\n", panics: true),
@@ -81,7 +96,8 @@ public func all() -> [COUNT]Scenario {
             expect: ["the last boot died on core", "vx-check: panic.record-handed-on pass", "trace events"]
         ),
         // The kernel reaching into the first program: PAN, PXN, SMAP and SMEP stop it.
-        // QEMU's Ivy Bridge has neither SMAP nor UMIP, so there it is one that has them.
+        // QEMU's Ivy Bridge has neither SMAP nor UMIP, so there it is one that has them, and
+        // 1 GiB pages for the first tables.
         Scenario.of(
             "kernel reads user memory", usual(), up: .a, line: "panic.reset=1 test.panic=user-read\n", panics: true,
             expect: ["the last boot died on core 0: exception 4, syndrome 9600000f", "", ""], arch: .arm64
@@ -90,7 +106,7 @@ public func all() -> [COUNT]Scenario {
             "kernel reads user memory, user asks for the tables", usual(), up: .a,
             line: "panic.reset=1 test.panic=user-read\n", panics: true,
             expect: ["the last boot died on core 0: exception 14, error 1 at", "vx-check: cpu.umip pass", ""],
-            arch: .amd64, cpu: "IvyBridge,+smap,+umip"
+            arch: .amd64, cpu: "IvyBridge,+smap,+umip,+pdpe1gb"
         ),
         // With the mapping and handle tables filled, work stays in steps.
         Scenario.of(

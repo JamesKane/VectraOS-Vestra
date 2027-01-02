@@ -35,4 +35,4 @@ Two `vx` runs in one tree disturb each other. Wall-clock figures in QEMU mean no
   that starts with `.case`. `(try f(x))[0]` needs its parentheses.
 - Kernel work is done in bounded steps, with no recursion to a depth that a program can choose.
 - Statics that are not zero land in the image file.
-- Every `.vst` file is named in its package's `Vestra.toml`, and a package's name sorts after those it depends on.
+- Every `.vst` file is named in its package's `Vestra.toml`. No `const` inside a function.

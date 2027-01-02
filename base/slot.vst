@@ -221,7 +221,7 @@ public struct World {
 
     public func choose() -> Plan? {
         let r = if let r = self.record { r } else {
-            if let s = self.newest() { return Plan(slot: s, trial: false, write: nil) }
+            if let s = self.newest() { return Plan(slot: s, trial: false, unproven: false, write: nil) }
             return nil
         }
         var next = r
@@ -229,17 +229,17 @@ public struct World {
             // A try that cannot be counted is not started.
             if r.tries > 0 && self.whole(r.active) && !self.unwritable {
                 next.tries -= 1
-                return Plan(slot: r.active, trial: true, write: next)
+                return Plan(slot: r.active, trial: true, unproven: false, write: next)
             }
         } else if self.whole(r.active) {
-            return Plan(slot: r.active, trial: false, write: nil)
+            return Plan(slot: r.active, trial: false, unproven: false, write: nil)
         }
         let back = if r.state == .trial { r.good } else { r.active.other() }
         let slot: Slot? = if self.whole(back) { back } else if r.state == .trial { self.newest() } else { nil }
         if let s = slot {
             next.fallBack(to: s)
             let write: Record? = if self.unwritable { nil } else { next }
-            return Plan(slot: s, trial: false, write: write)
+            return Plan(slot: s, trial: false, unproven: s != r.good && !r.spare, write: write)
         }
         nil
     }
@@ -260,6 +260,8 @@ public struct World {
 public struct Plan {
     public let slot: Slot
     public let trial: Bool
+    /// A fallback to a slot that the record does not call good.
+    public let unproven: Bool
     /// Stored, with `seq` one higher, before the slot is read.
     public let write: Record?
 }

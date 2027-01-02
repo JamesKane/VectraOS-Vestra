@@ -32,7 +32,8 @@ const TSS: Int = 0x28
 
 // ---- the first instructions ----
 
-const DIRECTORIES: Int = 64
+/// For a processor without 1 GiB pages, one for each GiB: 4 below 4 GiB and 124 of memory.
+const DIRECTORIES: Int = 128
 @noinit @repr(align(4096)) static ROOT: [512]UInt64
 @noinit @repr(align(4096)) static LOW: [512]UInt64
 @noinit @repr(align(4096)) static TOP: [512]UInt64
@@ -78,7 +79,8 @@ const LARGE: UInt64 = 0x80
 const GIB: UInt64 = 1 << 30
 
 /// The low 4 GiB and every GiB that holds memory, both at their own addresses and in the
-/// direct map, and the region at its link address, in 2 MiB pages. `kmap` replaces them.
+/// direct map, in 1 GiB pages if there are such, and the region at its link address, in
+/// 2 MiB pages. `kmap` replaces them.
 /// Gives the root.
 @extern("C") func earlyTables(_ at: UInt64) -> UInt64 {
     // Safety: called once, before anything else uses the tables.
@@ -95,10 +97,16 @@ const GIB: UInt64 = 1 << 30
             let e = if offset < handoff.REGION_SIZE { info[0].kernelRegion + offset | PRESENT_WRITE | LARGE } else { 0 }
             kernel.offset(by: i).store(e)
         }
+        let isLarge = machine.cpuid(0x8000_0001)[3] >> 26 & 1 != 0
         var used = 0
         for g in 0..<512 {
             let gib = g.to[UInt64]()
-            if used == DIRECTORIES || g >= 4 && !hasMemory(ranges, gib) { continue }
+            if g >= 4 && !hasMemory(ranges, gib) { continue }
+            if isLarge {
+                low.offset(by: g).store(gib * GIB | PRESENT_WRITE | LARGE)
+                continue
+            }
+            if used == DIRECTORIES { resetEarly() }
             let d = addr(BLOCKS[0]).offset(by: used * 512)
             for i in 0..<512 { d.offset(by: i).store(gib * GIB + (i.to[UInt64]() << 21) | PRESENT_WRITE | LARGE) }
             low.offset(by: g).store(d.address.to[UInt64]() | PRESENT_WRITE)
@@ -110,6 +118,14 @@ const GIB: UInt64 = 1 << 30
         root.offset(by: 511).store(top.address.to[UInt64]() | PRESENT_WRITE)
         root.address.to[UInt64]()
     }
+}
+
+/// More memory than there are directories for. Nothing can say so yet, and to go on would
+/// write through no mapping. With no gate to take the fault the machine resets, so that a
+/// trial boot is given up.
+func resetEarly() -> Never {
+    // Safety: the machine ends here; the zeroes are read as an empty table.
+    with Asm { asm(options: [noreturn]) { "push 0\npush 0\nlidt [rsp]\nud2" } }
 }
 
 /// Is any of the GiB memory that the firmware listed as RAM?
@@ -458,7 +474,7 @@ public func startCore(_ core: Int) {
 
 // Safety: copied to the start page: a core enters it in real mode at its first byte, with
 // cs holding the page. It goes to long mode on the early tables. At 0xf00 the boot core
-// leaves the early root, the kernel's root, the stack, the index and where to go.
+// leaves the copy of the early root, the kernel's root, the stack, the index and where to go.
 asm(const: [code: KERNEL_CODE, data: KERNEL_DATA]) {
     """
     .att_syntax
@@ -569,13 +585,17 @@ func countersAgree() -> Bool {
 public func bootCore(_ core: Int) -> Bool {
     let info = facts.info()
     let page = info[0].startPage
-    let root = machine.physicalOf(addr(ROOT[0]).address)
-    if page == 0 || info[0].cpu[core] > 0xFE || root > UInt32.max.to[UInt64]() { return false }
+    if page == 0 || info[0].cpu[core] > 0xFE { return false }
+    // It loads the root from 32-bit code, so below 4 GiB, where the image need not be: it
+    // gets a copy, in the second start page.
+    let root = page + abi.PAGE64
     let words: [5]UInt64 = [
         root, machine.kernelRoot(), stacks.top(core), core.to[UInt64](), addr(secondEntry).address.to[UInt64](),
     ]
-    // Safety: the boot stage set the page aside for this, and no core is starting now.
+    // Safety: the boot stage set the pages aside for this, and no core is starting now.
     with RawMemory {
+        let copied = machine.phys(root).cast[UInt64]()
+        for i in 0..<512 { copied.offset(by: i).store(addr(ROOT[0]).offset(by: i).load()) }
         let from = addr(trampoline_start)
         let to = machine.phys(page)
         for i in 0..<(addr(trampoline_end).address - from.address).to[Int]() {

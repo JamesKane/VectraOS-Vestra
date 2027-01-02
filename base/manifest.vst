@@ -47,19 +47,22 @@ const ENTRY: Int = 64
 
 comptime { assert(Type.of(Header).size == HEADER && Type.of(File).size == ENTRY, "manifest") }
 
-/// A manifest whose checksum and names have been checked.
+/// A manifest whose checksum and names have been checked. Its length is the one that it
+/// gives: the file may be longer (M05-3 §3.6).
 public nonescaping struct Manifest {
     private let data: Span[UInt8]
     public let arch: handoff.Arch
     public let build: UInt64
     public let count: Int
 
-    public static func open(_ data: Span[UInt8]) -> Manifest? {
-        let h = if let h = data.loadAs[Header](at: 0) { h } else { return nil }
+    public static func open(_ file: Span[UInt8]) -> Manifest? {
+        let h = if let h = file.loadAs[Header](at: 0) { h } else { return nil }
         if h.magic != MAGIC || h.version != 1 || h.count > 16 { return nil }
         let count = h.count.to[Int]()
         let arch = if let a = handoff.Arch.from(raw: h.arch) { a } else { return nil }
-        if data.count != HEADER + count * ENTRY + 4 || h.size.to[Int]() != data.count { return nil }
+        let size = HEADER + count * ENTRY + 4
+        if h.size.to[Int]() != size { return nil }
+        let data = if let d = file.slice(from: 0, to: size) { d } else { return nil }
         let (body, crc) = data.split(at: data.count - 4)
         if crc.loadAs[UInt32](at: 0)! != digest.crc32(body) { return nil }
 

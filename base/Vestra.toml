@@ -10,6 +10,7 @@ targets = ["aarch64-freestanding", "x86_64-freestanding", "aarch64-uefi", "x86_6
 "base.bytes" = ["bytes.vst"]
 "base.digest" = ["digest.vst"]
 "base.elf" = ["elf.vst"]
+"base.gpt" = ["gpt.vst"]
 "base.handoff" = ["bootinfo.vst", "handover.vst", "memmap.vst"]
 "base.manifest" = ["manifest.vst"]
 "base.ring" = ["ring.vst"]

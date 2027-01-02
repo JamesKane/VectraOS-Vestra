@@ -4,6 +4,7 @@ module vx.boot
 forbid RawMemory, Mmio, Asm, Extern
 
 import base.bootimg
+import base.gpt
 import base.handoff
 import base.manifest
 import base.slot
@@ -55,7 +56,7 @@ func makeManifest(_ a: Arch, _ files: [4]Span[UInt8], isBad: Bool) -> os.Zeroes 
 
 /// The loader, the record and both slots (platform §3): the same system, but for what a
 /// scenario does to slot a.
-func makeDisk(_ c: build.Config, _ a: Arch, _ s: scenario.Scenario?, control: Bool) -> os.Bytes {
+func imageOf(_ c: build.Config, _ a: Arch, _ s: scenario.Scenario?, control: Bool) -> os.Zeroes {
     let damage: scenario.Damage = if let x = s { x.damage } else { .whole }
     let loader = build.read(build.pathOf(c, a, build.LOADER.file.str().bytes()).span())
     let stage = build.read(build.pathOf(c, a, build.STAGE.file.str().bytes()).span())
@@ -75,9 +76,16 @@ func makeDisk(_ c: build.Config, _ a: Arch, _ s: scenario.Scenario?, control: Bo
         stageA.bytes(), if damage == .badKernel { b"not a kernel".span() } else { kernel.bytes() }, bundle.bytes(),
         line.str().bytes(),
     ]
+    let padding: [700]UInt8 = [0xA5; 700]
+    let more = if damage == .padded { padding.span() } else { b"".span() }
     let filesB = [stage.bytes(), kernel.bytes(), bundle.bytes(), usual.str().bytes()]
     let manifestA = makeManifest(a, filesA, isBad: damage == .badManifest)
     let manifestB = makeManifest(a, filesB, isBad: false)
+
+    let heldA = [
+        os.join([filesA[0], more]), os.join([filesA[1], more]), os.join([filesA[2], more]), os.join([filesA[3], more]),
+        os.join([manifestA.bytes(), more]),
+    ]
 
     // Two copies of the record. The one in force is the newer one, unless that was cut.
     let now = if let x = s { x.record } else { scenario.usual() }
@@ -98,15 +106,13 @@ func makeDisk(_ c: build.Config, _ a: Arch, _ s: scenario.Scenario?, control: Bo
             path: match a { case .arm64: b"EFI/BOOT/BOOTAA64.EFI".span(); case .amd64: b"EFI/BOOT/BOOTX64.EFI".span() },
             data: loader.bytes()
         ),
-        disk.File(path: b"vectra/record.0".span(), data: record0.span()),
-        disk.File(path: b"vectra/record.1".span(), data: record1.span()),
         disk.File(path: b"vectra/node/hostname".span(), data: b"vectra-test\n".span()),
         disk.File(path: b"vectra/node/empty".span(), data: b"".span()),
-        disk.File(path: b"vectra/a/boot.efi".span(), data: filesA[0]),
-        disk.File(path: b"vectra/a/kernel.elf".span(), data: filesA[1]),
-        disk.File(path: b"vectra/a/bootfs.img".span(), data: filesA[2]),
-        disk.File(path: b"vectra/a/cmdline".span(), data: filesA[3]),
-        disk.File(path: b"vectra/a/manifest".span(), data: manifestA.bytes()),
+        disk.File(path: b"vectra/a/boot.efi".span(), data: heldA[0].span()),
+        disk.File(path: b"vectra/a/kernel.elf".span(), data: heldA[1].span()),
+        disk.File(path: b"vectra/a/bootfs.img".span(), data: heldA[2].span()),
+        disk.File(path: b"vectra/a/cmdline".span(), data: heldA[3].span()),
+        disk.File(path: b"vectra/a/manifest".span(), data: heldA[4].span()),
         disk.File(path: b"vectra/b/boot.efi".span(), data: filesB[0]),
         disk.File(path: b"vectra/b/kernel.elf".span(), data: filesB[1]),
         disk.File(path: b"vectra/b/bootfs.img".span(), data: filesB[2]),
@@ -114,12 +120,38 @@ func makeDisk(_ c: build.Config, _ a: Arch, _ s: scenario.Scenario?, control: Bo
         disk.File(path: b"vectra/b/manifest".span(), data: manifestB.bytes()),
     ]
     var image = os.Zeroes.make(disk.SIZE)
-    do { try disk.write(image.mutBytes(), files.span()) } catch let why {
+    do { try disk.write(image.mutBytes(), files.span(), record: [record0.span(), record1.span()]) } catch let why {
         os.die([b"the disk: ".span(), why.text().str().bytes()])
     }
-    let path = build.pathOf(c, a, b"esp.img".span())
-    build.write(path.span(), image.bytes())
-    path
+    image
+}
+
+func imagePath(_ c: build.Config, _ a: Arch) -> os.Bytes { build.pathOf(c, a, b"esp.img".span()) }
+
+/// What a run that counted a try did to its disk (platform §3.2).
+func countedOnly(_ c: build.Config, _ a: Arch, _ s: scenario.Scenario) -> StrConst? {
+    let before = imageOf(c, a, s, control: false)
+    let after = build.read(imagePath(c, a).span())
+    let (was, now) = (before.bytes(), after.bytes())
+    if was.count != now.count { return "the image has another size" }
+    let end = (now.count / slot.SECTOR - 1).to[UInt64]()
+    let head = if let h = gpt.Header.open(sectorOf(now, 1), at: 1, end: end) { h } else { return "no GPT" }
+    let table = now.slice(from: head.table.to[Int]() * slot.SECTOR, to: now.count)!
+    let first = match head.find(table, blockSize: slot.SECTOR, esp: 2048) {
+        case .copies(let first, _): first.to[Int]()
+        case _: return "no record partition"
+    }
+    let wanted = if let r = slot.Record.decode(sectorOf(was, first)) { r.seq + 2 } else { return "no record" }
+    let r = if let r = slot.Record.decode(sectorOf(now, first)) { r } else { return "the record is damaged" }
+    if r.seq != wanted || r.tries + 1 != s.record.tries { return "the try was not counted in the older copy" }
+    if a == .amd64 { return nil }
+    for i in 0..<now.count / slot.SECTOR {
+        if i != first && !text.equal(sectorOf(was, i), sectorOf(now, i)) { return "another sector was written" }
+    }
+    nil
+}
+@bounded(by: image) func sectorOf(_ image: Span[UInt8], _ i: Int) -> Span[UInt8] {
+    image.slice(from: i * slot.SECTOR, to: (i + 1) * slot.SECTOR)!
 }
 
 // ---- the run ----
@@ -161,23 +193,26 @@ unique struct Log {
 
 /// Runs the image under QEMU until it ends, panics without leave, or takes too long.
 func run(_ c: build.Config, _ a: Arch, _ s: scenario.Scenario?, control: Bool, counted: Bool) -> Log {
-    let image = makeDisk(c, a, s, control: control)
+    let image = imagePath(c, a)
+    build.write(image.span(), imageOf(c, a, s, control: control).bytes())
     let (qemu, flash) = (emulator(a), firmware(a))
     let pflash = os.join([b"if=pflash,format=raw,readonly=on,file=".span(), flash.bytes()])
     let drive = os.join([b"file=".span(), image.span(), b",format=raw,if=none,id=d".span()])
     var mayReset = false
     var mayPanic = false
     var isCounted = counted
+    var memory: StrConst = "512"
     var cpu: StrConst = match a { case .arm64: "cortex-a76"; case .amd64: "IvyBridge" }
     if let x = s {
         mayReset = x.resets()
         mayPanic = x.panics
+        memory = x.memory
         if x.maskedLimit != 0 { isCounted = true }
         if let other = x.cpu { cpu = other }
     }
     var q = os.Command.of([
         qemu.bytes(), b"-display".span(), b"none".span(), b"-serial".span(), b"stdio".span(), b"-monitor".span(),
-        b"none".span(), b"-net".span(), b"none".span(), b"-m".span(), b"512".span(), b"-smp".span(), b"4".span(),
+        b"none".span(), b"-net".span(), b"none".span(), b"-m".span(), memory.str().bytes(), b"-smp".span(), b"4".span(),
         b"-drive".span(), pflash.span(), b"-drive".span(), drive.span(), b"-device".span(),
         b"virtio-blk-pci,drive=d".span(), b"-device".span(), b"virtio-rng-pci".span(), b"-cpu".span(),
         cpu.str().bytes(), b"-M".span(),
@@ -304,6 +339,7 @@ func play(_ c: build.Config, _ a: Arch, _ s: scenario.Scenario) -> Bool {
             return failed(c, a, name, why.span(), log)
         }
     }
+    if s.oneSector { if let why = countedOnly(c, a, s) { return failed(c, a, name, why.str().bytes(), log) } }
     var masked = text.FixedText[80].empty()
     if s.maskedLimit != 0 {
         let at = if let i = os.find(all, MASKED.str().bytes()) { i } else {

@@ -4,6 +4,7 @@ module tests.disk
 forbid RawMemory, Mmio, Asm, Extern
 
 import base.digest
+import base.gpt
 import disk
 import std.endian
 import std.heap
@@ -83,11 +84,30 @@ func readBack() {
         disk.File(path: b"vectra/a/manifest".span(), data: b"".span()),
     ]
     var image = zeroes()
-    do { try disk.write(image.mutSpan(), files.span()) } catch { harness.check(false, "the files are taken") }
+    do { try disk.write(image.mutSpan(), files.span(), record: [b"first".span(), b"second".span()]) } catch { harness.check(false, "the files are taken") }
     let head = image.span().slice(from: SECTOR, to: SECTOR + 92)!
     harness.check(text.startsWith(head, b"EFI PART".span()), "a GPT")
     let entries = image.span().slice(from: 2 * SECTOR, to: 2 * SECTOR + 128 * 128)!
     harness.check(u32(head, 88) == digest.crc32(entries).to[Int](), "the checksum of the entries")
+    // The record's partition follows the ESP: its copies are at its start and its middle.
+    let all = image.span()
+    let end = (disk.SIZE / SECTOR - 1).to[UInt64]()
+    let esp = u32(entries, 32).to[UInt64]()
+    let places: [2]UInt64 = [1, end]
+    for at in places {
+        let from = at.to[Int]() * SECTOR
+        let h = gpt.Header.open(all.slice(from: from, to: from + SECTOR)!, at: at, end: end)!
+        let table = all.slice(from: h.table.to[Int]() * SECTOR, to: all.count)!
+        match h.find(table, blockSize: SECTOR, esp: esp) {
+            case .copies(let a, let b): {
+                harness.check(a == (u32(entries, 40) + 1).to[UInt64]() && b == a + 1024, "right after the ESP")
+                let (one, two) = (a.to[Int]() * SECTOR, b.to[Int]() * SECTOR)
+                harness.check(text.startsWith(all.slice(from: one, to: one + 8)!, b"first".span()), "copy 0")
+                harness.check(text.startsWith(all.slice(from: two, to: two + 8)!, b"second".span()), "copy 1")
+            }
+            case _: harness.check(false, "the record's partition")
+        }
+    }
     let v = Volume.open(image.span())
     let (efi, _) = v.find(2, b"EFI        ".span())!
     let (boot, _) = v.find(efi, b"BOOT       ".span())!
@@ -107,7 +127,7 @@ func shortNames() {
         disk.File(path: b"manifest-of-b".span(), data: b"3".span()),
     ]
     var image = zeroes()
-    do { try disk.write(image.mutSpan(), files.span()) } catch { harness.check(false, "the files are taken") }
+    do { try disk.write(image.mutSpan(), files.span(), record: [b"first".span(), b"second".span()]) } catch { harness.check(false, "the files are taken") }
     let v = Volume.open(image.span())
     harness.check(v.countOf(2, b"MANIFE~1".span()) == 1, "each short name once")
     let (own, _) = v.find(2, b"MANIFE~1".span())!
@@ -117,7 +137,7 @@ func shortNames() {
 
 func refusal(_ files: Span[disk.File]) -> disk.Error? {
     var image = zeroes()
-    do { try disk.write(image.mutSpan(), files) } catch let e { return e }
+    do { try disk.write(image.mutSpan(), files, record: [b"first".span(), b"second".span()]) } catch let e { return e }
     nil
 }
 func refused() {

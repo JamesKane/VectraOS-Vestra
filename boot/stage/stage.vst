@@ -29,8 +29,13 @@ const LINE_MAX: Int = 3839
     efi.say(":")
     efi.number(line.to[UInt64]())
     efi.say("\n")
+    // While the firmware is there the loader can go on to the other slot (platform §4.1).
+    efi.abandon(SELF.load(order: .relaxed), region: REGION.load(order: .relaxed), pages: handoff.REGION_SIZE / PAGE)
     while true {}
 }
+/// This image, and the kernel region once it is claimed: what a panic ends and gives back.
+static SELF: Atomic[UInt64] = Atomic(0)
+static REGION: Atomic[UInt64] = Atomic(0)
 
 // ---- the machine ----
 
@@ -65,15 +70,38 @@ const LINE_MAX: Int = 3839
     // Safety: a barrier.
     with Asm { asm { "dsb sy" } }
 }
-/// MMU, caches and WXN off at the firmware's exception level, then the kernel.
-@when(cfg.arch == .aarch64) func enter(_ entry: UInt64, _ info: UInt64) -> Never {
+/// MMU, caches and WXN off at the firmware's exception level, then the kernel. The
+/// watchdog at `watchdog`, if that is not 0, is armed here (platform §4.1): the firmware
+/// need not have mapped it, and with the MMU off nothing has to.
+@when(cfg.arch == .aarch64) func enter(_ entry: UInt64, _ info: UInt64, watchdog: UInt64, ticks: UInt32) -> Never {
     // Safety: firmware maps memory at its own address, so this goes on without the MMU.
-    // Everything that the kernel reads is in memory, and the firmware is done with.
+    // Everything that the kernel reads is in memory, and the firmware is done with. What
+    // runs here with the caches off, from 1 to 9, is first cleaned to memory, as the
+    // firmware loaded it like any program. The instruction cache may hold what was where
+    // the kernel is now. ACPI gave the watchdog's frame; the offset comes before the
+    // enable, so that it never runs with another's.
     with Asm {
-        asm(in: ["x0": info, "x1": entry], options: [noreturn]) {
+        asm(
+            in: ["x0": info, "x1": entry, "x6": watchdog, "x7": ticks.to[UInt64]()],
+            const: [control: handoff.WATCHDOG_CONTROL, offset: handoff.WATCHDOG_OFFSET, enable: handoff.WATCHDOG_ENABLE],
+            options: [noreturn]
+        ) {
             """
             msr daifset, #0xf
-            mrs x2, currentel
+            mrs x2, ctr_el0
+            ubfx x2, x2, #16, #4
+            mov x3, #4
+            lsl x2, x3, x2                  // the data line's size
+            sub x5, x2, #1
+            adr x3, 1f
+            adr x4, 9f
+            bic x3, x3, x5
+            5: dc civac, x3
+            add x3, x3, x2
+            cmp x3, x4
+            b.lo 5b
+            dsb sy
+            1: mrs x2, currentel
             cmp x2, #8
             b.eq 2f
             mrs x2, sctlr_el1
@@ -88,7 +116,17 @@ const LINE_MAX: Int = 3839
             bic x2, x2, #(1 << 19)
             msr sctlr_el2, x2
             3: isb
-            br x1
+            dsb ish
+            ic iallu
+            dsb ish
+            isb
+            cbz x6, 6f
+            str w7, [x6, #{offset}]
+            mov w2, #{enable}
+            str w2, [x6, #{control}]
+            dsb sy
+            6: br x1
+            9:
             """
         }
     }
@@ -129,8 +167,9 @@ const LINE_MAX: Int = 3839
 }
 @when(cfg.arch == .x86_64) func bootCpu() -> UInt64 { (cpuid(1)[1] >> 24).to[UInt64]() }
 @when(cfg.arch == .x86_64) func clean(_ from: UInt64, _ size: UInt64) {}
-/// The firmware's identity map stays on.
-@when(cfg.arch == .x86_64) func enter(_ entry: UInt64, _ info: UInt64) -> Never {
+/// The firmware's identity map stays on. No watchdog is driven here.
+@when(cfg.arch == .x86_64) func enter(_ entry: UInt64, _ info: UInt64, watchdog: UInt64, ticks: UInt32) -> Never {
+    _ = (watchdog, ticks)
     // Safety: the entry is the kernel's, which takes the boot info in rdi.
     with Asm { asm(in: ["rax": entry, "rdi": info], options: [noreturn]) { "cli\ncld\njmp rax" } }
 }
@@ -299,6 +338,7 @@ func fail(_ why: Str) -> UInt64 {
 // Safety: the firmware calls it, once, with its handle and its system table.
 @extern("efiapi") func efi_main(_ handle: Ptr[UInt8], _ system: Ptr[UInt8]) -> UInt {
     efi.start(system.address.to[UInt64]())
+    SELF.store(handle.address.to[UInt64](), order: .relaxed)
     run(handle.address.to[UInt64]()).to[UInt]()
 }
 
@@ -326,10 +366,15 @@ func boot(_ image: efi.Image, _ h: handoff.Handover) -> UInt64 {
     let kernel = if let f = contents(h, "kernel.elf") { f } else { return fail("the slot has no kernel") }
     let bundle = if let f = contents(h, "bootfs.img") { f } else { return fail("the slot has no boot image") }
     let given = if let f = contents(h, "cmdline") { f } else { return fail("the slot has no command line") }
+    // Without trailing blanks.
+    var length = given.count.min(LINE_MAX)
+    while length != 0 && given[length - 1] <= 32 { length -= 1 }
 
     var firmware = if let m = efi.Map.empty() { m } else { return fail("out of memory") }
     var region = if let p = claimRegion(&firmware) { p } else { return fail("no place for the kernel") }
     let base = region.address
+    REGION.store(base, order: .relaxed)
+    if bytes.hasWord(given.slice(from: 0, to: length)!, b"test.stage=panic".span()) { panic("asked to by test.stage") }
     let most = handoff.REGION_SIZE - handoff.REGION_IMAGE - (1 << 20)
     var entry: UInt64 = 0
     var imageSize: UInt64 = 0
@@ -348,9 +393,6 @@ func boot(_ image: efi.Image, _ h: handoff.Handover) -> UInt64 {
         return fail(why.text().str())
     }
 
-    // The command line, without trailing blanks.
-    var length = given.count.min(LINE_MAX)
-    while length != 0 && given[length - 1] <= 32 { length -= 1 }
     let files = if let p = copyOf(bundle) { p } else { return fail("out of memory") }
     let line = if let p = copyOf(given.slice(from: 0, to: length)!) { p } else { return fail("out of memory") }
     let (node, nodeSize) = if let p = packNode(h) { p } else { return fail("the node files cannot be packed") }
@@ -372,7 +414,7 @@ func boot(_ image: efi.Image, _ h: handoff.Handover) -> UInt64 {
     info.rsdp = efi.findAcpi()
     if !readAcpi(&info) { return fail("the ACPI tables are unusable") }
     readFirmware(&info)
-    let start = if ARCH == .amd64 { efi.allocate(1, .below(0xF_FFFF)) } else { nil }
+    let start = if ARCH == .amd64 { efi.allocate(handoff.START_PAGES * 4096, .below(0xF_FFFF)) } else { nil }
     if let p = start { info.startPage = p.address }
 
     efi.say("boot: kernel at ")
@@ -390,9 +432,10 @@ func boot(_ image: efi.Image, _ h: handoff.Handover) -> UInt64 {
     map.set(files.address, whole(bundle.count), .bootfs)
     map.set(line.address, PAGE, .bootfs)
     map.set(node.address, whole(nodeSize), .bootfs)
-    if info.startPage != 0 { map.set(info.startPage, PAGE, .reserved) }
+    if info.startPage != 0 { map.set(info.startPage, handoff.START_PAGES.to[UInt64]() * PAGE, .reserved) }
     info.ranges = base + handoff.REGION_RANGES
     info.rangeCount = map.ranges().count.to[UInt32]()
+    let (watchdog, ticks) = (info.watchdogControl, handoff.watchdogTicks(info.counterHz))
     let at = base + handoff.REGION_BOOTINFO
     // Safety: the place for it in the region, which is ours.
     with RawMemory { MutPtr[handoff.BootInfo].fromAddress(at.to[UInt]()).store(info) }
@@ -401,5 +444,5 @@ func boot(_ image: efi.Image, _ h: handoff.Handover) -> UInt64 {
     clean(files.address, whole(bundle.count))
     clean(line.address, PAGE)
     clean(node.address, whole(nodeSize))
-    enter(base + handoff.REGION_IMAGE + entry, at)
+    enter(base + handoff.REGION_IMAGE + entry, at, watchdog: watchdog, ticks: ticks)
 }

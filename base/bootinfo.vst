@@ -155,7 +155,7 @@ derive(Eq) for ConsoleKind
     public var ioapic: UInt64
     public var pm1aControl: UInt32
     public var s5Type: UInt32
-    public var startPage: UInt64 // below 1 MiB, for starting cores
+    public var startPage: UInt64 // `START_PAGES` below 1 MiB, for starting cores
 
     public const EMPTY: BootInfo = BootInfo(
         magic: 0, size: 0, arch: 0, stamp: 0, ranges: 0, rangeCount: 0, reserved0: 0, kernelRegion: 0,
@@ -173,4 +173,23 @@ comptime {
     assert(Type.of(MemoryRange).size == 24, "memory range")
     assert(Type.of(BootInfo).field("ranges").offset == 24, "boot info")
     assert(Type.of(BootInfo).size < 0x10000, "the boot info overlaps the ranges")
+}
+
+/// Of amd64: the code that a core starts with, and a root table that it can load from
+/// 32-bit code.
+public const START_PAGES: Int = 2
+
+// ---- the SBSA generic watchdog (platform §4.5) ----
+
+// Its control frame, which the boot stage arms and the kernel restarts by writing the
+// offset.
+public const WATCHDOG_CONTROL: Int = 0
+public const WATCHDOG_OFFSET: Int = 8
+public const WATCHDOG_ENABLE: Int = 1
+
+/// One stage in ticks of the counter: 15 s, or what the register holds, which is 4.29 s at
+/// the 1 GHz of the CIX Sky1. The machine is reset after two.
+public func watchdogTicks(_ counterHz: UInt64) -> UInt32 {
+    let most = UInt32.max.to[UInt64]()
+    if counterHz > most / 15 { UInt32.max } else { (counterHz * 15).to[UInt32]() }
 }

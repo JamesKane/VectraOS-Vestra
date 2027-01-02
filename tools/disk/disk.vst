@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// The ESP disk image: GPT with one FAT32 partition (M00-1 §3.8). Equal inputs give equal
-// bytes.
+// The disk image: GPT with the ESP, a FAT32 partition, and the slot record's partition
+// (M00-1 §3.6, platform §3.2). Equal inputs give equal bytes.
 module disk
 forbid RawMemory, Mmio, Asm, Extern
 
 import base.bytes
 import base.digest
+import base.gpt
 import std.heap
 import std.mem
 import std.text
@@ -15,7 +16,9 @@ public const SIZE: Int = 64 << 20
 const SECTOR: Int = 512
 const SECTORS: Int = SIZE / SECTOR
 const START: Int = 2048
-const PARTITION: Int = SECTORS - START - 2048
+const PARTITION: Int = SECTORS - START - RECORD - 2048
+/// The slot record's partition comes after it.
+const RECORD: Int = gpt.BYTES / SECTOR
 const RESERVED: Int = 32
 // Enough 4-byte entries for every sector of the partition.
 const FAT: Int = (PARTITION + 2 + 127) / 128
@@ -347,6 +350,14 @@ func partitions(_ image: inout MutSpan[UInt8]) {
     w.u64((START + PARTITION - 1).to[UInt64]())
     w.u64(0)
     for c in b"ESP" { w.u16(c.to[UInt16]()) }
+    w.zeroes(128 - 56 - 2 * 3)
+    let type = gpt.TYPE
+    w.bytes(type.span())
+    w.bytes(b"VectraOS REC 001".span())
+    w.u64((START + PARTITION).to[UInt64]())
+    w.u64((START + PARTITION + RECORD - 1).to[UInt64]())
+    w.u64(0)
+    for c in b"record" { w.u16(c.to[UInt16]()) }
     let sum = digest.crc32(entries.span())
     for (own, other, table) in [(1, SECTORS - 1, 2), (SECTORS - 1, 1, SECTORS - 33)] {
         var head: [92]UInt8 = [0; 92]
@@ -359,13 +370,14 @@ func partitions(_ image: inout MutSpan[UInt8]) {
 }
 
 /// Writes the image over `image`, which is `SIZE` zeroes. Nothing is written if the
-/// files are refused.
-public func write(_ image: sink MutSpan[UInt8], _ files: Span[File]) throws(Error) {
+/// files are refused. `record` is the slot record's two copies, each a sector or less.
+public func write(_ image: sink MutSpan[UInt8], _ files: Span[File], record: [2]Span[UInt8]) throws(Error) {
     var out = image
     for f in files { if f.data.count >= SIZE { throw .doesNotFit } }
     var nodes = try plan(files)
     try place(&nodes)
     partitions(&out)
+    for i in 0..<2 { sector(&out, START + PARTITION + i * RECORD / 2, { w => w.bytes(record[i]) }) }
     for at in [0, 6] {
         sector(&out, START + at, { w => bootSector(&w) })
         sector(&out, START + at + 1, { w => fsInfo(&w) })

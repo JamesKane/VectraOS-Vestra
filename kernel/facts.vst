@@ -5,9 +5,9 @@
 module kernel.facts
 forbid Mmio, Asm, Extern
 
+import base.bytes
 import base.handoff
 import kernel.machine
-import std.text
 
 /// Lends what the stage left. Nothing writes it any more, and it stays for good.
 struct Region {
@@ -46,12 +46,4 @@ public func isOurs() -> Bool {
 }
 
 /// Does the command line hold `word` as a whole argument?
-public func asks(_ word: Str) -> Bool {
-    let line = commandLine()
-    var at = 0
-    while let (from, to) = text.nextWord(line, from: at) {
-        if text.equal(line.slice(from: from, to: to)!, word.bytes()) { return true }
-        at = to
-    }
-    false
-}
+public func asks(_ word: Str) -> Bool { bytes.hasWord(commandLine(), word.bytes()) }

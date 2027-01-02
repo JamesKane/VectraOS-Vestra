@@ -137,9 +137,13 @@ is on the stack.
 - It has only run on macOS and in QEMU, never on hardware.
 - The model checker orders memory as if sequentially consistent, with optional store buffers. It does
   not find a wrong acquire or release. The same holds for the other ports.
-- The arm64 hardware watchdog does not work here. The kernel writes its offset but never its control
-  register, so it never runs. I first wrote that it was armed; C had the same bug and found it by
-  reading. No machine in QEMU has one, so no run could show it.
+- At the end of M1 the arm64 hardware watchdog did not work. The kernel wrote its offset but never its
+  control register, so it never ran. I first wrote that it was armed; C had the same bug and found it by
+  reading. No machine in QEMU has one, so no run could show it. It is armed now, but has not run on
+  hardware ([status](status.md)).
+- C's fixes after M1 showed more that was wrong here too: two scheduling races, a missing acquire, a
+  recursion that a program could deepen, and a freed account that could still be charged. Neither the
+  language nor the tests had shown any of them. All are fixed ([status](status.md)).
 - `vx boot` reports the size of the kernel but sets no limit on it.
 
 More detail, and the smaller notes: [findings.md](findings.md).
@@ -152,7 +156,7 @@ the rows marked † I rely on the Rust retrospective.
 
 | Bug at the end of M1 | In Vestra | Now |
 |---|---|---|
-| The pool's count of frames is read without the lock, as a plain integer, while another core may raise it, and it is raised before the new slots are set up (`object_pin`, `grow`). I see no way for a program to reach this, as names come only from finished objects | atomic, raised last | **still there** |
+| The pool's count of frames is read without the lock, as a plain integer, while another core may raise it, and it is raised before the new slots are set up (`object_pin`, `grow`). I see no way for a program to reach this, as names come only from finished objects | atomic, raised last | fixed since, in `9d3644f` |
 | All arm64 cores share one panic stack, so two that fail together overwrite each other | one for each core | fixed: the first core owns it |
 | * Removing from the deadline heap recurses once per throttled thread, and 3000 overflow the kernel stack | a loop; checked with 3000 | fixed |
 | * `log_tail` writes 8 bytes past a record on the stack, in the panic path | the record is the whole slot | fixed |
@@ -164,7 +168,7 @@ the rows marked † I rely on the Rust retrospective.
 | * On arm64, unmapping skips the TLB flush if the space's id is of an old generation | such a space is flushed on every id | fixed † |
 | * `map` in `kmap.c` links a new table without a barrier after zeroing it | barrier added | fixed † |
 | * On amd64, all cores share one stack for NMI, machine check and double fault | one for each core | fixed † |
-| * The stage passes on the hardware watchdog's addresses, but the kernel never uses them | **not fixed**: refreshed but never armed, see "This work" | fixed: armed since `2dcdc6a` |
+| * The stage passes on the hardware watchdog's addresses, but the kernel never uses them | refreshed but never armed at the end of M1; fixed since | fixed: armed since `2dcdc6a` |
 
 ## For the next milestones
 

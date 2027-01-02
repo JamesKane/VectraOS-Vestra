@@ -3,6 +3,8 @@
 module base.bytes
 forbid RawMemory, Mmio, Asm, Extern
 
+import std.text
+
 /// What comes before the first zero byte.
 @nopanic public func untilZero(_ field: Span[UInt8]) -> Span[UInt8] {
     for i in 0..<field.count {
@@ -42,4 +44,14 @@ public nonescaping struct Writer {
     }
     /// What has been written so far.
     public func written() -> Span[UInt8] { self.out.slice(from: 0, to: self.at)! }
+}
+
+/// Whether one of the words of `line`, which spaces part, is `word`.
+public func hasWord(_ line: Span[UInt8], _ word: Span[UInt8]) -> Bool {
+    var at = 0
+    while let (from, to) = text.nextWord(line, from: at) {
+        if text.equal(line.slice(from: from, to: to)!, word) { return true }
+        at = to
+    }
+    false
 }

@@ -6,9 +6,11 @@ forbid RawMemory, Mmio, Asm
 
 import base.bytes
 import base.efi
+import base.gpt
 import base.handoff
 import base.manifest
 import base.slot
+import std.mem
 import std.text
 
 @when(cfg.arch == .aarch64) const ARCH: handoff.Arch = .arm64
@@ -47,37 +49,60 @@ func path(_ directory: Str, _ name: Span[UInt8]) -> Path {
 
 // ---- the record ----
 
-const COPIES: [2]StrConst = ["\\vectra\\record.0", "\\vectra\\record.1"]
-
-/// The slot record on the boot volume, in two copies.
+/// The slot record, in two blocks of a partition of its own. Writing it touches nothing
+/// that a boot reads (platform §3.2).
 unique struct Store {
-    let root: efi.File
+    /// The disk and the blocks of the two copies, if it has the partition.
+    let place: (efi.Disk, [2]UInt64)?
+    var block: efi.Pages
     var record: slot.Record?
     /// The copy to write next.
     var older: Int
 
-    static func open(_ root: sink efi.File) -> Store {
+    static func open(_ image: efi.Image) -> Store {
+        let none = Store(place: nil, block: efi.Pages.NONE, record: nil, older: 0)
+        let (disk, esp) = if let found = image.disk() { found } else { return none }
+        var room = if let p = efi.allocate(gpt.TABLE_MAX + 4096, .anywhere) { p } else { return none }
+        // The header at the end is only for a damaged first one: once a disk has been
+        // written over, it may say what was there before.
+        var found = findIn(disk, at: 1, esp: esp, &room)
+        if found == .damaged { found = findIn(disk, at: disk.lastBlock(), esp: esp, &room) }
+        let copies: [2]UInt64 = match found {
+            case .copies(let first, let second): [first, second]
+            case _: return none
+        }
         var sector: [2][slot.SECTOR]UInt8 = [[0; slot.SECTOR]; 2]
         for i in 0..<2 {
-            if let f = root.open(COPIES[i].str().bytes()) {
-                var out = sector[i].mutSpan()
-                _ = f.read(&out)
-            }
+            if !disk.read(copies[i], count: 1, into: &room) { continue }
+            _ = mem.copyInto(sector[i].mutSpan(), from: room.bytes().slice(from: 0, to: slot.SECTOR)!)
         }
         let (record, older) = slot.newer(sector[0].span(), sector[1].span())
-        Store(root: root, record: record, older: older)
+        Store(place: (disk, copies), block: room, record: record, older: older)
     }
 
     /// Writes `next` over the older copy and flushes. On success it is the record.
     inout func write(_ next: slot.Record) -> Bool {
+        let (disk, copies) = if let p = self.place { p } else { return false }
         var r = next
         r.seq = (if let now = self.record { now.seq } else { 0 }) + 1
-        let f = if let f = self.root.open(COPIES[self.older].str().bytes(), writable: true) { f } else { return false }
-        if !f.write(r.encode().span()) { return false }
+        var all = self.block.mutBytes()
+        mem.fill(all.slice(from: 0, to: disk.blockSize())!, repeating: 0)
+        _ = mem.copyInto(all.slice(from: 0, to: slot.SECTOR)!, from: r.encode().span())
+        if !disk.write(copies[self.older], self.block) { return false }
         self.record = r
         self.older = 1 - self.older
         true
     }
+}
+
+/// Reads the GPT whose header is at `at`.
+func findIn(_ disk: efi.Disk, at: UInt64, esp: UInt64, _ room: inout efi.Pages) -> gpt.Found {
+    let size = disk.blockSize()
+    if !disk.read(at, count: 1, into: &room) { return .damaged }
+    let opened = gpt.Header.open(room.bytes().slice(from: 0, to: size)!, at: at, end: disk.lastBlock())
+    let head = if let h = opened { h } else { return .damaged }
+    if !disk.read(head.table, count: head.blocks, into: &room) { return .damaged }
+    head.find(room.bytes(), blockSize: size, esp: esp)
 }
 
 // ---- slots ----
@@ -99,7 +124,7 @@ unique struct Files {
         )
     }
 
-    /// Reads a file of at most `size` bytes. Page buffers come from as high as the
+    /// Reads the first `size` bytes of a file, or what there is. Page buffers come from as high as the
     /// firmware will give them, so that they are not where the kernel goes.
     inout func add(_ root: efi.File, _ at: Path, called name: Path, size: UInt64) -> Int? {
         let i = self.hand[0].files.to[Int]()
@@ -204,7 +229,8 @@ func run(_ handle: UInt64) {
         return
     }
     let image = found!
-    var store = Store.open(root)
+    var store = Store.open(image)
+    if store.place == nil { say(["no record partition"].span()) }
     let now = store.record
     if let r = now { if r.other != slot.NO_OTHER { startOther(&store, r) } }
 
@@ -213,7 +239,7 @@ func run(_ handle: UInt64) {
     var builds: [2]UInt64 = [0; 2]
     for i in 0..<2 {
         var out = buffers[i].mutSpan()
-        lengths[i] = readManifest(store.root, if i == 0 { .a } else { .b }, &out)
+        lengths[i] = readManifest(root, if i == 0 { .a } else { .b }, &out)
         if let m = manifestIn(buffers[i].span(), lengths[i]) { builds[i] = m.build }
     }
 
@@ -230,14 +256,16 @@ func run(_ handle: UInt64) {
             }
         }
         let name = nameOf(plan.slot)
+        // Better than none.
+        if plan.unproven { say(["slot ", name, " is not known to work"].span()) }
         say(["slot ", name, if plan.trial { ", trial" } else { "" }].span())
         let i = plan.slot.rawValue.to[Int]()
         if let m = manifestIn(buffers[i].span(), lengths[i]) {
             var files = Files.none(image.partition())
             files.hand[0].slot = plan.slot.rawValue
             files.hand[0].trial = if plan.trial { 1 } else { 0 }
-            if loadSlot(store.root, plan.slot, m, &files) {
-                loadNode(store.root, &files)
+            if loadSlot(root, plan.slot, m, &files) {
+                loadNode(root, &files)
                 for k in 0..<m.count {
                     if !text.equal(bytes.untilZero(m.file(k).name.span()), b"boot.efi".span()) { continue }
                     if let status = image.run(files.contents(k), files.hand.span(), seconds: 60) {

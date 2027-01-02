@@ -328,12 +328,13 @@ static APIC_HZ: F64 = F64.of(0)
 }
 
 /// The devices that the kernel needs mapped: an address and a size, or 0 for none. The
-/// start page too, to write a starting core's code there.
+/// start pages too, to write a starting core's code and root there.
 public func devices(_ info: Span[handoff.BootInfo]) -> [3]handoff.Extent {
     let (page, uart) = (abi.PAGE64, info[0].console.kind == .ns16550Mmio)
+    let starting = handoff.START_PAGES.to[UInt64]() * page
     [
         handoff.Extent(address: info[0].lapic, size: page),
-        handoff.Extent(address: info[0].startPage, size: if info[0].startPage != 0 { page } else { 0 }),
+        handoff.Extent(address: info[0].startPage, size: if info[0].startPage != 0 { starting } else { 0 }),
         handoff.Extent(address: info[0].console.base & ~(page - 1), size: if uart { page } else { 0 }),
     ]
 }

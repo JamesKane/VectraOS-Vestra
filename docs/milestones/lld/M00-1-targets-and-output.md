@@ -66,8 +66,8 @@ Interrupt and exception entry is `@naked` functions and `asm` blocks in `entry.v
 `services/`, `drivers/` and `apps/` appear with their first package, one package to a program. Every `.vst`
 file below a package's root is named in its `[modules]`.
 
-**Names.** Packages are checked in the order of their names (finding 5), so until the compiler is fixed
-a package with generic code must sort after the ones it depends on. That is why it is `base`, not `lib`.
+**Names.** `base` is not called `lib` because the compiler once checked packages in the order of their names
+(finding 5). That is fixed, and a name is free now.
 
 ### 3.5 Commands
 
@@ -84,10 +84,10 @@ come with shared libraries, and the hash must be settled then.
 
 ### 3.6 Disk image
 
-`tools/disk` writes it: 64 MiB, GPT, one FAT32 EFI System Partition, fixed GUIDs, serial and times, so
+`tools/disk` writes it: 64 MiB, GPT, a FAT32 EFI System Partition and the slot record's
+partition ([platform §3.2](../../design/platform.md)), fixed GUIDs, serial and times, so
 equal inputs give equal images. It refuses a file set that does not fit, a name FAT cannot hold,
-and a path given twice, before it writes anything. The C tree has moved the slot record to a partition
-of its own; this one has not ([status](../../status.md)).
+and a path given twice, before it writes anything.
 
 ## 4. Behaviour
 

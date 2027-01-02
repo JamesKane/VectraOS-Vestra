@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Where the slot record is: in a partition of its own type on the disk that the ESP is on
+// (platform §3.2), which a GPT lists (UEFI specification §5.3). Pure, and what it reads
+// comes from a disk, so nothing in it is trusted.
+module base.gpt
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.digest
+import std.text
+
+public const TYPE: [16]UInt8 = [
+    0x1E, 0xD0, 0xCF, 0x00, 0x09, 0x5B, 0x7E, 0x4E, 0xB2, 0x34, 0xE2, 0x9C, 0xF8, 0x9B, 0x13, 0x19,
+] // 00CFD01E-5B09-4E7E-B234-E29CF89B1319
+/// The partition has at least this, and its two copies are half of it apart.
+public const BYTES: Int = 1 << 20
+/// A longer table of entries is not read.
+public const TABLE_MAX: Int = 32 * 1024
+
+const SECTOR: Int = 512
+const SIZE: Int = 92
+const ENTRY: Int = 128
+
+/// A header that has been checked against the disk that it is on.
+public struct Header {
+    public let table: UInt64
+    let count: Int
+    let entry: Int
+    let crc: UInt32
+    let first: UInt64
+    let last: UInt64
+    /// How many blocks the table has.
+    public let blocks: Int
+
+    /// From the block that was read at `at`, on a disk whose last block is `end`.
+    public static func open(_ block: Span[UInt8], at: UInt64, end: UInt64) -> Header? {
+        if block.count < SECTOR || !text.startsWith(block, b"EFI PART".span()) { return nil }
+        let size = block.loadAs[UInt32](at: 12)!.to[Int]()
+        if size < SIZE || size > SECTOR || block.loadAs[UInt64](at: 24)! != at { return nil }
+        // Its checksum is taken with the field for it zero.
+        var bytes: [SECTOR]UInt8 = [0; SECTOR]
+        for i in 0..<size { if i < 16 || i >= 20 { bytes[i] = block[i] } }
+        if digest.crc32(bytes.span().slice(from: 0, to: size)!) != block.loadAs[UInt32](at: 16)! { return nil }
+
+        let (count, entry) = (block.loadAs[UInt32](at: 80)!.to[Int](), block.loadAs[UInt32](at: 84)!.to[Int]())
+        if entry < ENTRY || entry > 4096 || entry % 8 != 0 || count == 0 || count > TABLE_MAX / entry { return nil }
+        let blocks = (count * entry + block.count - 1) / block.count
+        let table = block.loadAs[UInt64](at: 72)!
+        let (first, last) = (block.loadAs[UInt64](at: 40)!, block.loadAs[UInt64](at: 48)!)
+        let more = (blocks - 1).to[UInt64]()
+        if table < 2 || table > end || more > end - table || first > last || last > end { return nil }
+        // No partition may lie over the header or the table.
+        if at >= first && at <= last || table <= last && table + more >= first { return nil }
+        Header(
+            table: table, count: count, entry: entry, crc: block.loadAs[UInt32](at: 88)!, first: first, last: last,
+            blocks: blocks
+        )
+    }
+
+    /// Looks for the record's partition in the table, which starts at the front of `data`.
+    /// `esp` is the first block of the partition that the loader came from: a table
+    /// without it is another disk's, left behind.
+    public func find(_ data: Span[UInt8], blockSize: Int, esp: UInt64) -> Found {
+        let all = if let all = data.slice(from: 0, to: self.count * self.entry) { all } else { return .damaged }
+        if digest.crc32(all) != self.crc { return .damaged }
+        let (kind, unused): ([16]UInt8, [16]UInt8) = (TYPE, [0; 16])
+        var hasEsp = false
+        var record: (UInt64, UInt64)? = nil
+        for i in 0..<self.count {
+            let e = all.slice(from: i * self.entry, to: i * self.entry + ENTRY)!
+            if text.startsWith(e, unused.span()) { continue }
+            let (from, to) = (e.loadAs[UInt64](at: 32)!, e.loadAs[UInt64](at: 40)!)
+            hasEsp = hasEsp || from == esp
+            if record == nil && text.startsWith(e, kind.span()) { record = (from, to) }
+        }
+        if let (from, to) = record {
+            if !hasEsp || from < self.first || to > self.last || to < from { return .none }
+            if to - from < (BYTES / blockSize - 1).to[UInt64]() { return .none }
+            return .copies(from, from + (BYTES / 2 / blockSize).to[UInt64]())
+        }
+        return .none
+    }
+}
+
+public enum Found {
+    /// The table is not what the header says: the disk's other header may be better.
+    case damaged
+    /// It is whole, and has no record partition that could be used.
+    case none
+    /// The blocks of the record's two copies.
+    case copies(UInt64, UInt64)
+}
+derive(Eq) for Found

@@ -51,6 +51,9 @@ static TRACING: Flag = Flag.of(false)
     if !facts.isOurs() { panic.because("the boot stage does not match this kernel") }
     if !frames.MEMORY.start(facts.ranges(), &k) { panic.because("no memory to manage") }
     if !kmap.start(&k) { panic.because("no memory for the kernel's tables") }
+    // The watchdog was armed before the kernel was entered, and is mapped from here on. A
+    // stage may be as short as 4.29 s, so the start restarts it on its way (platform §4.5).
+    machine.refreshWatchdog()
     // A trial that dies must give its tries up (platform §4.2).
     let info = facts.info()
     let diedBefore = panic.start(resets: info[0].trial != 0 || facts.asks("panic.reset=1"))
@@ -61,11 +64,14 @@ static TRACING: Flag = Flag.of(false)
     startSupport(&k)
     // The harness's negative control: a run that must be judged a failure.
     if facts.asks("test.control=panic") { panic.because("the harness control") }
+    machine.refreshWatchdog() // an earlier panic's record may have been printed
     checks(&k)
+    machine.refreshWatchdog()
     startCores(&k)
     TRACING.set(facts.asks("trace=1") && startTrace(&k))
     if machine.hasWatchdog() { sched.keepTicking(500_000_000) }
     startFirst(diedBefore, &k)
+    machine.refreshWatchdog()
     // Once, with the other cores running: they have to be stopped.
     if !diedBefore && facts.asks("test.panic=once") { panic.because("test.panic: provoked") }
     entry.startRunning()
@@ -191,7 +197,9 @@ func startCores(_ k: inout Key) {
     entry.startCore(0)
     let info = facts.info()
     for i in 1..<info[0].cpus.to[Int]().min(abi.CORES_MAX) {
-        if !kmap.addStacks(i, &k) || !entry.bootCore(i) {
+        let came = kmap.addStacks(i, &k) && entry.bootCore(i)
+        machine.refreshWatchdog()
+        if !came {
             var l = console.Line.of("vectra: a core did not start: ")
             l.number(i.to[UInt64]())
             l.send()

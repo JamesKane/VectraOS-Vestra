@@ -254,8 +254,8 @@ public const SGI_STOP: UInt64 = 3
 const STRIDE: UInt64 = 0x20000
 const SGI_FRAME: UInt64 = 0x10000
 
-// The SBSA generic watchdog: its control frame. Writing the offset restarts it, which
-// also serves where the refresh frame does not (CIX Sky1).
+// The SBSA generic watchdog: its control frame. The boot stage has armed it. Writing the
+// offset restarts it, which also serves where the refresh frame does not (CIX Sky1).
 static WATCHDOG: F64 = F64.of(0)
 static WATCHDOG_TICKS: F32 = F32.of(0)
 
@@ -264,7 +264,7 @@ public func devices(_ info: Span[handoff.BootInfo]) -> [4]handoff.Extent {
     let i = info[0].watchdogControl
     if i != 0 {
         WATCHDOG.set(DIRECT_BASE + i)
-        WATCHDOG_TICKS.set((info[0].counterHz * 15).min(UInt32.max.to[UInt64]()).to[UInt32]())
+        WATCHDOG_TICKS.set(handoff.watchdogTicks(info[0].counterHz))
     }
     let uart = info[0].console.kind == .pl011
     [
@@ -276,7 +276,7 @@ public func devices(_ info: Span[handoff.BootInfo]) -> [4]handoff.Extent {
 }
 public func hasWatchdog() -> Bool { WATCHDOG.get() != 0 }
 public func refreshWatchdog() {
-    if hasWatchdog() { write32(WATCHDOG.get() + 8, WATCHDOG_TICKS.get()) }
+    if hasWatchdog() { write32(WATCHDOG.get() + handoff.WATCHDOG_OFFSET.to[UInt64](), WATCHDOG_TICKS.get()) }
 }
 
 /// Finds this core's redistributor and enables the timer's interrupt and ours.

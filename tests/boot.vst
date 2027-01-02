@@ -3,7 +3,9 @@
 module tests.boot
 
 import base.bootimg
+import base.bytes
 import base.digest
+import base.gpt
 import base.handoff
 import base.manifest
 import base.slot
@@ -17,10 +19,82 @@ public func all(_ r: inout harness.Runner) {
     r.run("slot.committed", { => committed() })
     r.run("slot.trial", { => trial() })
     r.run("slot.operations", { => operations() })
+    r.run("gpt", { => partitions() })
+    r.run("watchdog", { => watchdog() })
     r.run("manifest", { => manifests() })
     r.run("bootimg", { => images() })
     r.run("memmap.set", { => mapSet() })
     r.run("memmap.place", { => mapPlace() })
+}
+
+/// A disk of 512-byte blocks: a header at block 1, and four entries at block 2.
+struct Table {
+    var header: [512]UInt8
+    var entries: [512]UInt8
+
+    static func make(_ first: UInt64, _ last: UInt64, usable: UInt64 = 34) -> Table {
+        var t = Table(header: [0; 512], entries: [0; 512])
+        var w = bytes.Writer.over(t.entries.mutSpan())
+        w.u32(0x28) // the ESP, as far as anyone looks
+        w.zeroes(28)
+        w.u64(40)
+        w.zeroes(88)
+        let type = gpt.TYPE
+        w.bytes(type.span())
+        w.zeroes(16)
+        w.u64(first)
+        w.u64(last)
+        let sum = digest.crc32(t.entries.span())
+        for crc in [0, 1] {
+            let own = if crc == 0 { 0 } else { digest.crc32(t.header.span().slice(from: 0, to: 92)!) }
+            var h = bytes.Writer.over(t.header.mutSpan())
+            h.bytes(b"EFI PART".span())
+            h.u32(0x10000)
+            h.u32(92)
+            h.u32(own)
+            h.u32(0)
+            h.u64(1)
+            h.u64(100_033)
+            h.u64(usable)
+            h.u64(100_000)
+            h.zeroes(16)
+            h.u64(2)
+            h.u32(4)
+            h.u32(128)
+            h.u32(sum)
+        }
+        t
+    }
+    func open(at: UInt64 = 1, end: UInt64 = 100_033) -> gpt.Header? { gpt.Header.open(self.header.span(), at: at, end: end) }
+    func find(esp: UInt64 = 40) -> gpt.Found { self.open()!.find(self.entries.span(), blockSize: 512, esp: esp) }
+}
+
+func partitions() {
+    var t = Table.make(2048, 4095)
+    harness.check(t.open()!.blocks == 1 && t.find() == gpt.Found.copies(2048, 3072), "two copies, half a MiB apart")
+    harness.check(t.find(esp: 2049) == gpt.Found.none, "a table of another disk")
+    harness.check(t.open(at: 2) == nil && t.open(end: 99_999) == nil, "not of this block, or of this size")
+    for i in 0..<92 {
+        t.header[i] = t.header[i] ^ 1
+        harness.check(t.open() == nil, "damage to the header is noticed")
+        t.header[i] = t.header[i] ^ 1
+    }
+    t.entries[200] = 1
+    harness.check(t.find() == gpt.Found.damaged, "and to the table")
+    let bad: [5](UInt64, UInt64) = [(2048, 4094), (4095, 2048), (33, 4095), (99_000, 100_001), (0, UInt64.max)]
+    for (first, last) in bad {
+        harness.check(Table.make(first, last).find() == gpt.Found.none, "too small, reversed or outside")
+    }
+    harness.check(Table.make(2048, 4095, usable: 2).open() == nil, "partitions over the table")
+}
+
+/// A stage is 15 s, or the 4.29 s that 32 bits hold at the 1 GHz of the Sky1.
+func watchdog() {
+    harness.check(handoff.watchdogTicks(62_500_000) == 937_500_000, "QEMU's counter")
+    harness.check(handoff.watchdogTicks(1_000_000_000) == UInt32.max, "the Sky1's")
+    harness.check(handoff.watchdogTicks(286_331_153) == UInt32.max, "the last that fits")
+    harness.check(handoff.watchdogTicks(286_331_154) == UInt32.max, "the first that does not")
+    harness.check(handoff.watchdogTicks(UInt64.max) == UInt32.max, "any")
 }
 
 func sha256() {
@@ -99,6 +173,14 @@ func noRecord() {
 }
 
 func committed() {
+    var u = slot.World.of(slot.Record.committed(.a, seq: 1), build: [1, 2])
+    harness.check(!u.choose()!.unproven, "a good slot")
+    _ = u.giveUp(.a)
+    harness.check(u.choose()!.unproven, "a fallback to what is not known to work")
+    var kept = slot.Record.committed(.a, seq: 1)
+    kept.spare = true
+    u.record = kept
+    harness.check(!u.choose()!.unproven, "but the previous system is")
     var w = slot.World.of(slot.Record.committed(.a, seq: 1), build: [1, 2])
     harness.check(starts(&w, .a, trial: false) && w.record!.seq == 1, "nothing to write")
     harness.check(starts(&w, .b, trial: false, badA: true), "falls back")
@@ -189,6 +271,9 @@ func manifests() {
         out[i] = out[i] ^ 1
     }
     harness.check(manifest.Manifest.open(out.span().slice(from: 0, to: n - 1)!) == nil, "short")
+    // Files of a fixed size: what follows is not part of it, whatever it is.
+    for i in n..<out.count { out[i] = 0xA5 }
+    harness.check(manifest.Manifest.open(out.span())!.count == m.count, "a longer file")
 
     // Two names that differ only after their end are one name.
     var name: [24]UInt8 = files[0].name
