@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// `vx telemetry`. It counts what is committed, so that the commit which it shows has
+// exactly the lines that were counted. Files that are not committed are reported.
+module vx.figures
+forbid RawMemory, Mmio, Asm, Extern
+
+import std.text
+import telemetry
+import vx.build
+import vx.os
+
+/// The tree with nothing in it: against that, every line of a commit is an added one.
+const EMPTY: StrConst = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+const SITE: StrConst = "../vectra-os.org"
+
+func git[const N: Int](_ parts: [N]Span[UInt8]) -> os.Bytes {
+    var c = os.Command.of([b"/usr/bin/env".span(), b"git".span(), b"-c".span(), b"core.quotePath=false".span()])
+    c.add(parts)
+    let (status, out) = c.capture()
+    if status != 0 { os.die([b"git: ".span(), out.span()]) }
+    out
+}
+
+func count() -> telemetry.Counts {
+    let all = git([b"diff".span(), b"--numstat".span(), b"--no-renames".span(), b"--no-ext-diff".span(),
+        EMPTY.str().bytes(), b"HEAD".span()])
+    var c = telemetry.Counts.none()
+    var bad = false
+    var at = 0
+    while at < all.count() {
+        // Lines added, lines removed and the path, with tabs between.
+        let line = os.lineAt(all.span(), at)
+        at += line.count + 1
+        let first = os.find(line, b"\t".span()) ?? 0
+        let second = os.find(line, b"\t".span(), from: first + 1) ?? 0
+        if first == 0 || second == 0 { os.die([b"unexpected output from git: ".span(), line]) }
+        let path = line.slice(from: second + 1, to: line.count)!
+        match telemetry.classify(path) {
+            case .notSource: ()
+            case .unknown: {
+                os.complain([path, b": source that no rule speaks of".span()])
+                bad = true
+            }
+            case .counted(let g): {
+                let lines = text.decimal(line.slice(from: 0, to: first)!)
+                if let n = lines { c.add(g, n) } else {
+                    os.complain([path, b": not a text".span()])
+                    bad = true
+                }
+            }
+        }
+    }
+    if bad { os.die([b"give each a rule in tools/telemetry/telemetry.vst".span()]) }
+    c
+}
+
+func uncommitted() {
+    let all = git([b"status".span(), b"--porcelain".span(), b"--no-renames".span(), b"--untracked-files=all".span()])
+    var n: UInt = 0
+    var at = 0
+    while at < all.count() {
+        let line = os.lineAt(all.span(), at)
+        at += line.count + 1
+        if line.count <= 3 { continue }
+        match telemetry.classify(line.slice(from: 3, to: line.count)!) {
+            case .notSource: ()
+            case _: n += 1
+        }
+    }
+    if n != 0 {
+        let many = telemetry.grouped(n)
+        os.complain([b"counted HEAD; source files not committed, and not in these figures: ".span(), many.bytes()])
+    }
+}
+
+func row(_ name: StrConst, _ lines: UInt, _ files: UInt?) {
+    var line = os.bytes()
+    line.append(name.str().bytes())
+    let n = telemetry.grouped(lines)
+    while line.count() + n.count() < 26 { line.push(32) }
+    line.append(n.bytes())
+    if let f = files {
+        let m = telemetry.grouped(f)
+        while line.count() + m.count() < 33 { line.push(32) }
+        line.append(m.bytes())
+    }
+    os.say([line.span()])
+}
+
+func putInto(_ site: Span[UInt8], _ c: telemetry.Counts, _ commit: telemetry.Number) {
+    let path = os.join([site, b"/index.html".span()])
+    let page = build.read(path.span())
+    let out = do { try telemetry.rewrite(page.bytes(), c, commit: commit) } catch let e {
+        let (what, region): (StrConst, StrConst) = match e {
+            case .markers(let r): ("want one opening and one closing comment of vx:", r)
+            case .noPlace(let r): ("a figure has no place in vx:", r)
+            case .twoPlaces(let r): ("a figure has more than one place in vx:", r)
+            case .overlap(let r): ("two figures have one place in vx:", r)
+        }
+        os.die([path.span(), b": ".span(), what.str().bytes(), region.str().bytes()])
+    }
+    if text.equal(out.span(), page.bytes()) {
+        os.say([b"vx: ".span(), path.span(), b" is up to date".span()])
+        return
+    }
+    build.write(path.span(), out.span())
+    os.say([b"vx: ".span(), path.span(), b" updated".span()])
+}
+
+/// Prints the figures, and with `site` puts them into the page there.
+public func report(site: os.Path?) {
+    let said = git([b"rev-parse".span(), b"--short=7".span(), b"HEAD".span()])
+    var hash = telemetry.Number.empty()
+    _ = hash.append(os.lineAt(said.span(), 0))
+    let c = count()
+    uncommitted()
+    os.say([b"written lines at ".span(), hash.bytes(), b"       files".span()])
+    let names: [telemetry.GROUPS]StrConst = [
+        "kernel", "drivers", "userland", "boot + shared", "tests + models", "host vx",
+    ]
+    for i in 0..<telemetry.GROUPS { row(names[i], c.lines[i], c.files[i]) }
+    row("delivered", c.delivered(), nil)
+    row("repo total", c.total(), nil)
+    if let s = site { putInto(s.bytes(), c, hash) }
+}
+public func usualSite() -> os.Path { os.Path.of(SITE.str().bytes())! }

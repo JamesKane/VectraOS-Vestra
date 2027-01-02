@@ -12,6 +12,7 @@ import tests.ipc
 import tests.kernel
 import tests.protocols
 import tests.ring
+import tests.telemetry
 import tests.threads
 import tests.waitmodels
 import tests.waits
@@ -22,6 +23,7 @@ func main() -> Int32 {
     boot.all(&r)
     acpi.all(&r)
     disk.all(&r)
+    telemetry.all(&r)
     ring.all(&r)
     kernel.all(&r)
     core.all(&r)

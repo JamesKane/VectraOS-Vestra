@@ -22,12 +22,14 @@ targets = ["aarch64-macos"]
 "tests.callmodel" = ["callmodel.vst"]
 "tests.acpi" = ["acpi.vst"]
 "tests.disk" = ["disk.vst"]
+"tests.telemetry" = ["telemetry.vst"]
 
 [dependencies]
 std = { toolchain = true }
 kernel = { path = "../kernel" }
 base = { path = "../base" }
 disk = { path = "../tools/disk" }
+telemetry = { path = "../tools/telemetry" }
 
 [[image]]
 name = "tests"

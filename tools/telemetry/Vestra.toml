@@ -1,0 +1,11 @@
+# Counts the lines that were written, and puts the figures into the website's page. A
+# package of its own, so that the host tests reach it too.
+[package]
+name = "telemetry"
+targets = ["aarch64-macos"]
+
+[modules]
+"telemetry" = ["telemetry.vst"]
+
+[dependencies]
+std = { toolchain = true }

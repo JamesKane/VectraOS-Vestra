@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The counting of lines, and the figures in a page.
+module tests.telemetry
+forbid RawMemory, Mmio, Asm, Extern
+
+import std.heap
+import std.text
+import telemetry
+import tests.harness
+
+public func all(_ r: inout harness.Runner) {
+    r.run("telemetry.groups", { => groups() })
+    r.run("telemetry.page", { => pages() })
+}
+
+func groupOf(_ path: StrConst) -> Int {
+    match telemetry.classify(path.str().bytes()) {
+        case .counted(let g): g.rawValue
+        case .notSource: 100
+        case .unknown: 200
+    }
+}
+
+func groups() {
+    let wanted: [19](StrConst, Int) = [
+        ("kernel/ipc.vst", 0), ("kernel/arm64/entry.vst", 0), ("kernel/host/machine.vst", 4), ("drivers/blk/blk.vst", 1),
+        ("services/log/log.vst", 2), ("base/sys.vst", 2), ("base/abi.vst", 3), ("boot/stage/stage.vst", 3),
+        ("tests/ipc.vst", 4), ("user/userboot.vst", 4), ("tools/vx/os.vst", 5), ("tools/disk/disk.vst", 5),
+        ("kernel/image.ld", 100), ("README.md", 100), ("vx", 100), ("docs/compiler/libraries/app/app.vst", 100),
+        // No rule: somebody has to decide.
+        ("lib/new/new.vst", 200), ("kernel/quick.S", 200), ("tools/make.py", 200),
+    ]
+    for (path, group) in wanted { harness.check(groupOf(path) == group, path) }
+}
+
+const PAGE: StrConst = "0 LOC vxc 9<!-- vx:note -->(commit 0000000, x)<!-- /vx:note --><!-- vx:head --><a accent-cyan\">1 LOC &middot; abc</span><!-- /vx:head --><!-- vx:kernel -->loc-value\">1 <span aria-valuemax=\"1\" aria-valuenow=\"1\" --pct: 1.0% loc-pct\">1.0% arm64 &middot; 1 files<!-- /vx:kernel --><!-- vx:drivers -->loc-value\">1 <span aria-valuemax=\"1\" aria-valuenow=\"1\" --pct: 1% loc-pct\">1.0% 1 files<!-- /vx:drivers --><!-- vx:userland -->loc-value\">1 <span aria-valuemax=\"1\" aria-valuenow=\"1\" --pct: 1% loc-pct\">1.0% 1 files<!-- /vx:userland --><!-- vx:foot -->BOOT + SHARED:</span> <span class=\"v\">1<TESTS + MODELS:</span> <span class=\"v\">1<HOST VX:</span> <span class=\"v\">1<v-bright\">1 LOC<!-- /vx:foot -->end 1 files"
+const WANT: StrConst = "0 LOC vxc 9<!-- vx:note -->(commit 12ab34f, x)<!-- /vx:note --><!-- vx:head --><a accent-cyan\">12,000 LOC &middot; 12ab34f</span><!-- /vx:head --><!-- vx:kernel -->loc-value\">11,500 <span aria-valuemax=\"12000\" aria-valuenow=\"11500\" --pct: 95.8% loc-pct\">95.8% arm64 &middot; 1 files<!-- /vx:kernel --><!-- vx:drivers -->loc-value\">0 <span aria-valuemax=\"12000\" aria-valuenow=\"0\" --pct: 0% loc-pct\">0.0% 0 files<!-- /vx:drivers --><!-- vx:userland -->loc-value\">500 <span aria-valuemax=\"12000\" aria-valuenow=\"500\" --pct: 4.2% loc-pct\">4.2% 2 files<!-- /vx:userland --><!-- vx:foot -->BOOT + SHARED:</span> <span class=\"v\">999<TESTS + MODELS:</span> <span class=\"v\">1,234,567<HOST VX:</span> <span class=\"v\">0<v-bright\">1,247,566 LOC<!-- /vx:foot -->end 1 files"
+
+func pages() {
+    var c = telemetry.Counts.none()
+    c.add(.kernel, 11500)
+    c.add(.userland, 300)
+    c.add(.userland, 200)
+    c.add(.shared, 999)
+    c.add(.tests, 1_234_567)
+    let commit = telemetry.Number.of(b"12ab34f".span())!
+    let page = PAGE.str().bytes()
+    do {
+        let out = try telemetry.rewrite(page, c, commit: commit)
+        harness.check(text.equal(out.span(), WANT.str().bytes()), "every figure, and nothing else")
+        let again = try telemetry.rewrite(out.span(), c, commit: commit)
+        harness.check(text.equal(again.span(), out.span()), "the same again")
+    } catch { harness.check(false, "a page that is as it should be") }
+    // A page that is not as it should be is refused whole.
+    for cut in 40..<page.count - 20 {
+        do {
+            _ = try telemetry.rewrite(page.slice(from: 0, to: cut)!, c, commit: commit)
+            harness.check(false, "a page without its end")
+        } catch {}
+    }
+    var twice = telemetry.Bytes.make(heap.Heap.make())
+    twice.append(page)
+    twice.append(page)
+    do {
+        _ = try telemetry.rewrite(twice.span(), c, commit: commit)
+        harness.check(false, "every mark twice")
+    } catch {}
+}

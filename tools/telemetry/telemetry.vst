@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// What `vx telemetry` counts, by the rule of the C tree, and how the figures get into the
+// website's page: only numbers are replaced there, each in the one place that is marked
+// for it. All else in the page is its owner's.
+module telemetry
+forbid RawMemory, Mmio, Asm, Extern
+
+import std.fmt
+import std.heap
+import std.text
+import std.vec
+
+public typealias Bytes = vec.Vec[UInt8, heap.Heap]
+public typealias Number = text.FixedText[32]
+
+// ---- what is counted ----
+
+public enum Group: Int {
+    case kernel = 0
+    case drivers = 1
+    case userland = 2
+    case shared = 3
+    case tests = 4
+    case vx = 5
+}
+public const GROUPS: Int = 6
+
+public enum Kind {
+    case counted(Group)
+    case notSource
+    /// Source that no rule speaks of, which must not pass unnoticed.
+    case unknown
+}
+
+/// The first that the path starts with wins. A new directory of libraries needs a line
+/// here; a new program in one that is here does not.
+const RULES: [13](StrConst, Group) = [
+    ("tests/", .tests),
+    // `userboot` is the program of the boot tests.
+    ("user/", .tests), ("kernel/", .kernel), ("drivers/", .drivers), ("sys/", .userland), ("services/", .userland),
+    ("apps/", .userland),
+    // What programs make system calls with.
+    ("base/sys.vst", .userland), ("base/", .shared), ("boot/", .shared), ("tools/vx/", .vx), ("tools/disk/", .vx),
+    ("tools/telemetry/", .vx),
+]
+/// In other languages. Shell scripts, manifests and linker scripts are not counted.
+const OTHERS: [11]StrConst = [".c", ".h", ".S", ".s", ".asm", ".cc", ".cpp", ".hpp", ".rs", ".py", ".swift"]
+
+func endsWith(_ s: Span[UInt8], _ end: Span[UInt8]) -> Bool {
+    s.count >= end.count && text.equal(s.slice(from: s.count - end.count, to: s.count)!, end)
+}
+func isAt(_ s: Span[UInt8], _ at: Int, _ what: Span[UInt8]) -> Bool {
+    at + what.count <= s.count && text.equal(s.slice(from: at, to: at + what.count)!, what)
+}
+
+public func classify(_ path: Span[UInt8]) -> Kind {
+    for o in OTHERS { if endsWith(path, o.str().bytes()) { return .unknown } }
+    if !endsWith(path, b".vst".span()) { return .notSource }
+    // The samples that go with a report to the compiler are no part of the system.
+    if text.startsWith(path, b"docs/".span()) { return .notSource }
+    // Host mocks are of the tests, wherever they are.
+    for i in 0..<path.count { if isAt(path, i, b"/host/".span()) { return .counted(.tests) } }
+    for (start, group) in RULES { if text.startsWith(path, start.str().bytes()) { return .counted(group) } }
+    return .unknown
+}
+
+public struct Counts {
+    public var lines: [GROUPS]UInt
+    public var files: [GROUPS]UInt
+
+    public static func none() -> Counts { Counts(lines: [0; GROUPS], files: [0; GROUPS]) }
+    public inout func add(_ g: Group, _ lines: UInt) {
+        self.lines[g.rawValue] += lines
+        self.files[g.rawValue] += 1
+    }
+    /// What the system is made of: neither what is shared with the boot chain nor tools.
+    public func delivered() -> UInt { self.lines[0] + self.lines[1] + self.lines[2] }
+    public func total() -> UInt {
+        var n: UInt = 0
+        for l in self.lines { n += l }
+        n
+    }
+}
+
+/// With commas: 12,345.
+public func grouped(_ n: UInt) -> Number {
+    let digits = plain(n)
+    var out = Number.empty()
+    for i in 0..<digits.count() {
+        if i != 0 && (digits.count() - i) % 3 == 0 { _ = out.push(44) }
+        _ = out.push(digits.bytes()[i])
+    }
+    out
+}
+func plain(_ n: UInt) -> Number {
+    var out = Number.empty()
+    _ = fmt.decimal(&out, n)
+    out
+}
+/// In percent, with one decimal.
+func share(_ part: UInt, _ whole: UInt) -> Number {
+    let tenths = if whole == 0 { 0.to[UInt]() } else { (part * 2000 + whole) / (whole * 2) }
+    var out = plain(tenths / 10)
+    _ = out.push(46)
+    _ = out.push(48 + (tenths % 10).to[UInt8]())
+    out
+}
+
+// ---- the page ----
+
+/// Why a page is left as it is, with the region.
+public enum Problem {
+    /// There is not one comment that opens it, and one after that which closes it.
+    case markers(StrConst)
+    case noPlace(StrConst)
+    case twoPlaces(StrConst)
+    case overlap(StrConst)
+}
+
+enum Digits {
+    case number
+    case decimal
+    case hex
+}
+func isOf(_ d: Digits, _ c: UInt8) -> Bool {
+    let digit = c >= 48 && c <= 57
+    match d {
+        case .number: digit || c == 44
+        case .decimal: digit || c == 46
+        case .hex: digit || c >= 97 && c <= 102
+    }
+}
+
+/// A value to replace: the run of digits between `before` and `after`, which the region
+/// must have exactly once.
+struct Slot {
+    let region: StrConst
+    let before: StrConst
+    let digits: Digits
+    let after: StrConst
+    let value: Number
+}
+struct Place { let at: Int; let end: Int; let slot: Int }
+
+typealias Slots = vec.Vec[Slot, heap.Heap]
+typealias Places = vec.Vec[Place, heap.Heap]
+
+/// Where `what` is, if it is there once.
+func only(_ s: Span[UInt8], _ what: Span[UInt8]) -> Int? {
+    var found: Int? = nil
+    for i in 0..<s.count {
+        if s[i] != what[0] || !isAt(s, i, what) { continue }
+        if found != nil { return nil }
+        found = i
+    }
+    found
+}
+
+func marker(_ open: StrConst, _ region: StrConst) -> text.FixedText[48] {
+    var m = text.FixedText[48].empty()
+    _ = m.append(open.str().bytes())
+    _ = m.append(region.str().bytes())
+    _ = m.append(b" -->".span())
+    m
+}
+
+func place(_ page: Span[UInt8], _ s: Slot, _ index: Int) throws(Problem) -> Place {
+    let open = marker("<!-- vx:", s.region)
+    let close = marker("<!-- /vx:", s.region)
+    let (from, to) = if let a = only(page, open.bytes()) {
+        if let b = only(page, close.bytes()) { (a + open.count(), b) } else { throw .markers(s.region) }
+    } else { throw .markers(s.region) }
+    if to < from { throw .markers(s.region) }
+    let region = page.slice(from: 0, to: to)!
+    var found: Place? = nil
+    var i = from
+    while i < to {
+        if !isAt(region, i, s.before.str().bytes()) {
+            i += 1
+            continue
+        }
+        let start = i + s.before.str().bytes().count
+        var end = start
+        while end < to && isOf(s.digits, region[end]) { end += 1 }
+        if end == start || !isAt(region, end, s.after.str().bytes()) {
+            i += 1
+            continue
+        }
+        if found != nil { throw .twoPlaces(s.region) }
+        found = Place(at: start, end: end, slot: index)
+        i = end // a run is taken whole, never its tail
+    }
+    if let p = found { return p }
+    throw .noPlace(s.region)
+}
+
+func slots(_ c: Counts, _ commit: Number) -> Slots {
+    var all = Slots.make(heap.Heap.make())
+    let delivered = c.delivered()
+    all.push(Slot(region: "note", before: "commit ", digits: .hex, after: ",", value: commit))
+    all.push(Slot(region: "head", before: "accent-cyan\">", digits: .number, after: " LOC", value: grouped(delivered)))
+    all.push(Slot(region: "head", before: "&middot; ", digits: .hex, after: "</span>", value: commit))
+    let cards: [3](StrConst, Int) = [("kernel", 0), ("drivers", 1), ("userland", 2)]
+    for (r, g) in cards {
+        let n = c.lines[g]
+        let part = share(n, delivered)
+        all.push(Slot(region: r, before: "loc-value\">", digits: .number, after: " <span", value: grouped(n)))
+        all.push(Slot(region: r, before: "aria-valuemax=\"", digits: .number, after: "\"", value: plain(delivered)))
+        all.push(Slot(region: r, before: "aria-valuenow=\"", digits: .number, after: "\"", value: plain(n)))
+        let width = if n == 0 { plain(0) } else { part }
+        all.push(Slot(region: r, before: "--pct: ", digits: .decimal, after: "%", value: width))
+        all.push(Slot(region: r, before: "loc-pct\">", digits: .decimal, after: "%", value: part))
+        all.push(Slot(region: r, before: "", digits: .number, after: " file", value: grouped(c.files[g])))
+    }
+    let foot: [4](StrConst, StrConst, UInt) = [
+        ("BOOT + SHARED:</span> <span class=\"v\">", "<", c.lines[3]),
+        ("TESTS + MODELS:</span> <span class=\"v\">", "<", c.lines[4]),
+        ("HOST VX:</span> <span class=\"v\">", "<", c.lines[5]), ("v-bright\">", " LOC", c.total()),
+    ]
+    for (before, after, n) in foot {
+        all.push(Slot(region: "foot", before: before, digits: .number, after: after, value: grouped(n)))
+    }
+    all
+}
+
+/// The page with these figures. Nothing is given if one of them has no place.
+public func rewrite(_ page: Span[UInt8], _ c: Counts, commit: Number) throws(Problem) -> Bytes {
+    let all = slots(c, commit)
+    var places = Places.make(heap.Heap.make())
+    for i in 0..<all.count() { places.push(try place(page, all.span()[i], i)) }
+    var out = Bytes.make(heap.Heap.make())
+    var done = 0
+    // In the order of the page, which need not be that of the slots.
+    for _ in 0..<places.count() {
+        var next: Place? = nil
+        for p in places.span() { if p.at >= done && p.at < (next?.at ?? page.count) { next = p } }
+        let p = if let found = next { found } else { throw .overlap("page") }
+        out.append(page.slice(from: done, to: p.at)!)
+        out.append(all.span()[p.slot].value.bytes())
+        done = p.end
+    }
+    out.append(page.slice(from: done, to: page.count)!)
+    out
+}

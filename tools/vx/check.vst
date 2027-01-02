@@ -9,9 +9,9 @@ import vx.boot
 import vx.build
 import vx.os
 
-const PACKAGES: [11]StrConst = [
+const PACKAGES: [12]StrConst = [
     "base", "kernel", "user", "boot/loader", "boot/stage", "tests", "tests/stagehang", "tests/stagereturn",
-    "tests/refused", "tools/disk", "tools/vx",
+    "tests/refused", "tools/disk", "tools/telemetry", "tools/vx",
 ]
 
 /// Every source has its license and the layout of the formatter.

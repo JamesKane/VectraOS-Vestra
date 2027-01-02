@@ -10,11 +10,13 @@ targets = ["aarch64-macos"]
 "vx.boot" = ["boot.vst"]
 "vx.scenario" = ["scenario.vst"]
 "vx.check" = ["check.vst"]
+"vx.figures" = ["figures.vst"]
 
 [dependencies]
 std = { toolchain = true }
 base = { path = "../../base" }
 disk = { path = "../disk" }
+telemetry = { path = "../telemetry" }
 
 [[image]]
 name = "vx"

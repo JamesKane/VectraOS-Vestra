@@ -9,9 +9,10 @@ import std.text
 import vx.boot
 import vx.build
 import vx.check
+import vx.figures
 import vx.os
 
-const USAGE: StrConst = "usage: ./vx build | test | boot [--slots | --control | --counted] | check | repro\n       options: --release, --arch arm64, --arch amd64"
+const USAGE: StrConst = "usage: ./vx build | test | boot [--slots | --control | --counted] | check | repro | telemetry [--site [PATH]]\n       options: --release, --arch arm64, --arch amd64"
 
 /// Builds twice into two places and lists what differs.
 func repro(_ given: build.Config) -> Bool {
@@ -55,11 +56,21 @@ func main() -> Int32 {
     if args.count < 2 { os.die([USAGE.str().bytes()]) }
     var c = build.Config(isRelease: false, arm64: true, amd64: true, directory: "build")
     var what = boot.What.usual
+    var site: os.Path? = nil
+    let isTelemetry = text.equal(args.bytes(1), b"telemetry".span())
     var i = 2
     while i < args.count {
         let a = args.bytes(i)
         let isArch = text.equal(a, b"--arch".span()) && i + 1 < args.count
-        if text.equal(a, b"--release".span()) {
+        if isTelemetry {
+            if site != nil || !text.equal(a, b"--site".span()) { os.die([USAGE.str().bytes()]) }
+            site = figures.usualSite()
+            if i + 1 < args.count {
+                i += 1
+                site = os.Path.of(args.bytes(i))
+                if site == nil { os.die([b"the path is too long".span()]) }
+            }
+        } else if text.equal(a, b"--release".span()) {
             c.isRelease = true
         } else if text.equal(a, b"--control".span()) {
             what = .control
@@ -91,6 +102,8 @@ func main() -> Int32 {
         ok = check.sources()
     } else if text.equal(command, b"repro".span()) {
         ok = repro(c)
+    } else if isTelemetry {
+        figures.report(site: site)
     } else if text.equal(command, b"boot".span()) {
         build.all(c)
         for a in [handoff.Arch.arm64, handoff.Arch.amd64] { if c.has(a) { ok = boot.boot(c, a, what) && ok } }

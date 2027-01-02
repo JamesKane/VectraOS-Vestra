@@ -19,6 +19,7 @@ The design is in `docs/`; the process for a milestone is in `docs/milestones/REA
     ./vx build | test | boot | check | repro        --release, --arch arm64|amd64
     ./vx boot --counted --release                   figures that do not vary; masked time must be under 5 ms
     ./vx boot --slots                               all scenarios, about 8 min
+    ./vx telemetry --site                           counts HEAD, and puts the figures into ../vectra-os.org/index.html
     .toolchain/v check --package kernel --all-targets
     .toolchain/v explain <code>
 

@@ -24,6 +24,7 @@ first `./vx` builds it, which takes some minutes, and so does the first after th
     ./vx boot --slots       the boot, panic, protection and latency scenarios
     ./vx check              formatting and license lines
     ./vx repro              builds twice, and compares
+    ./vx telemetry          counts the written lines of HEAD; --site puts them into ../vectra-os.org
 
 `--release` and `--arch arm64|amd64` go with any of them that build. Images and logs are in
 `build/<variant>/<arch>/`.
