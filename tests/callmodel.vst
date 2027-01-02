@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// The state machine of a call (M02-1 §4.1), for the model checker: a caller, a server that
+// takes the call and replies, a deadline, and the endpoint's end. The wait word is the
+// kernel's own; what is done under the locks is written out. Written before the kernel's
+// code, which follows it.
+module tests.callmodel
+
+import kernel.protocols
+import tests.checker
+import tests.harness
+import tests.models
+
+public func all(_ r: inout harness.Runner) {
+    r.run("model.call", { => calls() })
+    r.run("model.call-mutations", { => mutations() })
+}
+
+typealias Cell = checker.Cell
+
+// What the protocol works on.
+const WORD: Int = 0
+const ENDPOINT: Int = 1
+const CALL: Int = 2
+const POINT: Int = 3
+
+// Under the locks: the endpoint's, with the call's for the first.
+const LINKED: Int = 10
+const CLOSED: Int = 11
+const NOTICE: Int = 12
+// The call's.
+const STATE: Int = 13
+const TOKEN: Int = 14
+const STAGED: Int = 15
+const STATUS: Int = 16
+// What came of it.
+const REFS: Int = 20
+const FREED: Int = 21
+const DISPOSED: Int = 22
+const RETURNED: Int = 23
+const SAW: Int = 24
+const ACCEPTED: Int = 25
+const TAKES: Int = 26
+const REPLY_DISPOSED: Int = 27
+const SENT: Int = 28
+
+const QUEUED: UInt64 = 1
+const TAKEN: UInt64 = 2
+const DONE: UInt64 = 3
+const COLLECTED: UInt64 = 4
+
+const OK: UInt64 = 1
+const TIMED_OUT: UInt64 = 2
+const REVOKED: UInt64 = 3
+const CANCELED: UInt64 = 4
+
+enum Fault { case none; case noClaim; case noEndpointLock; case earlyUnlock; case noLinkRef; case noNotice }
+derive(Eq) for Fault
+
+/// What the server does with the token.
+enum Server { case replies; case closes; case keeps }
+derive(Eq) for Server
+
+struct Calls {
+    let fault: Fault
+    let server: Server
+    /// Who else is there.
+    let times: Bool
+    let ends: Bool
+    let switches: Int
+}
+
+func word() -> protocols.Wait[Cell] { protocols.Wait[Cell].over(Cell.at(WORD)) }
+func isArmed() -> Bool { Cell.at(WORD).get() & 0xFF == 1 || Cell.at(WORD).get() & 0xFF == 2 }
+func get(_ w: Int) -> UInt64 { Cell.at(w).get() }
+func set(_ w: Int, _ v: UInt64) { Cell.at(w).set(v) }
+
+extension Calls {
+    func drop() {
+        checker.require(get(REFS) > 0, "a ref too many is dropped")
+        if models.add(REFS, -1) == 0 { _ = models.add(FREED, 1) }
+    }
+    func lockCall() using Suspend {
+        models.lock(CALL)
+        checker.require(get(FREED) == 0, "a call is used after it was freed")
+    }
+    /// With both locks. The link's ref goes to the caller of this.
+    func unlink() {
+        checker.require(models.note(LINKED), "unlinked twice")
+        set(LINKED, 0)
+    }
+
+    /// The caller goes on, with what its call came to. Only the winner of its wait does this.
+    func returns(_ status: UInt64) {
+        _ = models.add(RETURNED, 1)
+        set(SAW, status)
+    }
+
+    /// The woken caller runs its call again.
+    func collect() using Suspend {
+        self.lockCall()
+        checker.require(get(STATE) == DONE, "a caller is woken for a call that is not done")
+        set(STATE, COLLECTED)
+        let status = get(STATUS)
+        let reply = models.note(STAGED)
+        set(STAGED, 0)
+        models.unlock(CALL)
+        if reply { _ = models.add(if status == OK { REPLY_DISPOSED } else { DISPOSED }, 1) }
+        self.returns(status)
+        self.drop()
+    }
+
+    func send() using Suspend {
+        set(REFS, 1)
+        models.lock(ENDPOINT)
+        if models.note(CLOSED) {
+            models.unlock(ENDPOINT)
+            _ = models.add(DISPOSED, 1)
+            self.returns(REVOKED)
+            self.drop()
+            return
+        }
+        self.lockCall()
+        set(SENT, 1)
+        set(STATE, QUEUED)
+        set(STAGED, 1)
+        set(LINKED, 1)
+        if self.fault != .noLinkRef { _ = models.add(REFS, 1) }
+        _ = word().arm(cancellable: true)
+        models.unlock(CALL)
+        models.unlock(ENDPOINT)
+    }
+
+    /// The winner of the caller's wait, for a deadline, a cancel or a kill.
+    func abandon() using Suspend {
+        let locks = self.fault != .noEndpointLock
+        if locks { models.lock(ENDPOINT) }
+        self.lockCall()
+        let state = get(STATE)
+        var linked = false
+        var staged = false
+        if state == QUEUED || state == TAKEN {
+            if models.note(LINKED) {
+                checker.require(state == QUEUED, "a taken call is queued")
+                self.unlink()
+                linked = true
+            }
+            if state == TAKEN && models.note(TOKEN) && !models.note(CLOSED) && self.fault != .noNotice { set(NOTICE, 1) }
+            staged = models.note(STAGED)
+            set(STAGED, 0)
+            set(STATE, DONE)
+            set(STATUS, TIMED_OUT)
+        }
+        models.unlock(CALL)
+        if locks { models.unlock(ENDPOINT) }
+        if staged { _ = models.add(DISPOSED, 1) }
+        if linked { self.drop() }
+        self.returns(TIMED_OUT)
+        self.drop()
+    }
+
+    /// Takes the call, if it is there. `true` with a token.
+    func take() using Suspend -> Bool {
+        models.lock(ENDPOINT)
+        if models.note(CLOSED) || Cell.at(LINKED).loadRelaxed() == 0 {
+            models.unlock(ENDPOINT)
+            return false
+        }
+        self.lockCall()
+        self.unlink()
+        if get(STATE) != QUEUED {
+            models.unlock(CALL)
+            models.unlock(ENDPOINT)
+            self.drop()
+            return false
+        }
+        set(STATE, TAKEN)
+        models.unlock(ENDPOINT)
+        if self.fault == .earlyUnlock { models.unlock(CALL) }
+        // The link's ref becomes the token's.
+        set(TOKEN, 1)
+        _ = models.add(TAKES, 1)
+        let staged = Cell.at(STAGED).loadRelaxed()
+        Cell.at(POINT).storeRelaxed(1)
+        set(STAGED, 0)
+        if self.fault != .earlyUnlock { models.unlock(CALL) }
+        if staged != 0 { _ = models.add(DISPOSED, 1) }
+        true
+    }
+
+    /// Replies, or closes the token. Either way the token is used up.
+    func answer() using Suspend {
+        self.lockCall()
+        set(TOKEN, 0)
+        var won = false
+        if get(STATE) == TAKEN {
+            won = word().claim(word().peek(), .event) || self.fault == .noClaim
+            if won {
+                set(STATE, DONE)
+                set(STATUS, if (self.server == .replies) { OK } else { CANCELED })
+                if (self.server == .replies) { set(STAGED, 1) }
+            }
+        }
+        models.unlock(CALL)
+        if (self.server == .replies) {
+            if won { set(ACCEPTED, 1) } else { _ = models.add(REPLY_DISPOSED, 1) }
+        }
+        if won { self.collect() }
+        self.drop()
+    }
+
+    /// The endpoint's destructor.
+    func end() using Suspend {
+        models.lock(ENDPOINT)
+        set(CLOSED, 1)
+        set(NOTICE, 0)
+        models.unlock(ENDPOINT)
+        models.lock(ENDPOINT)
+        if Cell.at(LINKED).loadRelaxed() == 0 {
+            models.unlock(ENDPOINT)
+            return
+        }
+        self.lockCall()
+        self.unlink()
+        // If the claim fails the call is left to whoever has won.
+        let won = get(STATE) == QUEUED && word().claim(word().peek(), .sourceEnded)
+        if won {
+            set(STATE, DONE)
+            set(STATUS, REVOKED)
+        }
+        models.unlock(CALL)
+        models.unlock(ENDPOINT)
+        if won { self.collect() }
+        self.drop()
+    }
+}
+
+extension Calls: checker.Model {
+    func threads() -> Int { 2 + if self.times { 1 } else { 0 } + if self.ends { 1 } else { 0 } }
+    func buffers() -> Bool { false }
+    func preemptions() -> Int { self.switches }
+    func setup() {}
+    func thread(_ i: Int) using Suspend {
+        match i {
+            case 0: self.send()
+            case 1: if self.take() && self.server != .keeps { self.answer() }
+            case 2: if self.times {
+                if word().claim(word().peek(), .timeout) { self.abandon() }
+            } else { self.end() }
+            case _: self.end()
+        }
+    }
+
+    func done() {
+        let waits = isArmed()
+        // The server still has its token, and a ref with that.
+        let kept = if models.note(TOKEN) { 1 } else { 0 }.to[UInt64]()
+        if kept == 1 && !waits {
+            checker.require(get(SAW) == TIMED_OUT && get(REFS) == 1, "the token keeps the call")
+            checker.require(models.note(NOTICE) || models.note(CLOSED), "the server is told that its caller left")
+        }
+        checker.require(get(RETURNED) == if waits { 0 } else { 1 }, "a caller returns once, or waits")
+        // One who waits is in the queue of an endpoint that lives: everybody else has finished.
+        if waits && kept == 1 {
+            checker.require(get(STATE) == TAKEN && get(DISPOSED) == 1, "a taken call waits for its reply")
+        } else if waits {
+            checker.require(models.note(LINKED) && !models.note(CLOSED), "a caller waits for nothing")
+            checker.require(get(STAGED) == 1 && get(DISPOSED) == 0, "its handles are with the call")
+        } else {
+            checker.require(get(DISPOSED) == 1 && !models.note(STAGED), "the handles sent have one end")
+            checker.require(get(REFS) == kept && get(FREED) == 1 - kept, "the call is freed once")
+            checker.require(!models.note(LINKED), "nothing is left queued")
+        }
+        if (self.server == .replies) && get(TAKES) != 0 {
+            checker.require(get(REPLY_DISPOSED) == 1, "the handles of a reply have one end")
+            checker.require((get(ACCEPTED) == 1) == (get(SAW) == OK), "a reply is accepted if the caller sees it")
+        }
+    }
+}
+
+func model(
+    _ fault: Fault, _ server: Server = .replies, times: Bool = true, ends: Bool = true, preemptions: Int = 2
+) -> Calls { Calls(fault: fault, server: server, times: times, ends: ends, switches: preemptions) }
+
+func calls() {
+    models.passes(model(.none, ends: false, preemptions: 4), "reply against a deadline")
+    models.passes(model(.none, times: false, preemptions: 4), "reply against the endpoint's end")
+    models.passes(model(.none, .closes, ends: false, preemptions: 4), "a closed token against a deadline")
+    models.passes(model(.none, .keeps, preemptions: 3), "a token that is kept, deadline and end")
+    models.passes(model(.none), "reply, deadline and end")
+    models.passes(model(.none, .closes), "a closed token, deadline and end")
+}
+
+func mutations() {
+    models.fails(model(.noClaim, ends: false), "a reply without the claim is caught")
+    models.fails(model(.noEndpointLock, ends: false), "an unlink without the endpoint's lock is caught")
+    models.fails(model(.earlyUnlock, ends: false), "a take that lets go before the refs have moved is caught")
+    models.fails(model(.noNotice, .keeps, ends: false), "a server that is not told is caught")
+    models.fails(model(.noLinkRef, ends: false), "a link without a ref is caught")
+}

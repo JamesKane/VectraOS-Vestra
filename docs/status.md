@@ -61,7 +61,8 @@ Fixed in both already: the other bugs in the [retrospective](RETROSPECTIVE.md#bu
 |---|---|
 | 1 `Sys` and the test list | the operations of step 2 in `base/sys.vst`; the test list is the one program `userboot`. Test programs of their own come with the steps that need them |
 | 2 Signal, Doorbell, address wait, Wait_Set | done, with `thread_cancel`, deadlines with leeway, `random_read` before the seed, and the wake at a thread's exit |
-| 3 to 7 | not started |
+| 3 Endpoints and calls | begun: the state machine of a call (M02-1 §4.1) as a model, `tests/callmodel.vst`, before the kernel's code. Reply, closed or kept token, deadline and endpoint's end against each other, up to 4 forced switches with three parties and 2 or 3 with four; 5 mutations, each caught for its own reason. Nothing of it is in the kernel yet |
+| 4 to 7 | not started |
 
 What step 2 rests on, in QEMU on both arches, debug and release:
 

@@ -18,6 +18,7 @@ targets = ["aarch64-macos"]
 "tests.threads" = ["threads.vst"]
 "tests.waits" = ["waits.vst"]
 "tests.waitmodels" = ["waitmodels.vst"]
+"tests.callmodel" = ["callmodel.vst"]
 "tests.acpi" = ["acpi.vst"]
 "tests.disk" = ["disk.vst"]
 

@@ -3,6 +3,7 @@ module tests
 
 import tests.acpi
 import tests.boot
+import tests.callmodel
 import tests.elf
 import tests.core
 import tests.disk
@@ -27,5 +28,6 @@ func main() -> Int32 {
     waits.all(&r)
     protocols.all(&r)
     waitmodels.all(&r)
+    callmodel.all(&r)
     r.finish()
 }
