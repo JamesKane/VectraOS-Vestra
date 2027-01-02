@@ -1,0 +1,684 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Calls through the system calls, on the host's machine (M02-1 §7). The main thread has
+// priority 5; servers and other callers have 9, and so run as soon as they are ready.
+module tests.ipc
+
+import base.abi
+import kernel.calls
+import kernel.domain
+import kernel.ipc
+import kernel.lock
+import kernel.machine
+import kernel.object
+import kernel.sched
+import kernel.signal
+import kernel.thread
+import std.endian
+import tests.core
+import tests.harness
+import tests.kernel
+import tests.threads
+import tests.waits
+
+public func all(_ r: inout harness.Runner) {
+    r.run("ipc.round-trip", { => roundTrips() })
+    r.run("ipc.arguments", { => arguments() })
+    r.run("ipc.handles", { => handles() })
+    r.run("ipc.full-table", { => fullTables() })
+    r.run("ipc.deadline", { => deadlines() })
+    r.run("ipc.caller-leaves", { => leaves() })
+    r.run("ipc.token-closed", { => tokens() })
+    r.run("ipc.endpoint-ends", { => ends() })
+    r.run("ipc.order", { => order() })
+    r.run("ipc.duty", { => duty() })
+    r.run("ipc.reply-recv", { => replyRecv() })
+    r.run("ipc.watched", { => watched() })
+    r.run("ipc.random", { => randomly() })
+}
+
+typealias Key = kernel.Key
+typealias Thread = thread.Thread
+const MS: UInt64 = 1_000_000
+const MAIN: UInt32 = 5
+
+// Where a page has what.
+const REQUEST: UInt64 = 0
+const REPLY: UInt64 = 512
+const IN: UInt64 = 1024
+const ANSWER: UInt64 = 1536
+
+func check(_ ok: Bool, _ what: StrConst) { harness.check(ok, what) }
+func current() -> Thread { sched.current()! }
+func code(_ s: abi.Status) -> UInt64 { waits.code(s) }
+
+/// Writes a message. The last `handles` of its words are handles.
+func write(_ d: domain.Domain, _ va: UInt64, _ tag: UInt64, _ words: [3]UInt64, _ n: UInt64, handles: UInt64, _ k: inout Key) {
+    var b: [40]UInt8 = [0; 40]
+    var v = b.mutSpan()
+    _ = endian.writeU64LE(&v, at: 0, tag)
+    _ = endian.writeU64LE(&v, at: 8, handles << 32 | n)
+    for i in 0..<3 { _ = endian.writeU64LE(&v, at: 16 + i * 8, words[i]) }
+    try! d.space().copyOut(va, b.span(), &k)
+}
+func word(_ d: domain.Domain, _ va: UInt64, _ k: inout Key) -> UInt64 {
+    var b: [8]UInt8 = [0; 8]
+    try! d.space().copyIn(b.mutSpan(), from: va, &k)
+    endian.readU64LE(b.span(), at: 0)!
+}
+/// Of what was received.
+func flags(_ d: domain.Domain, _ page: UInt64, _ k: inout Key) -> UInt64 { word(d, page + IN, &k) }
+func token(_ d: domain.Domain, _ page: UInt64, _ k: inout Key) -> UInt64 { word(d, page + IN + 16, &k) }
+func tag(_ d: domain.Domain, _ page: UInt64, _ k: inout Key) -> UInt64 { word(d, page + IN + 32, &k) }
+func got(_ d: domain.Domain, _ page: UInt64, _ i: UInt64, _ k: inout Key) -> UInt64 { word(d, page + IN + 48 + i * 8, &k) }
+
+/// The main thread's domain with a page of its own, and an endpoint.
+func start(_ k: inout Key) -> (domain.Domain, UInt64, UInt64) {
+    let (d, me) = threads.running(&k)
+    let (_, page) = waits.pages(me, 2, &k)
+    (d, page, waits.make(.endpointCreate, &k))
+}
+func callOf(_ e: UInt64, _ page: UInt64, _ deadline: UInt64 = 0) -> [6]UInt64 { [e, page + REQUEST, page + REPLY, deadline, 0, 0] }
+/// Takes the call that is queued, and gives its token.
+func take(_ d: domain.Domain, _ e: UInt64, _ page: UInt64, _ k: inout Key) -> UInt64 {
+    _ = threads.ok(.recv, [e, page + IN, abi.POLL, 0, 0, 0], &k)
+    token(d, page, &k)
+}
+func nothing(_ e: UInt64, _ page: UInt64, _ k: inout Key) {
+    threads.refuses(.recv, [e, page + IN, abi.POLL, 0, 0, 0], .wouldBlock, "nothing is queued", &k)
+}
+/// The pool's record of a call is free again.
+func callsGone(_ n: UInt32) -> Bool {
+    for i in 0..<n {
+        if ipc.CALLS.has(i) && !object.Name(kind: .pending, index: i).isDead() { return false }
+    }
+    true
+}
+
+func roundTrips() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    core.drain(&k)
+    write(d, page + REQUEST, 77, [10, 11, 12], 3, handles: 0, &k)
+    write(d, page + ANSWER, 78, [20, 0, 0], 1, handles: 0, &k)
+    for _ in 0..<3 {
+        let used = d.account().used()
+        // The server is there first, and then the caller.
+        let s = waits.waiter(d, .recv, [e, page + IN, 0, 0, 0, 0], &k)
+        let main = current()
+        waits.begin(.call, callOf(e, page), &k)
+        check(main.state() == .blocked && threads.on(0, &k) == s.index, "the server is woken")
+        calls.enter(&k)
+        check(waits.status(s) == 0 && tag(d, page, &k) == 77 && flags(d, page, &k) == 0, "it has the call")
+        check(got(d, page, 0, &k) == 10 && got(d, page, 2, &k) == 12, "and its words")
+        waits.begin(.reply, [token(d, page, &k), page + ANSWER, 0, 0, 0, 0], &k)
+        check(waits.status(s) == 0, "the reply is accepted")
+        waits.begin(.reply, [token(d, page, &k), page + ANSWER, 0, 0, 0, 0], &k)
+        check(waits.status(s) == code(.badHandle), "once")
+        threads.quit(0, 0)
+        check(threads.on(0, &k) == main.index, "the caller goes on")
+        calls.enter(&k)
+        check(waits.status(main) == 0 && word(d, page + REPLY, &k) == 78, "with the reply")
+        check(word(d, page + REPLY + 8, &k) == 1 && word(d, page + REPLY + 16, &k) == 20, "and its word")
+        core.drain(&k)
+        check(callsGone(4) && d.account().used() > used, "the call is gone")
+        s.name().drop()
+        core.drain(&k)
+        check(d.account().used() == used, "and nothing is left of it")
+    }
+    // The caller is there first.
+    let c = waits.waiter(d, .call, callOf(e, page), &k)
+    let t = take(d, e, page, &k)
+    nothing(e, page, &k)
+    _ = threads.ok(.reply, [t, page + ANSWER, 0, 0, 0, 0], &k)
+    _ = waits.wokeAgain(c, 0, "answered", &k)
+}
+
+func arguments() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    write(d, page + REQUEST, 1, [0; 3], 1, handles: 0, &k)
+    threads.refuses(.call, callOf(e, page, abi.POLL), .invalid, "a call is no poll", &k)
+    threads.refuses(.call, [e, page + 4, page + REPLY, 0, 0, 0], .invalid, "a message that is not aligned", &k)
+    threads.refuses(.call, [e, page, page + REPLY + 1, 0, 0, 0], .invalid, "nor the reply's place", &k)
+    threads.refuses(.call, [e, 0x100_0000, page + REPLY, 0, 0, 0], .invalid, "no message", &k)
+    threads.refuses(.call, [e, page, 0x100_0000, 0, 0, 0], .invalid, "no room for the reply", &k)
+    write(d, page + REQUEST, 1, [0; 3], 33, handles: 0, &k)
+    threads.refuses(.call, callOf(e, page), .invalid, "33 words", &k)
+    write(d, page + REQUEST, 1, [0; 3], 3, handles: 4, &k)
+    threads.refuses(.call, callOf(e, page), .invalid, "4 handles", &k)
+    write(d, page + REQUEST, 1, [0; 3], 1, handles: 2, &k)
+    threads.refuses(.call, callOf(e, page), .invalid, "more handles than words", &k)
+    write(d, page + REQUEST, 1, [0; 3], 1, handles: 0, &k)
+    threads.refuses(.recv, [e, page + IN + 4, 1, 0, 0, 0], .invalid, "a place that is not aligned", &k)
+    threads.refuses(.recv, [e, 0x100_0000, 1, 0, 0, 0], .invalid, "no place", &k)
+    threads.refuses(.reply, [e, page, 0, 0, 0, 0], .badHandle, "an endpoint is no token", &k)
+    let caller = threads.ok(.duplicate, [e, abi.rights.ENDPOINT_CALL.to[UInt64](), 0, 0, 0, 0], &k)[0]
+    let server = threads.ok(.duplicate, [e, abi.rights.ENDPOINT_REPLY.to[UInt64](), 0, 0, 0, 0], &k)[0]
+    threads.refuses(.recv, [caller, page + IN, 1, 0, 0, 0], .noRights, "REPLY", &k)
+    threads.refuses(.call, callOf(server, page), .noRights, "CALL", &k)
+    threads.pass(MS)
+    threads.refuses(.call, callOf(e, page, 2), .timedOut, "its deadline has passed", &k)
+    threads.refuses(.recv, [e, page + IN, 2, 0, 0, 0], .timedOut, "so has this one", &k)
+    nothing(e, page, &k)
+    core.drain(&k)
+    check(callsGone(4), "nothing was sent")
+}
+
+func handles() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    let s = waits.make(.signalCreate, &k)
+    let weak = threads.ok(.duplicate, [s, abi.rights.SIGNAL_RAISE.to[UInt64](), 0, 0, 0, 0], &k)[0]
+    write(d, page + REQUEST, 1, [5, s, 0], 3, handles: 2, &k)
+    threads.refuses(.call, callOf(e, page), .badHandle, "0 is no handle", &k)
+    write(d, page + REQUEST, 1, [5, s, weak], 3, handles: 2, &k)
+    threads.refuses(.call, callOf(e, page), .noRights, "GRANT", &k)
+    nothing(e, page, &k)
+    // Two go there, and one comes back.
+    let most = (abi.rights.GRANT | abi.rights.SIGNAL_RAISE).to[UInt64]()
+    let part = threads.ok(.duplicate, [s, most, 0, 0, 0, 0], &k)[0]
+    write(d, page + REQUEST, 1, [5, s, part], 3, handles: 2, &k)
+    let c = waits.waiter(d, .call, callOf(e, page), &k)
+    waits.close(s, &k)
+    waits.close(part, &k)
+    core.drain(&k)
+    check(!object.Name(kind: .signal, index: 0).isDead(), "the message keeps what it carries")
+    let t = take(d, e, page, &k)
+    let (a, b) = (got(d, page, 1, &k), got(d, page, 2, &k))
+    check(got(d, page, 0, &k) == 5 && a != 0 && b != 0 && a != b, "a word and two handles")
+    check(threads.ok(.info, [a, 0, 0, 0, 0, 0], &k)[0] == 10, "a signal")
+    _ = threads.ok(.signalRaise, [b, 4, 0, 0, 0, 0], &k)
+    threads.refuses(.signalWait, [b, 4, 1, 0, 0, 0], .noRights, "the rights that it was sent with", &k)
+    check(threads.ok(.signalWait, [a, 4, 1, 0, 0, 0], &k)[0] == 4, "the same signal")
+    waits.close(b, &k)
+    write(d, page + ANSWER, 2, [a, 0, 0], 1, handles: 1, &k)
+    _ = threads.ok(.reply, [t, page + ANSWER, 0, 0, 0, 0], &k)
+    waits.close(a, &k)
+    _ = waits.wokeAgain(c, 0, "answered", &k)
+    let back = word(d, page + REPLY + 16, &k)
+    _ = threads.ok(.signalRaise, [back, 1, 0, 0, 0, 0], &k)
+    waits.close(back, &k)
+    waits.close(weak, &k)
+    core.drain(&k)
+    check(object.Name(kind: .signal, index: 0).isDead(), "nobody else has it")
+
+    // What its rights count for goes with it: the endpoint lives by the one in the message.
+    let other = waits.make(.endpointCreate, &k)
+    write(d, page + REQUEST, 1, [other, 0, 0], 1, handles: 1, &k)
+    let q = waits.waiter(d, .call, callOf(e, page), &k)
+    let sees = threads.ok(.duplicate, [other, abi.rights.ENDPOINT_CALL.to[UInt64](), 0, 0, 0, 0], &k)[0]
+    waits.close(other, &k)
+    core.drain(&k)
+    _ = threads.ok(.close, [sees, 0, 0, 0, 0, 0], &k)
+    let t2 = take(d, e, page, &k)
+    let moved = got(d, page, 0, &k)
+    nothing(moved, page, &k)
+    let caller = threads.ok(.duplicate, [moved, abi.rights.ENDPOINT_CALL.to[UInt64](), 0, 0, 0, 0], &k)[0]
+    waits.close(moved, &k)
+    write(d, page + REQUEST, 1, [0; 3], 0, handles: 0, &k)
+    threads.refuses(.call, callOf(caller, page), .revoked, "its last REPLY has gone", &k)
+    waits.close(t2, &k)
+    _ = waits.wokeAgain(q, code(.canceled), "no reply", &k)
+}
+
+func fullTables() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    let s = waits.make(.signalCreate, &k)
+    write(d, page + REQUEST, 1, [9, s, 0], 2, handles: 1, &k)
+    let c = waits.waiter(d, .call, callOf(e, page), &k)
+    let plain = threads.ok(.duplicate, [s, abi.rights.INSPECT.to[UInt64](), 0, 0, 0, 0], &k)[0]
+    var last = plain
+    var before = plain
+    while true {
+        waits.begin(.duplicate, [s, abi.rights.INSPECT.to[UInt64](), 0, 0, 0, 0], &k)
+        if waits.status(current()) != 0 { break }
+        before = last
+        last = waits.result(current())
+    }
+    check(waits.status(current()) == code(.limit), "the table is full")
+    threads.refuses(.recv, [e, page + IN, 1, 0, 0, 0], .limit, "no room for the token", &k)
+    waits.close(last, &k)
+    let t = take(d, e, page, &k)
+    check(flags(d, page, &k) == abi.RECEIVED_LOST && got(d, page, 1, &k) == 0, "the call comes without its handle")
+    check(got(d, page, 0, &k) == 9, "and with its words")
+    // The reply's handle has no room either. The token's slot is the caller's too.
+    write(d, page + ANSWER, 2, [s, 0, 0], 1, handles: 1, &k)
+    _ = threads.ok(.reply, [t, page + ANSWER, 0, 0, 0, 0], &k)
+    _ = threads.ok(.duplicate, [s, abi.rights.INSPECT.to[UInt64](), 0, 0, 0, 0], &k)
+    _ = waits.wokeAgain(c, code(.limit), "no room for what was sent back", &k)
+    // Two slots for a token and two handles: the one that is left over stays free.
+    let see: [6]UInt64 = [s, abi.rights.INSPECT.to[UInt64](), 0, 0, 0, 0]
+    threads.refuses(.duplicate, see, .limit, "the table is full again", &k)
+    write(d, page + REQUEST, 1, [s, s, 0], 2, handles: 2, &k)
+    let two = waits.waiter(d, .call, callOf(e, page), &k)
+    waits.close(plain, &k)
+    waits.close(before, &k)
+    let u = take(d, e, page, &k)
+    check(flags(d, page, &k) == abi.RECEIVED_LOST && got(d, page, 0, &k) == 0, "both handles or none")
+    _ = threads.ok(.duplicate, see, &k)
+    threads.refuses(.duplicate, see, .limit, "one slot and no more", &k)
+    waits.close(u, &k)
+    _ = waits.wokeAgain(two, code(.canceled), "no answer", &k)
+}
+
+func deadlines() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    write(d, page + REQUEST, 1, [0; 3], 1, handles: 0, &k)
+    write(d, page + ANSWER, 2, [0; 3], 1, handles: 0, &k)
+    threads.pass(MS)
+    // Queued.
+    let a = waits.waiter(d, .call, callOf(e, page, machine.now() + MS), &k)
+    threads.pass(MS)
+    sched.timer(&k)
+    _ = waits.woke(a, code(.timedOut), "nobody took it", &k)
+    nothing(e, page, &k)
+    // Taken.
+    let b = waits.waiter(d, .call, callOf(e, page, machine.now() + MS), &k)
+    let t = take(d, e, page, &k)
+    threads.pass(MS)
+    sched.timer(&k)
+    _ = waits.woke(b, code(.timedOut), "nobody answered", &k)
+    threads.refuses(.reply, [t, page + ANSWER, 0, 0, 0, 0], .revoked, "too late", &k)
+    threads.refuses(.reply, [t, page + ANSWER, 0, 0, 0, 0], .badHandle, "and the token is used up", &k)
+    // Late, and the timer has not said so yet.
+    let c = waits.waiter(d, .call, callOf(e, page, machine.now() + MS), &k)
+    let u = take(d, e, page, &k)
+    threads.pass(MS)
+    threads.refuses(.reply, [u, page + ANSWER, 0, 0, 0, 0], .revoked, "a fact, not an event", &k)
+    _ = waits.wokeAgain(c, code(.timedOut), "the caller hears the same", &k)
+    // The same for one that nobody took, and for a token that is closed: more of them than
+    // one look takes off, and one behind them that is not late.
+    let soon = machine.now() + MS
+    var late: [10]Thread = [Thread(index: 0); 10]
+    for i in 0..<10 { late[i] = waits.waiter(d, .call, callOf(e, page, soon), &k) }
+    let closed = take(d, e, page, &k)
+    let last = waits.waiter(d, .call, callOf(e, page), &k)
+    threads.pass(MS)
+    let main = current()
+    waits.begin(.recv, [e, page + IN, abi.POLL, 0, 0, 0], &k)
+    for i in 0..<9 {
+        if i == 8 {
+            check(threads.on(0, &k) == main.index, "the receiver goes on after eight")
+            calls.enter(&k)
+            check(waits.status(main) == 0, "and has the one that is not late")
+        }
+        check(threads.on(0, &k) != main.index, "one that is late")
+        calls.enter(&k)
+        check(waits.status(current()) == code(.timedOut), "hears so, and is not taken")
+        threads.quit(0, 0)
+    }
+    _ = threads.on(0, &k)
+    let open = token(d, page, &k)
+    waits.close(closed, &k)
+    _ = waits.wokeAgain(late[0], code(.timedOut), "its token was closed too late", &k)
+    write(d, page + ANSWER, 2, [0; 3], 1, handles: 0, &k)
+    _ = threads.ok(.reply, [open, page + ANSWER, 0, 0, 0, 0], &k)
+    _ = waits.wokeAgain(last, 0, "the one that is not late", &k)
+    check(sched.heapOf(0, &k) == 0, "no deadline is left")
+    core.drain(&k)
+    check(callsGone(16), "nor a call")
+    // The same arguments again are another call.
+    let f = threads.spawn(d, 9, 0, 0, &k)
+    _ = sched.start(f, &k)
+    _ = threads.on(0, &k)
+    let same = callOf(e, page, machine.now() + MS)
+    waits.begin(.call, same, &k)
+    f.cancel(&k)
+    _ = threads.on(0, &k)
+    check(waits.status(f) == code(.canceled), "canceled")
+    waits.begin(.call, same, &k)
+    check(f.state() == .blocked && threads.on(0, &k) == main.index, "sent anew")
+    _ = take(d, e, page, &k)
+}
+
+func leaves() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    let s = waits.make(.signalCreate, &k)
+    write(d, page + REQUEST, 1, [s, 0, 0], 1, handles: 1, &k)
+    write(d, page + ANSWER, 2, [s, 0, 0], 1, handles: 1, &k)
+    for kills in [false, true] {
+        for taken in 0..<3 {
+            let c = waits.waiter(d, .call, callOf(e, page), &k)
+            var t: UInt64 = 0
+            if taken != 0 {
+                t = take(d, e, page, &k)
+                waits.close(got(d, page, 0, &k), &k)
+            }
+            // Answered, but the caller has not seen it.
+            if taken == 2 { _ = threads.ok(.reply, [t, page + ANSWER, 0, 0, 0, 0], &k) }
+            if kills { c.kill(&k) } else { c.cancel(&k) }
+            if !kills && taken == 2 {
+                _ = waits.wokeAgain(c, 0, "the cancel came too late", &k)
+                waits.close(word(d, page + REPLY + 16, &k), &k)
+            } else if !kills { _ = waits.woke(c, code(.canceled), "canceled", &k) }
+            check(c.state() == .exited, "it has ended")
+            nothing(e, page, &k)
+            if taken == 1 { threads.refuses(.reply, [t, page + ANSWER, 0, 0, 0, 0], .revoked, "nobody waits", &k) }
+            core.drain(&k)
+            check(callsGone(4), "the call is gone")
+        }
+    }
+    let main = current()
+    main.cancel(&k)
+    threads.refuses(.call, callOf(e, page), .canceled, "a pending cancel: nothing is sent", &k)
+    nothing(e, page, &k)
+    waits.close(s, &k)
+    core.drain(&k)
+    check(object.Name(kind: .signal, index: 0).isDead(), "no message has kept its handle")
+}
+
+func tokens() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    write(d, page + REQUEST, 1, [0; 3], 0, handles: 0, &k)
+    let a = waits.waiter(d, .call, callOf(e, page), &k)
+    let t = take(d, e, page, &k)
+    threads.refuses(.duplicate, [t, 0, 0, 0, 0, 0], .noRights, "a token is one", &k)
+    _ = threads.ok(.attenuate, [t, 0, 0, 0, 0, 0], &k)
+    check(a.state() == .blocked, "which that does not close")
+    waits.close(t, &k)
+    _ = waits.wokeAgain(a, code(.canceled), "closed unanswered", &k)
+
+    // A reply that will not do leaves the token.
+    let b = waits.waiter(d, .call, callOf(e, page), &k)
+    let u = take(d, e, page, &k)
+    write(d, page + ANSWER, 2, [1, 0, 0], 1, handles: 1, &k)
+    threads.refuses(.reply, [u, page + ANSWER, 0, 0, 0, 0], .badHandle, "a bad handle in it", &k)
+    write(d, page + ANSWER, 2, [0; 3], 0, handles: 0, &k)
+    _ = threads.ok(.reply, [u, page + ANSWER, 0, 0, 0, 0], &k)
+    _ = waits.wokeAgain(b, 0, "answered after all", &k)
+
+    // The server's domain ends with its token.
+    let child = threads.ok(.domainCreate, [0, 20, 64, 0, 0, 0], &k)[0]
+    let other = domain.Domain.named((try! d.handles().get(child, kinds: UInt32.max, &k)).pin.name)
+    let far = threads.ok(.duplicate, [e, abi.rights.ENDPOINT_REPLY.to[UInt64](), child, 0, 0, 0], &k)[0]
+    let (_, there) = waits.pages(child, 1, &k)
+    let c = waits.waiter(d, .call, callOf(e, page), &k)
+    let s = threads.spawn(other, 9, 0, 0, &k)
+    _ = sched.start(s, &k)
+    _ = threads.on(0, &k)
+    waits.begin(.recv, [far, there + IN, 0, 0, 0, 0], &k)
+    check(waits.status(s) == 0, "it has the call")
+    other.kill(.killed, 1)
+    for _ in 0..<200 {
+        if sched.current() != nil && current().index == c.index { break }
+        threads.pass(MS)
+        _ = threads.on(0, &k)
+        core.drain(&k)
+    }
+    _ = waits.wokeAgain(c, code(.canceled), "its server has died", &k)
+}
+
+func ends() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    let s = waits.make(.signalCreate, &k)
+    write(d, page + REQUEST, 1, [s, 0, 0], 1, handles: 1, &k)
+    let caller = threads.ok(.duplicate, [e, abi.rights.ENDPOINT_CALL.to[UInt64](), 0, 0, 0, 0], &k)[0]
+    for _ in 0..<70 { _ = waits.waiter(d, .call, callOf(caller, page), &k) }
+    let t = take(d, e, page, &k)
+    waits.close(got(d, page, 0, &k), &k)
+    waits.close(s, &k)
+    waits.close(e, &k)
+    for _ in 0..<69 {
+        check(threads.on(0, &k) != nil, "one of them")
+        calls.enter(&k)
+        check(waits.status(current()) == code(.revoked), "the endpoint has ended")
+        threads.quit(0, 0)
+    }
+    _ = threads.on(0, &k)
+    core.drain(&k)
+    check(object.Name(kind: .signal, index: 0).isDead(), "what they sent is gone")
+    write(d, page + REQUEST, 1, [0; 3], 0, handles: 0, &k)
+    threads.refuses(.call, callOf(caller, page), .revoked, "nothing more is sent", &k)
+    // The one that was taken can still be answered.
+    write(d, page + ANSWER, 2, [0; 3], 0, handles: 0, &k)
+    _ = threads.ok(.reply, [t, page + ANSWER, 0, 0, 0, 0], &k)
+    check(threads.on(0, &k) != nil, "its caller")
+    calls.enter(&k)
+    check(waits.status(current()) == 0, "is answered")
+    threads.quit(0, 0)
+    _ = threads.on(0, &k)
+    // Receivers.
+    let f = waits.make(.endpointCreate, &k)
+    for _ in 0..<40 { _ = waits.waiter(d, .recv, [f, page + IN, 0, 0, 0, 0], &k) }
+    waits.close(f, &k)
+    for _ in 0..<40 {
+        _ = threads.on(0, &k)
+        check(waits.status(current()) == code(.revoked), "so are they")
+        threads.quit(0, 0)
+    }
+    _ = threads.on(0, &k)
+    core.drain(&k)
+    check(object.Name(kind: .endpoint, index: 1).isDead(), "gone")
+}
+
+func order() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    for p in [10, 30, 20, 30].span() {
+        write(d, page + REQUEST, p.to[UInt64](), [0; 3], 0, handles: 0, &k)
+        let t = threads.spawn(d, p.to[UInt32](), 0, 0, &k)
+        _ = sched.start(t, &k)
+        _ = threads.on(0, &k)
+        waits.begin(.call, callOf(e, page), &k)
+        _ = threads.on(0, &k)
+    }
+    for p in [30, 30, 20, 10].span() {
+        _ = take(d, e, page, &k)
+        check(tag(d, page, &k) == p.to[UInt64](), "the highest first")
+    }
+}
+
+/// One receiver is woken for a call. If it does not take it, another has to be.
+func duty() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    write(d, page + REQUEST, 1, [0; 3], 0, handles: 0, &k)
+    for how in 0..<3 {
+        let a = waits.waiter(d, .recv, [e, page + IN, 0, 0, 0, 0], &k)
+        let b = waits.waiter(d, .recv, [e, page + IN, 0, 0, 0, 0], &k)
+        waits.begin(.call, callOf(e, page), &k)
+        check(a.at()[0].duty.get() != 0 && b.state() == .blocked, "the first is woken")
+        check(threads.on(0, &k) == a.index, "it runs")
+        match how {
+            case 0: a.kill(&k)
+            case 1: waits.begin(.recv, [e, 0x100_0000, 0, 0, 0, 0], &k) // it has no room
+            case _: waits.begin(.threadSelf, [0; 6], &k) // it does something else
+        }
+        if how != 0 { threads.quit(0, 0) }
+        check(threads.on(0, &k) == b.index, "so the other is woken")
+        calls.enter(&k)
+        check(waits.status(b) == 0 && b.at()[0].duty.get() == 0, "and has the call")
+        waits.close(token(d, page, &k), &k)
+        threads.quit(0, 0)
+        _ = threads.on(0, &k)
+        calls.enter(&k)
+        check(waits.status(current()) == code(.canceled), "the caller goes on")
+        core.drain(&k)
+    }
+}
+
+func replyRecv() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    write(d, page + REQUEST, 1, [0; 3], 0, handles: 0, &k)
+    write(d, page + ANSWER, 2, [0; 3], 0, handles: 0, &k)
+    let main = current()
+    let s = threads.spawn(d, 9, 0, 0, &k)
+    let a = waits.waiter(d, .call, callOf(e, page), &k)
+    _ = sched.start(s, &k)
+    _ = threads.on(0, &k)
+    waits.begin(.recv, [e, page + IN, 0, 0, 0, 0], &k)
+    let t = token(d, page, &k)
+    waits.begin(.replyRecv, [t, page + ANSWER, e, 0x100_0000, 0, 0], &k)
+    check(waits.status(s) == code(.invalid) && a.state() == .blocked, "no room: the token stays")
+    let both: [6]UInt64 = [t, page + ANSWER, e, page + IN, 0, 0]
+    waits.begin(.replyRecv, both, &k)
+    check(s.state() == .blocked, "replied, and waits for the next")
+    check(threads.on(0, &k) == a.index, "the caller goes on")
+    calls.enter(&k)
+    check(waits.status(a) == 0, "answered")
+    // It calls again, and the server's call runs again: it must not reply a second time.
+    waits.begin(.call, callOf(e, page), &k)
+    check(threads.on(0, &k) == s.index, "the server")
+    calls.enter(&k)
+    let next = token(d, page, &k)
+    check(waits.status(s) == 0 && next != t, "has the next call")
+    // The arguments of one that is over are those of a new one, with an old token.
+    waits.begin(.replyRecv, [next, page + ANSWER, e, page + IN, 0, 0], &k)
+    s.cancel(&k)
+    for _ in 0..<2 {
+        let i = threads.on(0, &k)!
+        if i == a.index {
+            calls.enter(&k)
+            check(waits.status(a) == 0, "answered again")
+            threads.quit(0, 0)
+        } else {
+            check(waits.status(s) == code(.canceled), "only the second half is canceled")
+            waits.begin(.replyRecv, [next, page + ANSWER, e, page + IN, 0, 0], &k)
+            check(waits.status(s) == code(.badHandle), "the token is used up")
+            threads.quit(0, 0)
+        }
+    }
+    check(threads.on(0, &k) == main.index, "both are done")
+}
+
+func watched() {
+    var k = kernel.boot()
+    let (d, page, e) = start(&k)
+    let set = waits.make(.waitsetCreate, &k)
+    _ = threads.ok(.waitsetWatch, [set, e, 1, 7, 0, 0], &k)
+    let out = page + 2048
+    threads.refuses(.waitsetWait, [set, out, 8, 1, 0, 0], .wouldBlock, "nothing is queued", &k)
+    write(d, page + REQUEST, 1, [0; 3], 0, handles: 0, &k)
+    let w = waits.waiter(d, .waitsetWait, [set, out, 8, 0, 0, 0], &k)
+    let c = threads.spawn(d, 3, 0, 0, &k)
+    _ = sched.start(c, &k)
+    let main = current()
+    waits.begin(.recv, [e, page + IN, 0, 0, 0, 0], &k)
+    _ = threads.on(0, &k)
+    waits.begin(.call, callOf(e, page), &k)
+    check(waits.wokeAgain(w, 0, "a call is queued", &k) == 1, "one event")
+    check(word(d, out, &k) == 7 && word(d, out + 16, &k) == 5, "the endpoint's")
+    check(current().index == main.index, "the receiver too")
+    calls.enter(&k)
+    threads.refuses(.waitsetWait, [set, out, 8, 1, 0, 0], .wouldBlock, "it has been taken", &k)
+    waits.close(e, &k)
+    core.drain(&k)
+    check(threads.ok(.waitsetWait, [set, out, 8, 1, 0, 0], &k)[0] == 1, "its end")
+    check(word(d, out + 16, &k) == 5 | abi.EVENT_GONE, "is told")
+}
+
+const MANY: Int = 12
+
+/// Callers, servers, deadlines, cancels and kills in any order on three cores. Nobody hears
+/// of a reply that was refused, and in the end all that was used comes back.
+func randomly() {
+    var k = kernel.boot()
+    let (d, _) = threads.running(&k)
+    var r = harness.Random.seeded(41)
+    var answered = 0
+    for round in 0..<60 {
+        sched.reset(3, &k)
+        machine.become(0)
+        core.drain(&k)
+        let child = try! d.child(authorities: 0, maxPriority: 200, budget: 8 << 20, &k)
+        let c = domain.Domain.named(child.name)
+        let all = abi.rights.GRANT | abi.rights.INSPECT | abi.rights.MANAGE | 7 << 8
+        let me = try! c.handles().install(c.name().hold()!, all, &k)
+        var t: [MANY]Thread = [Thread(index: 0); MANY]
+        for i in 0..<MANY {
+            t[i] = threads.spawn(c, 1 + r.below(100).to[UInt32](), 0, 0, &k)
+            _ = sched.start(t[i], &k)
+        }
+        var e: [2]UInt64 = [0; 2]
+        var held: [8]UInt64 = [0; 8] // tokens
+        var page: UInt64 = 0
+        for step in 0..<1500 {
+            machine.become(r.below(3))
+            threads.pass(r.below(100_000).to[UInt64]())
+            if r.below(4) == 0 { sched.timer(&k) }
+            if r.below(40) == 0 { t[r.below(MANY)].cancel(&k) }
+            if r.below(500) == 0 { t[r.below(MANY)].kill(&k) }
+            let runs = if let i = sched.next(&k) { i } else { continue }
+            if runs.domain().index != c.index { continue }
+            var mine = 0
+            for i in 0..<MANY { if t[i].index == runs.index { mine = i } }
+            let at = page + mine.to[UInt64]() * 2048
+            if runs.at()[0].registers.r[12].load(order: .relaxed) != 0 {
+                runs.at()[0].registers.r[12].store(0, order: .relaxed)
+                calls.enter(&k)
+            } else if page == 0 {
+                let m = threads.ok(.memCreate, [0, 0, 8, 0, 0, 0], &k)[0]
+                page = threads.ok(.map, [me, m, 0, 8 * 4096, 0, 3], &k)[0]
+                continue
+            } else {
+                let (i, j) = (r.below(2), r.below(8))
+                let until = if r.below(3) == 0 { 0 } else { machine.now() + r.below(2_000_000).to[UInt64]() + 2 }
+                let n = r.below(2).to[UInt64]()
+                match r.below(9) {
+                    case 0: if e[i] == 0 {
+                        waits.begin(.endpointCreate, [0; 6], &k)
+                        if waits.status(runs) == 0 { e[i] = waits.result(runs) }
+                    }
+                    case 1: if r.below(12) == 0 {
+                        waits.begin(.close, [e[i], 0, 0, 0, 0, 0], &k)
+                        e[i] = 0
+                    }
+                    // An endpoint may travel, and even to itself.
+                    case 2 | 3 | 4: {
+                        write(c, at + REQUEST, step.to[UInt64](), [e[1 - i], 0, 0], n, handles: n, &k)
+                        waits.begin(.call, [e[i], at + REQUEST, at + REPLY, until, r.below(1_000_000).to[UInt64](), 0], &k)
+                    }
+                    case 5 | 6: waits.begin(.recv, [e[i], at + IN, until, 0, 0, 0], &k)
+                    case 7: {
+                        write(c, at + ANSWER, 1, [e[i], 0, 0], n, handles: n, &k)
+                        waits.begin(.reply, [held[j], at + ANSWER, 0, 0, 0, 0], &k)
+                        if waits.status(runs) == 0 { answered += 1 }
+                        continue
+                    }
+                    case _: {
+                        write(c, at + ANSWER, 1, [0; 3], 0, handles: 0, &k)
+                        waits.begin(.replyRecv, [held[j], at + ANSWER, e[i], at + IN, until, 0], &k)
+                    }
+                }
+            }
+            // What came in: its token, and a handle to close, or the table would fill.
+            let op = runs.at()[0].registers.r[0].load(order: .relaxed)
+            let isRecv = op == 52 || op == 54
+            if runs.state() == .running && waits.status(runs) == 0 && isRecv {
+                let j = r.below(8)
+                let old = held[j]
+                held[j] = word(c, at + IN + 16, &k)
+                let sent = if word(c, at + IN + 40, &k) >> 32 == 1 { word(c, at + IN + 48, &k) } else { 0 }
+                if old != 0 { waits.begin(.close, [old, 0, 0, 0, 0, 0], &k) }
+                if sent != 0 { waits.begin(.close, [sent, 0, 0, 0, 0, 0], &k) }
+            }
+        }
+        c.kill(.killed, round.to[UInt64]())
+        for i in 0..<400 {
+            machine.become(i % 3)
+            threads.pass(MS)
+            sched.timer(&k)
+            _ = sched.next(&k)
+        }
+        check(c.isDead(), "the domain has been reaped")
+        for i in 0..<MANY {
+            check(t[i].state() == .exited && t[i].at()[0].duty.get() == 0, "every thread has ended")
+            t[i].name().drop()
+        }
+        for i in 0..<60 {
+            machine.become(i % 3)
+            threads.pass(MS)
+            _ = sched.next(&k)
+        }
+        check(c.account().used() == 0, "all that it used has come back")
+        for i in 0..<3 { check(sched.heapOf(i, &k) == 0, "no deadline is left") }
+    }
+    check(answered > 200, "enough calls were answered to mean something")
+    machine.become(0)
+}

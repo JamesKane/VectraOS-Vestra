@@ -83,3 +83,5 @@ Raw notes for the retrospective. Compiler: see `.toolchain/PIN`.
     1.1 KiB, and overflowed stacks of 1 KiB without a word. The release build fits.
 35. Good: linear types carried the waits. A wait that was won and not yet finished is a value (`wait.Armed`,
     `wait.Woken`) that every path must use up, or it does not compile.
+36. `a + b >> 20` is `(a + b) >> 20`, as in C, but no warning says so, where C compilers have one. In `ipc.races` it made
+    deadlines of a few microseconds into small numbers, and now and then into 1, which is a poll.

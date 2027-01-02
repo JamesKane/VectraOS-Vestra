@@ -17,6 +17,8 @@ public const DOMAIN: Int = 30
 public const MEMORY: Int = 40
 /// What threads wait for: a signal, and who watches a thread or a domain. Never two.
 public const SOURCE: Int = 50
+/// A call, under its endpoint's lock or alone.
+public const CALL: Int = 55
 public const WAITSET: Int = 60
 public const SCHED: Int = 65
 public const RUNQUEUE: Int = 70

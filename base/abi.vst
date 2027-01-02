@@ -342,6 +342,38 @@ public const POLL: UInt64 = 1
 /// The source has ended, and is not watched any more.
 public const EVENT_GONE: UInt64 = 1 << 32
 
+public const MESSAGE_WORDS: Int = 32
+public const MESSAGE_HANDLES: Int = 3
+/// A message, 272 bytes: what a call and a reply carry.
+@repr(C) public struct Message {
+    public var tag: UInt64
+    public var words: UInt32
+    /// The last ones of the words are handles.
+    public var handles: UInt32
+    public var word: [MESSAGE_WORDS]UInt64
+
+    public static func empty() -> Message { Message(tag: 0, words: 0, handles: 0, word: [0; MESSAGE_WORDS]) }
+}
+/// What `recv` writes, 304 bytes.
+@repr(C) public struct Received {
+    public var flags: UInt64
+    /// Of the badge that the call came through, or 0.
+    public var cookie: UInt64
+    /// To reply with, or 0 for a notice.
+    public var token: UInt64
+    public var reserved: UInt64
+    public var message: Message
+
+    public static func empty() -> Received {
+        Received(flags: 0, cookie: 0, token: 0, reserved: 0, message: Message.empty())
+    }
+}
+/// It is the kernel's.
+public const RECEIVED_KERNEL: UInt64 = 1
+/// There was no room for its handles: their words are 0.
+public const RECEIVED_LOST: UInt64 = 2
+public const RECEIVED_BADGE: UInt64 = 4
+
 public const TIMESHARE: UInt32 = 1
 public const FIXED: UInt32 = 2
 
@@ -438,5 +470,6 @@ public const SOURCES_PER_SET: UInt32 = 63
 public const SETS_PER_SOURCE: UInt32 = 8
 
 comptime {
-    assert(Type.of(BootFacts).size == 40 && Type.of(Start).size == 56 && Type.of(Event).size == 32, "layouts")
+    assert(Type.of(BootFacts).size == 40 && Type.of(Start).size == 56 && Type.of(Event).size == 32
+        && Type.of(Message).size == 272 && Type.of(Received).size == 304, "layouts")
 }

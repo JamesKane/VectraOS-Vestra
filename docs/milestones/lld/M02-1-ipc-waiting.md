@@ -208,6 +208,14 @@ answers `REVOKED`.
    M01-1 §3.2). A receiver that sleeps on a pager for its pages wakes another
    first.
 
+**In this tree**, until memory can be pinned, the order is another: the call is
+chosen under the locks, the message is copied out with none held, and then the
+call is taken if it is still queued at this endpoint (its generation is
+compared); else the `recv` runs again. So an output that has become unusable
+leaves the call queued and not half taken. What a `recv` that fails has written
+to its buffer means nothing. The staged refs move out, and the token's slot is
+filled, under the call's lock as in step 3.
+
 Whoever ends the call after step 3 finds it either not yet taken or fully taken:
 the refs have one owner, the donation is linked, and the token a call-gone names
 is filled. An end between 3 and 4 is harmless: the server gets the message, its

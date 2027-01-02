@@ -113,6 +113,10 @@ enum Role: UInt8 {
     case sleepsInChild = 15
     case watches = 16
     case waitsSelf = 17
+    case serves = 18
+    case asksMany = 19
+    case takesInChild = 20
+    case asksInChild = 21
 }
 
 // Safety: where `threadEntry` goes, with the argument that `start` made.
@@ -151,6 +155,13 @@ enum Role: UInt8 {
             }
             case .watches: watches(n)
             case .waitsSelf: marksItself()
+            case .serves: serves(n)
+            case .asksMany: asksMany(n)
+            case .takesInChild: takesInChild(n)
+            case .asksInChild: {
+                machine.add(CHILD_REPORT + VALUE, 1)
+                sys.exitDomain(asksOnce(n, 1, 0).to[UInt64]())
+            }
             case .leaves: {
                 for _ in 0..<(n % 5).to[Int]() { sys.yield_() }
                 sys.exitThread(n)
@@ -420,6 +431,91 @@ func sleeper(_ b: Bench, _ what: UInt64, _ stack: Int = 0) throws(Status) -> sys
     try asleep(t)
     t
 }
+// ---- who calls and who answers ----
+
+func asksOnce(_ e: UInt64, _ value: UInt64, _ until: UInt64) -> UInt32 {
+    var m: [1]abi.Message = [abi.Message.empty()]
+    m[0].tag = value
+    m[0].words = 1
+    m[0].word[0] = value
+    var back: [1]abi.Message = [abi.Message.empty()]
+    let (from, to) = (m.mutSpan().pointer.address.to[UInt64](), back.mutSpan().pointer.address.to[UInt64]())
+    let r = sys.raw(abi.Op.call.rawValue, [e, from, to, until, 0, 0])
+    if r.status != 0 { return r.status }
+    if back[0].tag == value + 1 && back[0].words == 1 && back[0].word[0] == value * 3 { 0 } else { UInt32.max }
+}
+
+/// Answers until the endpoint ends. A signal that comes with a call is raised, and goes
+/// back. A call with an odd tag above 2^32 gets no answer.
+func serves(_ e: UInt64) -> Never {
+    var got: [1]abi.Received = [abi.Received.empty()]
+    var answer: [1]abi.Message = [abi.Message.empty()]
+    let (into, from) = (got.mutSpan().pointer.address.to[UInt64](), answer.mutSpan().pointer.address.to[UInt64]())
+    var token: UInt64 = 0
+    while true {
+        let r = if token == 0 { sys.raw(abi.Op.recv.rawValue, [e, into, 0, 0, 0, 0]) } else {
+            sys.raw(abi.Op.replyRecv.rawValue, [token, from, e, into, 0, 0])
+        }
+        token = 0
+        let closed = r.status == Status.badHandle.rawValue
+        if closed || r.status == Status.revoked.rawValue {
+            // The caller had gone, or the endpoint has.
+            let again = sys.raw(abi.Op.recv.rawValue, [e, into, abi.POLL, 0, 0, 0])
+            // Its handle was this domain's own, and has gone with it.
+            if again.status == Status.badHandle.rawValue { sys.exitThread(codeOf(.revoked)) }
+            if closed { sys.exitThread(r.status.to[UInt64]()) }
+            if again.status == Status.wouldBlock.rawValue { continue }
+            if again.status != 0 { sys.exitThread(again.status.to[UInt64]()) }
+        } else if r.status != 0 { sys.exitThread(r.status.to[UInt64]()) }
+        _ = EVENTS.fetchAdd(1)
+        let tag = got[0].message.tag
+        if tag >> 32 != 0 && tag & 1 != 0 {
+            _ = sys.raw(abi.Op.close.rawValue, [got[0].token, 0, 0, 0, 0, 0])
+            continue
+        }
+        token = got[0].token
+        answer[0].tag = tag + 1
+        answer[0].words = 1
+        answer[0].handles = got[0].message.handles
+        answer[0].word[0] = got[0].message.word[0] * 3
+        if answer[0].handles == 1 {
+            let s = got[0].message.word[1]
+            _ = sys.raw(abi.Op.signalRaise.rawValue, [s, 4, 0, 0, 0, 0])
+            answer[0].word[0] = s
+            let r = sys.raw(abi.Op.reply.rawValue, [token, from, 0, 0, 0, 0])
+            token = 0
+            _ = sys.raw(abi.Op.close.rawValue, [s, 0, 0, 0, 0, 0])
+            if r.status != 0 { sys.exitThread(r.status.to[UInt64]()) }
+        }
+    }
+}
+
+const ASKED: UInt64 = 1500
+/// Calls with deadlines that often pass just as the answer comes.
+func asksMany(_ e: UInt64) -> Never {
+    var random = now() | 1
+    for i in 0..<ASKED {
+        random = random ^ random << 13
+        random = random ^ random >> 7
+        random = random ^ random << 17
+        let until = if random % 4 == 0 { 0 } else { now() + ((random >> 20) & 0x1_FFFF) }
+        let value = i | if random >> 8 & 7 == 0 { 1 << 32 } else { 0 }
+        let s = asksOnce(e, value, until)
+        if s == 0 { _ = SPINS.fetchAdd(1) } else if s != Status.timedOut.rawValue {
+            let unanswered = value >> 32 != 0 && value & 1 != 0
+            if s != Status.canceled.rawValue || !unanswered { sys.exitThread(s.to[UInt64]()) }
+        }
+    }
+    sys.exitThread(0)
+}
+
+/// Takes a call, and ends with its domain.
+func takesInChild(_ e: UInt64) -> Never {
+    var got: [1]abi.Received = [abi.Received.empty()]
+    let r = sys.raw(abi.Op.recv.rawValue, [e, got.mutSpan().pointer.address.to[UInt64](), 0, 0, 0, 0])
+    sys.exitDomain(if r.status == 0 { got[0].message.word[0] } else { 99 })
+}
+
 func codeOf(_ s: Status) -> UInt64 { s.rawValue.to[UInt64]() }
 
 // ---- the checks ----
@@ -588,6 +684,85 @@ func pingPong(_ b: Bench) throws(Status) {
     }
     try waitExit(t, 0)
     expect(EVENTS.load() == 2000, "each raise is seen once")
+}
+
+func calls(_ b: Bench) throws(Status) {
+    var t: sys.Thread? = nil
+    if true {
+        let e = try sys.Endpoint.create()
+        let name = e.handle.name
+        expect(asksOnce(name, 1, soon()) == Status.timedOut.rawValue, "nobody is there")
+        expectRefused(.wouldBlock, "nor is its call", { =>
+            var r: [1]abi.Received = [abi.Received.empty()]
+            try e.next(r.mutSpan(), until: abi.POLL)
+        })
+        EVENTS.store(0)
+        let c = try sys.Context.create(abi.TIMESHARE)
+        t = try start(b.me, c, .serves, name, stack: b.stacks)
+        var good = true
+        for i in 0..<2000 { good = good && asksOnce(name, i.to[UInt64](), late()) == 0 }
+        expect(good && EVENTS.load() == 2000, "each call has its own answer")
+        // A handle goes there and back.
+        let s = try sys.Signal.create()
+        var m: [1]abi.Message = [abi.Message.empty()]
+        m[0].words = 2
+        m[0].handles = 1
+        m[0].word[1] = s.handle.name
+        var back: [1]abi.Message = [abi.Message.empty()]
+        try e.ask(m.span(), back.mutSpan(), until: late())
+        expect((try s.wait(4, until: abi.POLL)) == 4, "the server had the signal")
+        expect(back[0].handles == 1 && back[0].word[0] != s.handle.name, "and sent it back")
+        _ = sys.raw(abi.Op.signalRaise.rawValue, [back[0].word[0], 8, 0, 0, 0, 0])
+        expect((try s.wait(8, until: abi.POLL)) == 8, "the same signal")
+        _ = sys.raw(abi.Op.close.rawValue, [back[0].word[0], 0, 0, 0, 0, 0])
+    }
+    if let x = sink t.take() { try waitExit(x, codeOf(.revoked)) }
+}
+
+/// Two callers with short deadlines against two servers: no answer goes to another's call,
+/// and every call ends.
+func callRaces(_ b: Bench) throws(Status) {
+    var (s1, s2): (sys.Thread?, sys.Thread?) = (nil, nil)
+    if true {
+        let e = try sys.Endpoint.create()
+        let name = e.handle.name
+        let c = try sys.Context.create(abi.TIMESHARE)
+        SPINS.store(0)
+        s1 = try start(b.me, try sys.Context.create(abi.TIMESHARE), .serves, name, stack: b.stacks)
+        s2 = try start(b.me, try sys.Context.create(abi.TIMESHARE), .serves, name, stack: b.stacks - 2 * PAGE)
+        let a = try start(b.me, c, .asksMany, name, stack: b.stacks - 4 * PAGE)
+        let d = try start(b.me, try sys.Context.create(abi.TIMESHARE), .asksMany, name, stack: b.stacks - 6 * PAGE)
+        try waitExit(a, 0)
+        try waitExit(d, 0)
+        expect(SPINS.load() > ASKED / 4, "many of the calls are answered")
+    }
+    if let x = sink s1.take() { try waitExit(x, codeOf(.revoked)) }
+    if let x = sink s2.take() { try waitExit(x, codeOf(.revoked)) }
+}
+
+/// The other side is a domain, and dies.
+func callKills(_ b: Bench) throws(Status) {
+    let e = try sys.Endpoint.create()
+    for i in 0.to[UInt64]()..<10 {
+        let server = try b.child()
+        try startIn(server, .takesInChild, try e.handle.give(server, rights: abi.rights.ENDPOINT_REPLY))
+        expect(asksOnce(e.handle.name, 40 + i, late()) == Status.canceled.rawValue, "the server has died with the call")
+        try expectDead(server, .exit, 40 + i, "which it had")
+        let client = try b.child()
+        try startIn(client, .asksInChild, try e.handle.give(client, rights: abi.rights.ENDPOINT_CALL))
+        var got: [1]abi.Received = [abi.Received.empty()]
+        try e.next(got.mutSpan(), until: late())
+        try client.kill(3)
+        try expectDead(client, .killed, 3, "the caller is killed")
+        if let t = sink sys.Token.given(got[0].token) {
+            let answer: [1]abi.Message = [abi.Message.empty()]
+            let why: Status? = do {
+                try t.reply(answer.span())
+                nil
+            } catch let e { e }
+            expect(why == .revoked, "nobody hears the answer")
+        } else { expect(false, "a token") }
+    }
 }
 
 const SLEEPERS: UInt64 = 10_000
@@ -1021,6 +1196,9 @@ func bench(_ me: sink sys.Domain) throws(Status) -> Bench {
         check("wait.set", b, waitSets)
         check("wait.ends", b, waitEnds)
         check("wait.ping-pong", b, pingPong)
+        check("ipc.calls", b, calls)
+        check("ipc.races", b, callRaces)
+        check("ipc.kills", b, callKills)
         check("kernel.many-waiters", b, manyWaiters)
         check("memory.shootdown", b, shootdown)
         check("kernel.full-tables", b, fullTables)

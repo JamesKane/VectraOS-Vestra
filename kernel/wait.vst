@@ -9,6 +9,7 @@ forbid RawMemory, Mmio, Asm, Extern
 import base.abi
 import kernel.address
 import kernel.field
+import kernel.ipc
 import kernel.lock
 import kernel.machine
 import kernel.object
@@ -222,18 +223,36 @@ public linear struct Woken {
 /// Ends the wait of a thread on `q`, whose lock is held. `false` if somebody else has: that
 /// one takes the thread off the list.
 public func wake(_ t: Thread, _ q: inout Queue, _ answer: Answer, _ woken: inout Woken) -> Bool {
+    if !claim(t, answer) { return false }
+    q.remove(t)
+    deliver(t, answer, &woken)
+    true
+}
+
+/// The same for the one thread that waits in a call, whose lock is held.
+public func win(_ t: Thread, _ answer: Answer, _ woken: inout Woken) -> Bool {
+    if !claim(t, answer) { return false }
+    deliver(t, answer, &woken)
+    true
+}
+
+func claim(_ t: Thread, _ answer: Answer) -> Bool {
     let w = of(t)
     let why: protocols.Wake = match answer { case .revoked: .sourceEnded; case _: .event }
-    if !w[0].word.claim(w[0].word.peek(), why) { return false }
-    q.remove(t)
+    w[0].word.claim(w[0].word.peek(), why)
+}
+func deliver(_ t: Thread, _ answer: Answer, _ woken: inout Woken) {
     let r = Span.of(t.at()[0].registers)
     match answer {
         case .results(let out): machine.setResult(r, 0, out)
         case .again: machine.rewind(r)
-        case .revoked: machine.setResult(r, Status.revoked.rawValue, [0; 4])
+        case .revoked: {
+            machine.setResult(r, Status.revoked.rawValue, [0; 4])
+            // The receive half of a `reply_recv` is over, and the next one is another.
+            t.at()[0].pending.number.set(0)
+        }
     }
     woken.add(t)
-    true
 }
 
 /// For the winner of a wait that ends without its source: a deadline, a cancel or a kill.
@@ -245,6 +264,7 @@ public func end(_ t: Thread, _ why: protocols.Wake, _ k: inout lock.Held[0]) {
             match n.kind {
                 case .signal: signal.Signal.named(n).forget(t, &k)
                 case .waitset: waitset.WaitSet.named(n).forget(t, &k)
+                case .endpoint: ipc.Endpoint.named(n).forget(t, &k)
                 case .memory: address.forget(t, n.index, &k)
                 case _: panic("wait: a source of another kind")
             }
@@ -259,6 +279,8 @@ public func end(_ t: Thread, _ why: protocols.Wake, _ k: inout lock.Held[0]) {
         }
         case _: () // killed: it does not go back to its program
     }
+    // What its call was about is over: a later one with the same arguments is another.
+    t.releasePending(&k)
     resume(t, &k)
 }
 

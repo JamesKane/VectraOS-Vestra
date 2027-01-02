@@ -8,6 +8,7 @@ import base.abi
 import kernel.account
 import kernel.domain
 import kernel.frames
+import kernel.ipc
 import kernel.lock
 import kernel.object
 import kernel.tables
@@ -89,10 +90,11 @@ comptime func noState() -> State {
 public struct Body { let state: lock.Lock[State, lock.LEAF] }
 public comptime func noBody() -> Body { Body(state: lock.Lock.of(noState())) }
 
-func counted(_ n: object.Name, _ owner: domain.Domain, _ rights: UInt32, _ added: Bool, _ k: inout lock.Held[0]) {
+public func counted(_ n: object.Name, _ owner: domain.Domain, _ rights: UInt32, _ added: Bool, _ k: inout lock.Held[0]) {
     match n.kind {
         case .domain: domain.Domain.named(n).counted(owner, rights, added)
         case .thread: thread.Thread.named(n).counted(rights, added, &k)
+        case .endpoint: ipc.Endpoint.named(n).counted(rights, added)
         case _: ()
     }
 }
@@ -101,6 +103,22 @@ func counted(_ n: object.Name, _ owner: domain.Domain, _ rights: UInt32, _ added
 public unique struct Found {
     public let pin: object.Pin
     public let rights: UInt32
+}
+
+/// Slots that are set aside for handles to come, whose values are known already. Until they
+/// are filled those values name nothing.
+public linear struct Slots {
+    var at: [abi.MESSAGE_HANDLES]UInt32
+    var values: [abi.MESSAGE_HANDLES]UInt64
+    public var count: Int
+
+    public func slot(_ i: Int) -> UInt32 { self.at[i] }
+    public func value(_ i: Int) -> UInt64 { self.values[i] }
+    /// Each has its handle.
+    public sink func filled() { let Slots(at: _, values: _, count: _) = self }
+}
+public func noSlots() -> Slots {
+    Slots(at: [0; abi.MESSAGE_HANDLES], values: [0; abi.MESSAGE_HANDLES], count: 0)
 }
 
 /// A domain's handle table.
@@ -184,6 +202,62 @@ public struct Table {
         }
     }
 
+    /// Sets slots aside. All, or none.
+    public func reserve(_ n: Int, _ k: inout lock.Held[0]) throws(Status) -> Slots {
+        var r = noSlots()
+        while r.count < n {
+            let got: Result[(UInt32, UInt64)?, Status] = self.state()[0].hold(&k, { s, _ =>
+                if s.closed { return .err(.revoked) }
+                if s.used.to[Int]() >= abi.HANDLES_MAX { return .err(.limit) }
+                if s.free == 0 { return .ok(nil) }
+                let slot = s.free - 1
+                let (w, i) = s.words(slot)
+                let free = (w[i + 1].load(order: .relaxed) & 0xFFFF_FFFF).to[UInt32]()
+                let value = w[i].load(order: .relaxed) << SLOT_BITS | slot.to[UInt64]()
+                s.free = free
+                s.freeSlots -= 1
+                s.used += 1
+                return .ok((slot, value))
+            })
+            match got {
+                case .ok(let found): if let (slot, value) = found {
+                    r.at[r.count] = slot
+                    r.values[r.count] = value
+                    r.count += 1
+                    continue
+                }
+                case .err(let why): {
+                    self.giveBack(r, &k)
+                    throw why
+                }
+            }
+            do { try self.grow(&k) } catch let why {
+                self.giveBack(r, &k)
+                throw why
+            }
+        }
+        r
+    }
+    /// Their values may have been seen, and are not used again.
+    public func giveBack(_ r: sink Slots, _ k: inout lock.Held[0]) {
+        let Slots(at: at, values: _, count: count) = r
+        if count == 0 { return }
+        self.state()[0].hold(&k, { s, _ => for i in 0..<count { s.vacate(at[i]) } })
+    }
+    /// A handle in a slot that was set aside, for which the caller has counted its rights.
+    public func fill[const H: Int](
+        _ slot: UInt32, _ hold: sink object.Hold, _ rights: UInt32, _ k: inout lock.Held[H]
+    ) where H < lock.LEAF {
+        let n = hold.keep()
+        let generation = n.generation()
+        self.state()[0].hold(&k, { s, _ =>
+            let (w, i) = s.words(slot)
+            w[i + 1].store(generation << 32 | n.index.to[UInt64](), order: .relaxed)
+            w[i + 2].store(n.kind.rawValue.to[UInt64]() << 32 | rights.to[UInt64](), order: .relaxed)
+            w[i].store(w[i].load(order: .relaxed) | OCCUPIED, order: .relaxed)
+        })
+    }
+
     /// `kinds` has a bit for each kind that will do. `.badHandle` for a value that is not
     /// current or of another kind; `.revoked` for an object that has ended.
     public func get(_ value: UInt64, kinds: UInt32, _ k: inout lock.Held[0]) throws(Status) -> Found {
@@ -212,6 +286,7 @@ public struct Table {
     /// An entry that is out of the table: its ref, which kept the object's slot, goes.
     func forget(_ e: Entry, _ k: inout lock.Held[0]) {
         counted(e.name, self.owner, e.rights, false, &k)
+        if e.name.kind == .reply { ipc.Call.named(e.name).tokenClosed(&k) }
         e.name.drop()
     }
 

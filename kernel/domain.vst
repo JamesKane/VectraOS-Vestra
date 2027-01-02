@@ -189,10 +189,16 @@ public struct Domain {
     /// MANAGE that its ancestors have keep a domain: two domains that hold each other keep
     /// nothing alive (M01-2 §2.2).
     public func counted(_ holder: Domain, _ r: UInt32, _ added: Bool) {
-        if r & abi.rights.MANAGE == 0 || !self.isUnder(holder) { return }
-        if added { _ = self.at()[0].managers.add(1) } else if self.at()[0].managers.sub(1) == 1 {
-            self.kill(.killed, abi.END_ABANDONED)
-        }
+        if !self.isKept(by: holder, r) { return }
+        if added { _ = self.at()[0].managers.add(1) } else { self.leftByManager() }
+    }
+    /// Whether such a handle of `holder`'s keeps it.
+    public func isKept(by holder: Domain, _ r: UInt32) -> Bool {
+        r & abi.rights.MANAGE != 0 && self.isUnder(holder)
+    }
+    /// One that was counted has gone.
+    public func leftByManager() {
+        if self.at()[0].managers.sub(1) == 1 { self.kill(.killed, abi.END_ABANDONED) }
     }
 
     /// Marks up to a step of threads. `true` when all have been marked.

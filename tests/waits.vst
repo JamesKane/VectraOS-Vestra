@@ -47,12 +47,12 @@ const WAITER: UInt32 = 9
 func check(_ ok: Bool, _ what: StrConst) { harness.check(ok, what) }
 func current() -> Thread { sched.current()! }
 func registers(_ t: Thread, _ i: Int) -> UInt64 { t.at()[0].registers.r[i].load(order: .relaxed) }
-func status(_ t: Thread) -> UInt64 { registers(t, 7) }
-func result(_ t: Thread) -> UInt64 { registers(t, 8) }
-func code(_ s: abi.Status) -> UInt64 { s.rawValue.to[UInt64]() }
+public func status(_ t: Thread) -> UInt64 { registers(t, 7) }
+public func result(_ t: Thread) -> UInt64 { registers(t, 8) }
+public func code(_ s: abi.Status) -> UInt64 { s.rawValue.to[UInt64]() }
 
 /// The current thread makes a call, and may wait in it.
-func begin(_ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) {
+public func begin(_ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) {
     let t = current()
     let s = Span.of(t.at()[0].registers)
     s[0].r[0].store(op.rawValue.to[UInt64](), order: .relaxed)
@@ -62,7 +62,7 @@ func begin(_ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) {
 }
 
 /// A new thread that waits in a call, on core 0. The main thread runs again after it.
-func waiter(_ d: domain.Domain, _ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) -> Thread {
+public func waiter(_ d: domain.Domain, _ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) -> Thread {
     let main = current()
     let t = threads.spawn(d, WAITER, 0, 0, &k)
     _ = sched.start(t, &k)
@@ -74,7 +74,7 @@ func waiter(_ d: domain.Domain, _ op: abi.Op, _ a: [6]UInt64, _ k: inout Key) ->
 }
 
 /// It has been woken, with this status, and leaves.
-func woke(_ t: Thread, _ want: UInt64, _ what: StrConst, _ k: inout Key) -> UInt64 {
+public func woke(_ t: Thread, _ want: UInt64, _ what: StrConst, _ k: inout Key) -> UInt64 {
     check(threads.on(0, &k) == t.index && status(t) == want, what)
     let r = result(t)
     threads.quit(0, 0)
@@ -82,25 +82,25 @@ func woke(_ t: Thread, _ want: UInt64, _ what: StrConst, _ k: inout Key) -> UInt
     r
 }
 /// The same for a call that runs again when its thread is woken.
-func wokeAgain(_ t: Thread, _ want: UInt64, _ what: StrConst, _ k: inout Key) -> UInt64 {
+public func wokeAgain(_ t: Thread, _ want: UInt64, _ what: StrConst, _ k: inout Key) -> UInt64 {
     check(threads.on(0, &k) == t.index, "woken")
     calls.enter(&k)
     woke(t, want, what, &k)
 }
 
-func make(_ op: abi.Op, _ k: inout Key) -> UInt64 { threads.ok(op, [0; 6], &k)[0] }
-func close(_ h: UInt64, _ k: inout Key) { _ = threads.ok(.close, [h, 0, 0, 0, 0, 0], &k) }
+public func make(_ op: abi.Op, _ k: inout Key) -> UInt64 { threads.ok(op, [0; 6], &k)[0] }
+public func close(_ h: UInt64, _ k: inout Key) { _ = threads.ok(.close, [h, 0, 0, 0, 0, 0], &k) }
 func raise(_ s: UInt64, _ bits: UInt64, _ k: inout Key) { _ = threads.ok(.signalRaise, [s, bits, 0, 0, 0, 0], &k) }
-func handleOf(_ d: domain.Domain, _ t: Thread, _ k: inout Key) -> UInt64 {
+public func handleOf(_ d: domain.Domain, _ t: Thread, _ k: inout Key) -> UInt64 {
     try! d.handles().install(t.name().hold()!, abi.rights.INSPECT | abi.rights.MANAGE, &k)
 }
 
 /// Memory of the domain's, mapped and there.
-func pages(_ me: UInt64, _ n: UInt64, _ k: inout Key) -> (UInt64, UInt64) {
+public func pages(_ me: UInt64, _ n: UInt64, _ k: inout Key) -> (UInt64, UInt64) {
     let m = threads.ok(.memCreate, [0, 0, n, abi.MEM_EAGER.to[UInt64](), 0, 0], &k)[0]
     (m, threads.ok(.map, [me, m, 0, n * PAGE, 0, 3], &k)[0])
 }
-func store(_ d: domain.Domain, _ va: UInt64, _ v: UInt32, _ k: inout Key) {
+public func store(_ d: domain.Domain, _ va: UInt64, _ v: UInt32, _ k: inout Key) {
     var b: [4]UInt8 = [0; 4]
     for i in 0..<4 { b[i] = (v >> (i * 8)).toWrapping[UInt8]() }
     try! d.space().copyOut(va, b.span(), &k)

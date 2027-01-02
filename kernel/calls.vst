@@ -9,6 +9,7 @@ import kernel.address
 import kernel.context
 import kernel.domain
 import kernel.handle
+import kernel.ipc
 import kernel.lock
 import kernel.log
 import kernel.machine
@@ -484,6 +485,88 @@ func randomAdd(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
     return if random.wakeStep(&k) { .results(NOTHING) } else { .again }
 }
 
+// ---- calls ----
+
+func endpointCreate(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let made = try ipc.Endpoint.create(c.domain.account(), &k)
+    try give(&c, made, rights.GRANT | rights.INSPECT | rights.ENDPOINT_CALL | rights.ENDPOINT_REPLY, &k)
+}
+
+/// Keeps the arguments of a call that has come half way, to know it when it runs again.
+func halfWay(_ c: inout Call, _ op: abi.Op) {
+    let p = Span.of(c.thread.at()[0].pending)
+    for i in 0..<6 { p[0].args[i].set(c.a[i]) }
+    p[0].number.set(op.rawValue)
+}
+
+func call(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    // Before the wait is armed: from then on they are its winner's.
+    halfWay(&c, .call)
+    let armed = do { try ipc.Endpoint.named(c.object(0)).send(c.thread, c.a[1], c.a[2], until(&c, 3), &k) } catch let why {
+        c.thread.releasePending(&k)
+        throw why
+    }
+    armed.settle(&k)
+    return .blocked
+}
+
+func receive(_ c: inout Call, _ endpoint: Int, _ out: Int, _ k: inout Key) throws(Status) -> Done {
+    let e = ipc.Endpoint.named(c.object(endpoint))
+    match sink try e.receive(c.thread, c.a[out], until(&c, out + 1), &k) {
+        case .received: {
+            c.thread.passDuty(&k)
+            return .results(NOTHING)
+        }
+        case .again: return .again
+        case .waits(let armed): {
+            armed.settle(&k)
+            return .blocked
+        }
+    }
+}
+
+func replyAndReceive(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    try ipc.checkOut(c.domain, c.a[3], &k)
+    try ipc.reply(c.domain, c.a[0], ipc.Call.named(c.object(0)), c.a[1], &k)
+    halfWay(&c, .replyRecv)
+    try receiveHalf(&c, &k)
+}
+func receiveHalf(_ c: inout Call, _ k: inout Key) throws(Status) -> Done {
+    let done = do { try receive(&c, 2, 3, &k) } catch let why {
+        c.thread.releasePending(&k)
+        throw why
+    }
+    match done { case .results(_): c.thread.releasePending(&k); case _: () }
+    done
+}
+
+/// The rest of a call whose first part is done: its handles may have gone since.
+func resumed(_ c: inout Call, _ op: abi.Op, _ k: inout Key) throws(Status) -> Done? {
+    let p = Span.of(c.thread.at()[0].pending)
+    if p[0].number.get() != op.rawValue { return nil }
+    if op == .call {
+        let mine = ipc.Call(index: p[0].call.get() - 1)
+        let what: Status? = do {
+            try mine.collect(c.domain, c.a[2], &k)
+            nil
+        } catch let why { why }
+        c.thread.releasePending(&k)
+        if let why = what { throw why }
+        return .results(NOTHING)
+    }
+    if op == .replyRecv {
+        do {
+            c.found[2] = try c.domain.handles().get(c.a[2], kinds: abi.Kind.endpoint.bit(), &k)
+            if c.rights(2) & rights.ENDPOINT_REPLY == 0 { throw Status.noRights }
+        } catch let why {
+            c.thread.releasePending(&k)
+            throw why
+        }
+        return try receiveHalf(&c, &k)
+    }
+    nil
+}
+
 // ---- the entry ----
 
 /// Steps 1 to 3 of the check order (M01-1 §3.3), from the table.
@@ -500,6 +583,7 @@ func check(_ c: inout Call, _ op: abi.Op, _ k: inout Key) throws(Status) {
 }
 
 func perform(_ c: inout Call, _ op: abi.Op, _ k: inout Key) throws(Status) -> Done {
+    if let done = try resumed(&c, op, &k) { return done }
     match op {
         case .close: {
             // No checks: the handle of an object that has ended must be closable.
@@ -510,7 +594,8 @@ func perform(_ c: inout Call, _ op: abi.Op, _ k: inout Key) throws(Status) -> Do
             | .domainKill | .domainInfo | .domainExit | .threadCreate | .threadStart | .threadExit | .threadSelf
             | .threadSetTls | .threadInfo | .schedCreate | .schedConfigure | .schedInfo | .schedBind | .yield
             | .logWrite | .randomRead | .randomAdd | .addrWait | .addrWake | .signalCreate | .signalRaise | .signalWait
-            | .doorbellCreate | .doorbellRing | .waitsetCreate | .waitsetWatch | .waitsetWait | .threadCancel: try check(&c, op, &k)
+            | .doorbellCreate | .doorbellRing | .waitsetCreate | .waitsetWatch | .waitsetWait | .threadCancel
+            | .endpointCreate | .call | .recv | .reply | .replyRecv: try check(&c, op, &k)
         case _: throw .unsupported
     }
     match op {
@@ -558,6 +643,11 @@ func perform(_ c: inout Call, _ op: abi.Op, _ k: inout Key) throws(Status) -> Do
         case .waitsetWatch: return try waitsetWatch(&c, &k)
         case .waitsetWait: return try waitsetWait(&c, &k)
         case .threadCancel: return try threadCancel(&c, &k)
+        case .endpointCreate: return try endpointCreate(&c, &k)
+        case .call: return try call(&c, &k)
+        case .recv: return try receive(&c, 0, 1, &k)
+        case .reply: try ipc.reply(c.domain, c.a[0], ipc.Call.named(c.object(0)), c.a[1], &k)
+        case .replyRecv: return try replyAndReceive(&c, &k)
         case .logWrite: return try logWrite(&c, &k)
         case .randomRead: return try randomRead(&c, &k)
         case .randomAdd: return try randomAdd(&c, &k)
@@ -587,6 +677,10 @@ public func enter(_ k: inout Key) {
     // What an earlier call left is released when another one comes.
     if t.at()[0].pending.number.get() != 0 && !continues(t, number, a) { t.releasePending(&k) }
 
+    // So is its duty to take a call, if it does not.
+    if t.at()[0].duty.get() != 0 && number != abi.Op.recv.rawValue.to[UInt64]()
+        && number != abi.Op.replyRecv.rawValue.to[UInt64]() { t.passDuty(&k) }
+
     var c = Call(thread: t, domain: t.domain(), a: a, found: [nil, nil, nil])
     do {
         if number > UInt32.max.to[UInt64]() { throw Status.invalid }
@@ -596,7 +690,11 @@ public func enter(_ k: inout Key) {
             case .again: machine.rewind(r)
             case .blocked: ()
         }
-    } catch let why { machine.setResult(r, why.rawValue, NOTHING) }
+    } catch let why {
+        // A receiver that fails takes no call, whatever it failed at.
+        t.passDuty(&k)
+        machine.setResult(r, why.rawValue, NOTHING)
+    }
 }
 
 /// A fault that could not be mended.

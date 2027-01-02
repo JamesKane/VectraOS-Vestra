@@ -221,6 +221,48 @@ public unique struct WaitSet {
     }
 }
 
+/// Where calls go, and where servers get them. The kernel reads and writes messages where
+/// they are: each is a span of one.
+public unique struct Endpoint {
+    public let handle: Handle
+    public static func create() throws(Status) -> Endpoint {
+        Endpoint(handle: Handle(name: (try call(.endpointCreate))[0]))
+    }
+    /// Sends `m`, and waits for the reply.
+    public func ask(
+        _ m: Span[abi.Message], _ reply: sink MutSpan[abi.Message], until: UInt64 = abi.FOREVER, leeway: UInt64 = 0
+    ) throws(Status) {
+        if m.count == 0 || reply.count == 0 { throw .invalid }
+        let (from, to) = (m.pointer.address.to[UInt64](), reply.pointer.address.to[UInt64]())
+        _ = try call(.call, self.handle.name, from, to, until, leeway)
+    }
+    /// The next call, which its `token` answers.
+    public func next(
+        _ out: sink MutSpan[abi.Received], until: UInt64 = abi.FOREVER, leeway: UInt64 = 0
+    ) throws(Status) {
+        if out.count == 0 { throw .invalid }
+        _ = try call(.recv, self.handle.name, out.pointer.address.to[UInt64](), until, leeway)
+    }
+}
+
+/// The right to answer one call. Its caller hears `canceled` if it ends unused.
+public unique struct Token {
+    let handle: Handle
+    public static func given(_ name: UInt64) -> Token? { if name == 0 { nil } else { Token(handle: Handle(name: name)) } }
+    public sink func reply(_ m: Span[abi.Message]) throws(Status) {
+        let Token(handle: h) = self
+        let name = h.keep()
+        do {
+            if m.count == 0 { throw Status.invalid }
+            _ = try call(.reply, name, m.pointer.address.to[UInt64]())
+        } catch let why {
+            // The kernel has used it up if the caller is gone, and else it is still there.
+            if why != .revoked { _ = Handle(name: name) }
+            throw why
+        }
+    }
+}
+
 /// Waits for a wake of the 32-bit word at `at`, if it has the value `expected`. Spurious
 /// wakeups do not happen, but the word may have changed again.
 public func addressWait(

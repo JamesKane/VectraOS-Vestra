@@ -10,6 +10,7 @@ import base.abi
 import kernel.account
 import kernel.domain
 import kernel.field
+import kernel.ipc
 import kernel.lock
 import kernel.object
 import kernel.pool
@@ -144,6 +145,10 @@ func withSource[Out: Escapable](
             let now = s.level()
             body(&s.watched, now, &k)
         })
+        case .endpoint: ipc.Endpoint.named(n).at()[0].state.hold(&k, { s, k =>
+            let now = s.level()
+            body(&s.watched, now, &k)
+        })
         case .thread: {
             let t = thread.Thread.named(n)
             t.at()[0].watched.hold(&k, { w, k => body(&w, happened(t.state() == .exited), &k) })
@@ -157,7 +162,9 @@ func withSource[Out: Escapable](
 }
 
 /// The kinds that can be watched so far.
-public func canWatch(_ kind: abi.Kind) -> Bool { kind == .signal || kind == .thread || kind == .domain }
+public func canWatch(_ kind: abi.Kind) -> Bool {
+    kind == .signal || kind == .thread || kind == .domain || kind == .endpoint
+}
 
 // ---- the set ----
 

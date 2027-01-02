@@ -9,6 +9,7 @@ import kernel.address
 import kernel.context
 import kernel.domain
 import kernel.frames
+import kernel.ipc
 import kernel.lock
 import kernel.machine
 import kernel.memory
@@ -43,6 +44,8 @@ public func boot() -> Key {
     signal.BELLS.forget(&k)
     waitset.POOL.forget(&k)
     waitset.RECORDS.forget(&k)
+    ipc.POOL.forget(&k)
+    ipc.CALLS.forget(&k)
     address.reset(&k)
     random.reset(&k)
     object.reset()

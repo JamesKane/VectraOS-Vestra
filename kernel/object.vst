@@ -12,6 +12,7 @@ import kernel.account
 import kernel.context
 import kernel.domain
 import kernel.field
+import kernel.ipc
 import kernel.lock
 import kernel.machine
 import kernel.memory
@@ -62,6 +63,9 @@ public struct Name {
             case .signal: Span.of(signal.POOL.at(self.index)[0].head)
             case .doorbell: Span.of(signal.BELLS.at(self.index)[0].head)
             case .waitset: Span.of(waitset.POOL.at(self.index)[0].head)
+            case .endpoint: Span.of(ipc.POOL.at(self.index)[0].head)
+            // Two names of one record.
+            case .pending | .reply: Span.of(ipc.CALLS.at(self.index)[0].head)
             case _: panic("object: a kind without a pool")
         }
     }
@@ -75,6 +79,8 @@ public struct Name {
             case .signal: pool.Pool[signal.Body].bytes()
             case .doorbell: pool.Pool[signal.Bell].bytes()
             case .waitset: pool.Pool[waitset.Body].bytes()
+            case .endpoint: pool.Pool[ipc.Body].bytes()
+            case .pending | .reply: pool.Pool[ipc.CallBody].bytes()
             case _: 0
         }
     }
@@ -88,6 +94,8 @@ public struct Name {
             case .signal: signal.POOL.has(self.index)
             case .doorbell: signal.BELLS.has(self.index)
             case .waitset: waitset.POOL.has(self.index)
+            case .endpoint: ipc.POOL.has(self.index)
+            case .pending | .reply: ipc.CALLS.has(self.index)
             case _: false
         }
     }
@@ -111,6 +119,9 @@ public struct Name {
 
     /// For a holder of a pin or a ref. None once the last ref has gone.
     public func hold() -> Hold? { if self.header()[0].life.hold() { Hold(name: self) } else { nil } }
+
+    /// Takes over a ref that was kept by name (`Hold.keep`).
+    public func adopt() -> Hold { Hold(name: self) }
 
     /// Gives up a ref that a record kept by name (`Hold.keep`).
     public func drop() {
@@ -260,6 +271,8 @@ public func create[const H: Int](_ kind: abi.Kind, _ payer: account.Account, _ k
         case .signal: signal.POOL.take(&k)
         case .doorbell: signal.BELLS.take(&k)
         case .waitset: waitset.POOL.take(&k)
+        case .endpoint: ipc.POOL.take(&k)
+        case .pending: ipc.CALLS.take(&k)
         case _: nil
     }
     if let index = taken {
@@ -285,6 +298,8 @@ func free(_ n: Name, _ k: inout lock.Held[0]) {
             case .signal: signal.POOL.give(back: n.index, &k)
             case .doorbell: signal.BELLS.give(back: n.index, &k)
             case .waitset: waitset.POOL.give(back: n.index, &k)
+            case .endpoint: ipc.POOL.give(back: n.index, &k)
+            case .pending | .reply: ipc.CALLS.give(back: n.index, &k)
             case _: ()
         }
     }
@@ -300,6 +315,8 @@ func step(_ n: Name, _ k: inout lock.Held[0]) -> Step {
         case .signal: signal.Signal.named(n).destroy(&k)
         case .doorbell: signal.Doorbell.named(n).destroy(&k)
         case .waitset: waitset.WaitSet.named(n).destroy(&k)
+        case .endpoint: ipc.Endpoint.named(n).destroy(&k)
+        case .pending | .reply: ipc.Call.named(n).destroy(&k)
         case _: .destroyed
     }
 }

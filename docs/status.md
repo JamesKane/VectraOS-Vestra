@@ -61,7 +61,7 @@ Fixed in both already: the other bugs in the [retrospective](RETROSPECTIVE.md#bu
 |---|---|
 | 1 `Sys` and the test list | the operations of step 2 in `base/sys.vst`; the test list is the one program `userboot`. Test programs of their own come with the steps that need them |
 | 2 Signal, Doorbell, address wait, Wait_Set | done, with `thread_cancel`, deadlines with leeway, `random_read` before the seed, and the wake at a thread's exit |
-| 3 Endpoints and calls | begun: the state machine of a call (M02-1 §4.1) as a model, `tests/callmodel.vst`, before the kernel's code. Reply, closed or kept token, deadline and endpoint's end against each other, up to 4 forced switches with three parties and 2 or 3 with four; 5 mutations, each caught for its own reason. Nothing of it is in the kernel yet |
+| 3 Endpoints and calls | in part: `endpoint_create`, `call`, `recv`, `reply` and `reply_recv`, with handles, in `kernel/ipc.vst`, after the model in `tests/callmodel.vst`. Missing: pending calls, badges, notices, then donation and handover |
 | 4 to 7 | not started |
 
 What step 2 rests on, in QEMU on both arches, debug and release:
@@ -74,6 +74,17 @@ What step 2 rests on, in QEMU on both arches, debug and release:
   with 10,000 threads asleep on one word, on one signal, and in a domain that is killed. C has the last name; the
   `wait.*` lines are this tree's until it has C's program `tests/m2/wait`.
 - Counted masked time with all that: 2.9 ms on arm64, 2.2 ms on amd64. All 32 scenarios pass in release.
+
+What the first part of step 3 rests on:
+
+- Model: reply, closed or kept token, deadline and endpoint's end against each other, with 5 mutations.
+- Host: 13 tests (`tests/ipc.vst`). The last has 12 threads on three cores call, answer, send endpoints to each other,
+  cancel and kill at random, and every byte must come back.
+- **Broken on purpose**: 20 changes to the kernel in a copy. One was missed at first, slots that were set aside and not
+  given back, and has a test now.
+- `userboot`: `ipc.calls`, `ipc.races` and `ipc.kills`. `ipc.races` ran 280 times more, 200 of them
+  on an overloaded host. They are this tree's names until it has C's program `tests/m2/ipc`.
+- Counted masked time with that: 2.4 ms on arm64, 2.5 ms on amd64. All 32 scenarios pass in release.
 
 Found on the way, and fixed: ended threads and contexts were on the slow reclaim queue (M01-2 §4.3), and a thread
 whose fault ended its domain faulted again until the domain's walk came to it.
@@ -97,6 +108,14 @@ signals, threads and domains only.
 **What can go on beside that.** Libraries without I/O depend only on `base` and are tested on the host, so they
 need no kernel work: in C these are `lib/crypto`, `noise`, `wire`, `manifest`, `fat32`, `inet`, `ninep`, `pci`,
 `aml`. Kernel work does not split well: one at a time in `kernel/`.
+
+## Queued for the C tree
+
+Found here, for its owner when the board session leaves time (owner, 2027-01-01). Nothing has been sent.
+
+| Where | What | How sure |
+|---|---|---|
+| `kernel/base/sched.c`, `sched_next` and `enqueue_spread` | queued work runs after the next thread is picked. If it wakes a thread onto the same core, nobody kicks that: the core idles with a ready thread on its list. Here the work was moved before the pick | read, not reproduced there; here it failed a host test, and fits a hang of one arm64 boot |
 
 ## Keeping step
 

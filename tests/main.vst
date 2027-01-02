@@ -8,6 +8,7 @@ import tests.elf
 import tests.core
 import tests.disk
 import tests.harness
+import tests.ipc
 import tests.kernel
 import tests.protocols
 import tests.ring
@@ -26,6 +27,7 @@ func main() -> Int32 {
     core.all(&r)
     threads.all(&r)
     waits.all(&r)
+    ipc.all(&r)
     protocols.all(&r)
     waitmodels.all(&r)
     callmodel.all(&r)

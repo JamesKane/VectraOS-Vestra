@@ -10,6 +10,7 @@ import kernel.address
 import kernel.context
 import kernel.domain
 import kernel.field
+import kernel.ipc
 import kernel.lock
 import kernel.machine
 import kernel.memory
@@ -43,6 +44,8 @@ public struct Pending {
     /// Of a wake by address: `address.Walk`. Its offset is in `value`.
     public let limit: F64
     public let woken: F64
+    /// The call that it is in, held; plus one.
+    public let call: F32
 }
 
 public struct Body {
@@ -94,6 +97,8 @@ public struct Body {
     /// Handles with START.
     let starters: F32
     public let pending: Pending
+    /// The endpoint that woke it for a call which it has not taken yet, pinned; plus one.
+    public let duty: F32
     public let registers: machine.Registers
     public let vectors: machine.Vectors
 }
@@ -111,8 +116,8 @@ extension Body: pool.Blank {
             exiting: Flag.of(false), starters: F32.of(0),
             pending: Pending(
                 number: F32.of(0), args: [F64.of(0); 6], memory: F32.of(0), value: F64.of(0), begun: Flag.of(false),
-                limit: F64.of(0), woken: F64.of(0)
-            ), registers: machine.noRegisters(), vectors: machine.noVectors()
+                limit: F64.of(0), woken: F64.of(0), call: F32.of(0)
+            ), duty: F32.of(0), registers: machine.noRegisters(), vectors: machine.noVectors()
         )
     }
 }
@@ -198,6 +203,7 @@ public struct Thread {
         t[0].exiting.set(false)
         t[0].starters.set(0)
         wait.reset(self)
+        t[0].duty.set(0)
         self.clearPending()
     }
 
@@ -308,6 +314,7 @@ public struct Thread {
         let t = self.at()
         self.set(.exited)
         self.releasePending(&k)
+        self.passDuty(&k)
         // After the state. Not here: a thread that this wakes may have been killed, and would
         // end in turn.
         if !t[0].watched.hold(&k, { w, _ => w.isNone() }) {
@@ -362,6 +369,18 @@ public struct Thread {
         p[0].begun.set(false)
         p[0].limit.set(0)
         p[0].woken.set(0)
+        p[0].call.set(0)
+    }
+
+    /// It does not wait for calls any more, or has one: if others are queued, another
+    /// receiver is woken.
+    public func passDuty(_ k: inout lock.Held[0]) {
+        let e = self.at()[0].duty.get()
+        if e == 0 { return }
+        self.at()[0].duty.set(0)
+        let from = ipc.Endpoint(index: e - 1)
+        from.passOn(&k)
+        from.name().unpin()
     }
 
     public func releasePending(_ k: inout lock.Held[0]) {
@@ -373,6 +392,8 @@ public struct Thread {
             address.abandon(self, m.index, p[0].value.get(), &k)
             m.name().drop()
         }
+        let call = p[0].call.get()
+        if call != 0 { ipc.Call(index: call - 1).abandon(&k) }
         self.clearPending()
     }
 }

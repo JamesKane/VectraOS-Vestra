@@ -419,7 +419,7 @@ func systemCalls() {
     harness.check(call(0, [0; 6], &k).status == abi.Status.invalid.rawValue, "no number")
     harness.check(call(1000, [0; 6], &k).status == abi.Status.invalid.rawValue, "past the last")
     harness.check(call(1 << 32 | 1, [0; 6], &k).status == abi.Status.invalid.rawValue, "a number is 64 bits")
-    refuses(.endpointCreate, [0; 6], .unsupported, "the next part of M2", &k)
+    refuses(.counterCreate, [0; 6], .unsupported, "a later part of M2", &k)
 
     // Handles: the order of the checks.
     refuses(.info, [12345, 0, 0, 0, 0, 0], .badHandle, "no handle", &k)

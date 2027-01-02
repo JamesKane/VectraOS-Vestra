@@ -1,0 +1,712 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Endpoints and calls (M02-1 §2.2, §4.1). A call is a record of its own, queued at its
+// endpoint until a server takes it, and then named by the server's reply token. Whoever
+// ends a call other than its caller must first win the caller's wait, so that a reply is
+// accepted only if the caller will see it. Checked as a model in `tests/callmodel.vst`.
+module kernel.ipc
+forbid RawMemory, Mmio, Asm, Extern
+
+import base.abi
+import kernel.account
+import kernel.domain
+import kernel.field
+import kernel.handle
+import kernel.lock
+import kernel.machine
+import kernel.object
+import kernel.pool
+import kernel.thread
+import kernel.wait
+import kernel.waitset
+import std.endian
+
+typealias Status = abi.Status
+typealias F32 = field.F32
+typealias Key = lock.Held[0]
+
+/// Queued calls that one `recv` chooses from.
+const SCAN: Int = 64
+/// Late calls that one `recv` takes off.
+const LATE: Int = 8
+/// Calls that one step of an endpoint's destructor ends.
+const STEP: Int = 32
+
+// ---- handles on their way ----
+
+/// A handle in a message: a ref, and what its rights count for, both the message's.
+public struct Item {
+    let code: UInt32
+    let rights: UInt32
+    /// A domain's MANAGE counts only if the sender is above it.
+    let manages: Bool
+}
+const NO_ITEM: Item = Item(code: 0, rights: 0, manages: false)
+
+/// The handles of a message, as a record keeps them.
+struct Cargo { let item: [abi.MESSAGE_HANDLES]Item; let count: Int }
+const NO_CARGO: Cargo = Cargo(item: [NO_ITEM; abi.MESSAGE_HANDLES], count: 0)
+
+/// The same in the hands of whoever must see to them: put into a table, kept in a call, or
+/// dropped.
+linear struct Load {
+    let cargo: Cargo
+
+    static func none() -> Load { Load(cargo: NO_CARGO) }
+
+    /// Takes a ref for each handle word of a message. Nothing is kept if one will not do.
+    static func stage(_ m: Message, _ from: domain.Domain, _ k: inout Key) throws(Status) -> Load {
+        var item = [NO_ITEM; abi.MESSAGE_HANDLES]
+        for i in 0..<m.handles {
+            item[i] = do { try stageOne(m.word[m.words - m.handles + i], from, &k) } catch let why {
+                Load(cargo: Cargo(item: item, count: i)).drop(&k)
+                throw why
+            }
+        }
+        Load(cargo: Cargo(item: item, count: m.handles))
+    }
+
+    sink func keep() -> Cargo {
+        let Load(cargo: c) = self
+        c
+    }
+
+    sink func drop(_ k: inout Key) {
+        let Load(cargo: c) = self
+        for i in 0..<c.count { dropItem(c.item[i], &k) }
+    }
+
+    /// Into the slots that were reserved for them.
+    sink func put(_ slots: sink handle.Slots, _ to: domain.Domain, _ k: inout Key) {
+        let Load(cargo: c) = self
+        for i in 0..<c.count {
+            let n = object.Name.decode(c.item[i].code)!
+            // Counted there before it is given up here.
+            handle.counted(n, to, c.item[i].rights, true, &k)
+            uncount(c.item[i], n, &k)
+            to.handles().fill(slots.slot(i), n.adopt(), c.item[i].rights, &k)
+        }
+        slots.filled()
+    }
+}
+
+func stageOne(_ value: UInt64, _ from: domain.Domain, _ k: inout Key) throws(Status) -> Item {
+    let f = try from.handles().get(value, kinds: UInt32.max, &k)
+    if f.rights & abi.rights.GRANT == 0 { throw .noRights }
+    let n = f.pin.name
+    let ref = if let found = n.hold() { found } else { throw .revoked }
+    let manages = n.kind == .domain && domain.Domain.named(n).isKept(by: from, f.rights)
+    if n.kind != .domain || manages { handle.counted(n, from, f.rights, true, &k) }
+    Item(code: ref.keep().code(), rights: f.rights, manages: manages)
+}
+func uncount(_ i: Item, _ n: object.Name, _ k: inout Key) {
+    if n.kind == .domain {
+        // The sender may have gone, but it counted.
+        if i.manages { domain.Domain.named(n).leftByManager() }
+        return
+    }
+    handle.counted(n, domain.Domain(index: 0), i.rights, false, &k)
+}
+func dropItem(_ i: Item, _ k: inout Key) {
+    let n = object.Name.decode(i.code)!
+    uncount(i, n, &k)
+    n.drop()
+}
+
+// ---- messages ----
+
+/// `abi.Message`, read once and checked.
+struct Message {
+    var tag: UInt64
+    var words: Int
+    /// The last ones of the words.
+    var handles: Int
+    var word: [abi.MESSAGE_WORDS]UInt64
+}
+const NO_MESSAGE: Message = Message(tag: 0, words: 0, handles: 0, word: [0; abi.MESSAGE_WORDS])
+const HEADER: Int = 16
+const MESSAGE: Int = HEADER + abi.MESSAGE_WORDS * 8
+/// What `abi.Received` has before the message.
+const RECEIVED: Int = 32
+
+func readMessage(_ d: domain.Domain, _ va: UInt64, _ k: inout Key) throws(Status) -> Message {
+    if va % 8 != 0 { throw .invalid }
+    var bytes: [MESSAGE]UInt8 = [0; MESSAGE]
+    try d.space().copyIn(bytes.mutSpan().slice(from: 0, to: HEADER)!, from: va, &k)
+    var m = NO_MESSAGE
+    m.tag = endian.readU64LE(bytes.span(), at: 0)!
+    let counts = endian.readU64LE(bytes.span(), at: 8)!
+    let (words, handles) = (counts & 0xFFFF_FFFF, counts >> 32)
+    if words > abi.MESSAGE_WORDS.to[UInt64]() { throw .invalid }
+    if handles > abi.MESSAGE_HANDLES.to[UInt64]() || handles > words { throw .invalid }
+    m.words = words.to[Int]()
+    m.handles = handles.to[Int]()
+    let end = HEADER + m.words * 8
+    try d.space().copyIn(bytes.mutSpan().slice(from: HEADER, to: end)!, from: va + HEADER.to[UInt64](), &k)
+    for i in 0..<m.words { m.word[i] = endian.readU64LE(bytes.span(), at: HEADER + i * 8)! }
+    m
+}
+
+/// Writes a message at `at`, with no handle words yet. Gives where it ends.
+func encode(_ m: Message, _ to: inout MutSpan[UInt8], _ at: Int) -> Int {
+    _ = endian.writeU64LE(&to, at: at, m.tag)
+    _ = endian.writeU64LE(&to, at: at + 8, m.handles.to[UInt64]() << 32 | m.words.to[UInt64]())
+    for i in 0..<m.words {
+        let isHandle = i >= m.words - m.handles
+        _ = endian.writeU64LE(&to, at: at + HEADER + i * 8, if isHandle { 0 } else { m.word[i] })
+    }
+    at + HEADER + m.words * 8
+}
+/// The values that the handles of a message will have.
+func encodeHandles(_ to: inout MutSpan[UInt8], _ at: Int, words: Int, _ slots: handle.Slots) {
+    for i in 0..<slots.count { _ = endian.writeU64LE(&to, at: at + HEADER + (words - slots.count + i) * 8, slots.value(i)) }
+}
+
+// ---- a call ----
+
+enum Stage {
+    /// Its caller's alone.
+    case new
+    case queued
+    case taken
+    /// It has an outcome, which the caller has not collected.
+    case done
+    case collected
+}
+derive(Eq) for Stage
+
+struct CallState {
+    var stage: Stage
+    var outcome: Status?
+    /// A reply token names it.
+    var tokenLive: Bool
+    /// The thread that is blocked in it, which may be looked at only while the stage is
+    /// queued or taken.
+    var waiter: UInt32
+    var deadline: UInt64
+    /// The caller's, when it sent.
+    var priority: UInt64
+    var endpoint: UInt32
+    var generation: UInt64
+    /// The request until it is taken, and then the reply.
+    var message: Message
+    var cargo: Cargo
+
+    inout func takeLoad() -> Load {
+        let c = self.cargo
+        self.cargo = NO_CARGO
+        Load(cargo: c)
+    }
+    inout func finish(_ outcome: Status?) {
+        self.stage = .done
+        self.outcome = outcome
+    }
+    /// That its deadline has passed is a fact, whether or not the timer has said so.
+    func isLate() -> Bool { self.deadline != abi.FOREVER && self.deadline <= machine.now() }
+    /// Ends it in place of its caller, who hears `why`, or that it was late. `false` if the
+    /// caller's wait has been won by another, who ends the call then.
+    inout func end(_ why: Status, _ woken: inout wait.Woken) -> Bool {
+        if !wait.win(wait.at(self.waiter), .again, &woken) { return false }
+        self.finish(if self.isLate() { .timedOut } else { why })
+        true
+    }
+}
+comptime func noCall() -> CallState {
+    CallState(
+        stage: .new, outcome: nil, tokenLive: false, waiter: 0, deadline: 0, priority: 0, endpoint: 0, generation: 0,
+        message: NO_MESSAGE, cargo: NO_CARGO
+    )
+}
+
+public struct CallBody {
+    public let head: object.Header
+    let state: lock.Lock[CallState, lock.CALL]
+    // ---- the endpoint's queue, under the endpoint's lock; links are indices plus one ----
+    let linked: field.Flag
+    let next: F32
+    let prev: F32
+}
+extension CallBody: pool.Blank {
+    public static func blank() -> CallBody {
+        CallBody(
+            head: object.noHeader(), state: lock.Lock.of(noCall()), linked: field.Flag.of(false), next: F32.of(0),
+            prev: F32.of(0)
+        )
+    }
+}
+/// Of pending calls, which a reply token names too.
+public static CALLS: pool.Pool[CallBody] = pool.Pool[CallBody].of()
+
+public struct Call {
+    public let index: UInt32
+
+    public static func named(_ n: object.Name) -> Call {
+        if n.kind != .pending && n.kind != .reply { panic("ipc: another kind") }
+        Call(index: n.index)
+    }
+    public func name() -> object.Name { object.Name(kind: .pending, index: self.index) }
+    func at() -> Span[CallBody] { CALLS.at(self.index) }
+
+    /// Ends it for its caller, who has lost interest or has gone, and gives up the caller's
+    /// ref. Nothing happens to one that is over, but that its handles go.
+    public func abandon(_ k: inout Key) {
+        let (over, index, generation) = self.at()[0].state.hold(&k, { c, _ =>
+            (c.stage == .collected, c.endpoint, c.generation)
+        })
+        if over {
+            self.name().drop()
+            return
+        }
+        // None if the endpoint is ending: then its destructor takes the call off.
+        let pinned: object.Pin? = object.Name(kind: .endpoint, index: index).pin(generation: generation)
+        if let p = pinned { Endpoint.named(p.name).leave(self, &k) } else {
+            let load = self.at()[0].state.hold(&k, { c, _ => c.leave() })
+            load.drop(&k)
+        }
+        self.name().drop()
+    }
+
+    /// The server's token has been closed, used or not.
+    public func tokenClosed(_ k: inout Key) {
+        var woken = wait.Woken.none()
+        self.at()[0].state.hold(&k, { c, _ =>
+            c.tokenLive = false
+            if c.stage == .taken { _ = c.end(.canceled, &woken) }
+        })
+        woken.finish(&k)
+    }
+
+    /// The caller, woken: what its call came to, and the reply at `out`.
+    public func collect(_ d: domain.Domain, _ out: UInt64, _ k: inout Key) throws(Status) {
+        var bytes: [MESSAGE]UInt8 = [0; MESSAGE]
+        var end = 0
+        var words = 0
+        let (outcome, load) = self.at()[0].state.hold(&k, { c, _ =>
+            if c.stage != .done { panic("ipc: a caller was woken for nothing") }
+            c.stage = .collected
+            var view = bytes.mutSpan()
+            end = encode(c.message, &view, 0)
+            words = c.message.words
+            (c.outcome, c.takeLoad())
+        })
+        if let why = outcome {
+            load.drop(&k)
+            throw why
+        }
+        let slots = do { try d.handles().reserve(load.cargo.count, &k) } catch let why {
+            load.drop(&k)
+            throw why
+        }
+        var view = bytes.mutSpan()
+        encodeHandles(&view, 0, words: words, slots)
+        do { try d.space().copyOut(out, bytes.span().slice(from: 0, to: end)!, &k) } catch let why {
+            d.handles().giveBack(slots, &k)
+            load.drop(&k)
+            throw why
+        }
+        load.put(slots, d, &k)
+    }
+
+    public func destroy(_ k: inout Key) -> object.Step {
+        let load = self.at()[0].state.hold(&k, { c, _ => c.takeLoad() })
+        load.drop(&k)
+        return .destroyed
+    }
+}
+extension CallState {
+    /// For `abandon`: what the call still has.
+    inout func leave() -> Load {
+        if self.stage != .collected { self.finish(.canceled) }
+        self.takeLoad()
+    }
+}
+
+// ---- an endpoint ----
+
+public struct EndpointState {
+    var first: UInt32
+    var last: UInt32
+    var receivers: wait.Queue
+    /// Nothing is queued any more.
+    var closed: Bool
+    public var watched: waitset.Watched
+
+    inout func append(_ c: Call) {
+        let b = c.at()
+        b[0].next.set(0)
+        b[0].prev.set(self.last)
+        b[0].linked.set(true)
+        let me = c.index + 1
+        if self.last != 0 { CALLS.at(self.last - 1)[0].next.set(me) } else { self.first = me }
+        self.last = me
+    }
+    inout func unlink(_ c: Call) {
+        let b = c.at()
+        let (next, prev) = (b[0].next.get(), b[0].prev.get())
+        if prev != 0 { CALLS.at(prev - 1)[0].next.set(next) } else { self.first = next }
+        if next != 0 { CALLS.at(next - 1)[0].prev.set(prev) } else { self.last = prev }
+        b[0].linked.set(false)
+    }
+    public func level() -> waitset.Level { waitset.happened(self.first != 0) }
+
+    /// Wakes one receiver, which then has the duty to take a call, or to wake the next.
+    inout func wakeOne(_ e: Endpoint, _ woken: inout wait.Woken) {
+        var i = self.receivers.first
+        while i != 0 {
+            let t = wait.at(i)
+            i = wait.after(t)
+            if wait.wake(t, &self.receivers, .again, &woken) {
+                t.at()[0].duty.set(e.name().pinAlive().keep().index + 1)
+                return
+            }
+        }
+    }
+}
+comptime func noState() -> EndpointState {
+    EndpointState(first: 0, last: 0, receivers: wait.noQueue(), closed: false, watched: waitset.noWatched())
+}
+
+public struct Body {
+    public let head: object.Header
+    public let state: lock.Lock[EndpointState, lock.SOURCE]
+    /// Handles with REPLY, those in messages too. The endpoint ends with the last one.
+    let repliers: F32
+}
+extension Body: pool.Blank {
+    public static func blank() -> Body {
+        Body(head: object.noHeader(), state: lock.Lock.of(noState()), repliers: F32.of(0))
+    }
+}
+public static POOL: pool.Pool[Body] = pool.Pool[Body].of()
+
+/// What a receiver has found.
+linear enum Look {
+    case refused(Status)
+    case again
+    case waits(wait.Armed)
+    /// A call, by its index and generation, its number of words and of handles.
+    case found(UInt32, UInt64, Int, Int)
+}
+linear enum Took {
+    case lost
+    case took(Load)
+}
+
+public struct Endpoint {
+    public let index: UInt32
+
+    public static func named(_ n: object.Name) -> Endpoint {
+        if n.kind != .endpoint { panic("ipc: another kind") }
+        Endpoint(index: n.index)
+    }
+    public func name() -> object.Name { object.Name(kind: .endpoint, index: self.index) }
+    public func at() -> Span[Body] { POOL.at(self.index) }
+
+    public static func create(_ payer: account.Account, _ k: inout Key) throws(Status) -> object.Hold {
+        let made = try object.create(.endpoint, payer, &k)
+        let e = Endpoint.named(made.name)
+        e.at()[0].repliers.set(0)
+        e.at()[0].state.hold(&k, { s, _ => s = noState() })
+        made
+    }
+
+    public func counted(_ r: UInt32, _ added: Bool) {
+        if r & abi.rights.ENDPOINT_REPLY == 0 { return }
+        if added { _ = self.at()[0].repliers.add(1) } else if self.at()[0].repliers.sub(1) == 1 { self.name().end() }
+    }
+
+    /// Sends the current thread's call, in which it then waits. The call is in the thread's
+    /// `pending` from when it exists, so that it ends with whatever ends the thread's wait.
+    public func send(
+        _ t: thread.Thread, _ va: UInt64, _ out: UInt64, _ until: wait.Until, _ k: inout Key
+    ) throws(Status) -> wait.Armed {
+        let d = t.domain()
+        let m = try readMessage(d, va, &k)
+        if out % 8 != 0 || until.deadline == abi.POLL { throw .invalid }
+        try d.space().prepareOut(out, MESSAGE, &k)
+        let load = try Load.stage(m, d, &k)
+        // Nothing is sent by one who would not wait.
+        do { try wait.check(t, until) } catch let why {
+            load.drop(&k)
+            throw why
+        }
+        let made = do { try object.create(.pending, d.account(), &k) } catch let why {
+            load.drop(&k)
+            throw why
+        }
+        let call = Call.named(made.keep())
+        call.at()[0].linked.set(false)
+        let cargo = load.keep()
+        call.at()[0].state.hold(&k, { c, _ =>
+            c = noCall()
+            c.message = m
+            c.cargo = cargo
+            c.waiter = t.index + 1
+            c.deadline = until.deadline
+            c.priority = t.at()[0].priority.loadStrong()
+            c.endpoint = self.index
+            c.generation = self.name().generation()
+        })
+        t.at()[0].pending.call.set(call.index + 1)
+
+        var woken = wait.Woken.none()
+        let armed: wait.Armed? = self.at()[0].state.hold(&k, { s, k =>
+            if s.closed || self.name().isDead() { return nil }
+            _ = call.name().hold()!.keep() // the queue's
+            s.append(call)
+            let a = call.at()[0].state.hold(&k, { c, k =>
+                c.stage = .queued
+                wait.arm(t, on: call.name(), until, cancellable: true, &k)
+            })
+            waitset.changed(s.watched, s.level(), &woken, &k)
+            s.wakeOne(self, &woken)
+            a
+        })
+        woken.finish(&k)
+        if let a = sink armed { return a }
+        t.releasePending(&k)
+        throw .revoked
+    }
+
+    /// Chooses a call and writes it to `bytes`, or waits. Calls that are late end here.
+    func look(_ t: thread.Thread, _ bytes: inout MutSpan[UInt8], _ until: wait.Until, _ k: inout Key) -> Look {
+        var woken = wait.Woken.none()
+        var late: [LATE]UInt32 = [0; LATE]
+        var n = 0
+        let found: Look = self.at()[0].state.hold(&k, { s, k =>
+            if s.closed || self.name().isDead() { return .refused(.revoked) }
+            var i = s.first
+            var best: UInt32 = 0
+            var most: UInt64 = 0
+            for _ in 0..<SCAN {
+                if i == 0 { break }
+                let c = Call(index: i - 1)
+                i = c.at()[0].next.get()
+                let (waits, ended, p) = c.at()[0].state.hold(&k, { c, _ =>
+                    if c.stage != .queued { return (false, false, 0.to[UInt64]()) }
+                    if c.isLate() { return (false, c.end(.timedOut, &woken), 0.to[UInt64]()) }
+                    (true, false, c.priority)
+                })
+                if ended {
+                    s.unlink(c)
+                    late[n] = c.index
+                    n += 1
+                    if n == LATE { break }
+                }
+                if waits && (best == 0 || p > most) {
+                    best = c.index + 1
+                    most = p
+                }
+            }
+            if n != 0 { waitset.changed(s.watched, s.level(), &woken, &k) }
+            if n == LATE { return .again }
+            if best != 0 {
+                let c = Call(index: best - 1)
+                let (words, handles) = c.at()[0].state.hold(&k, { c, _ =>
+                    _ = encode(c.message, &bytes, RECEIVED)
+                    (c.message.words, c.message.handles)
+                })
+                return .found(c.index, c.name().generation(), words, handles)
+            }
+            // Those left are late, and their callers about to take them off.
+            if s.first != 0 { return .again }
+            do { try wait.check(t, until) } catch let why { return .refused(why) }
+            // It was woken for one that another has taken. This goes before the wait: the next
+            // to wake it sets it again.
+            if t.at()[0].duty.get() != 0 {
+                t.at()[0].duty.set(0)
+                self.name().unpin()
+            }
+            s.receivers.add(t)
+            return .waits(wait.arm(t, on: self.name(), until, cancellable: true, &k))
+        })
+        woken.finish(&k)
+        for i in 0..<n { Call(index: late[i]).name().drop() }
+        return found
+    }
+
+    /// Takes the call that was found, if it is still there, and gives its token's slot.
+    func take(_ c: Call, _ generation: UInt64, _ d: domain.Domain, _ token: sink handle.Slots, _ k: inout Key) -> Took {
+        var woken = wait.Woken.none()
+        let took: Took = self.at()[0].state.hold(&k, { s, k =>
+            // The same call is still at the same endpoint, or nowhere.
+            let there = !s.closed && c.at()[0].linked.get() && c.name().generation() == generation
+            let load: Load? = c.at()[0].state.hold(&k, { st, k =>
+                if !there || st.stage != .queued { return nil }
+                st.stage = .taken
+                st.tokenLive = true
+                // The queue's ref becomes the token's. Filled before the call can end.
+                d.handles().fill(token.slot(0), object.Name(kind: .reply, index: c.index).adopt(), 0, &k)
+                st.takeLoad()
+            })
+            if let l = sink load {
+                s.unlink(c)
+                waitset.changed(s.watched, s.level(), &woken, &k)
+                return .took(l)
+            }
+            return .lost
+        })
+        woken.finish(&k)
+        match sink took {
+            case .took(let l): {
+                token.filled()
+                return .took(l)
+            }
+            case .lost: {
+                d.handles().giveBack(token, &k)
+                return .lost
+            }
+        }
+    }
+
+    /// Receives into `out`. A message is written before its call is taken: so a buffer that
+    /// will not do leaves the call where it is.
+    public func receive(
+        _ t: thread.Thread, _ out: UInt64, _ until: wait.Until, _ k: inout Key
+    ) throws(Status) -> Receipt {
+        // What it owes to another endpoint is not for this one.
+        if t.at()[0].duty.get() != self.index + 1 { t.passDuty(&k) }
+        let d = t.domain()
+        try checkOut(d, out, &k)
+        var bytes: [RECEIVED + MESSAGE]UInt8 = [0; RECEIVED + MESSAGE]
+        var view = bytes.mutSpan()
+        match sink self.look(t, &view, until, &k) {
+            case .refused(let why): throw why
+            case .again: return .again
+            case .waits(let armed): return .waits(armed)
+            case .found(let index, let generation, let words, let handles): {
+                let token = try d.handles().reserve(1, &k)
+                // Without room for its handles the message comes without them.
+                var lost = false
+                let slots = do { try d.handles().reserve(handles, &k) } catch {
+                    lost = true
+                    handle.noSlots()
+                }
+                var again = bytes.mutSpan()
+                _ = endian.writeU64LE(&again, at: 0, if lost { abi.RECEIVED_LOST } else { 0 })
+                _ = endian.writeU64LE(&again, at: 16, token.value(0))
+                encodeHandles(&again, RECEIVED, words: words, slots)
+                let end = RECEIVED + HEADER + words * 8
+                do { try d.space().copyOut(out, bytes.span().slice(from: 0, to: end)!, &k) } catch let why {
+                    d.handles().giveBack(token, &k)
+                    d.handles().giveBack(slots, &k)
+                    throw why
+                }
+                match sink self.take(Call(index: index), generation, d, token, &k) {
+                    case .lost: {
+                        d.handles().giveBack(slots, &k)
+                        return .again
+                    }
+                    case .took(let load): {
+                        if lost {
+                            load.drop(&k)
+                            d.handles().giveBack(slots, &k)
+                        } else { load.put(slots, d, &k) }
+                        return .received
+                    }
+                }
+            }
+        }
+    }
+
+    /// The caller of `c` leaves it, queued here or taken.
+    func leave(_ c: Call, _ k: inout Key) {
+        var woken = wait.Woken.none()
+        var linked = false
+        let load = self.at()[0].state.hold(&k, { s, k =>
+            let got = c.at()[0].state.hold(&k, { st, _ => st.leave() })
+            if c.at()[0].linked.get() {
+                s.unlink(c)
+                linked = true
+                waitset.changed(s.watched, s.level(), &woken, &k)
+            }
+            got
+        })
+        woken.finish(&k)
+        load.drop(&k)
+        if linked { c.name().drop() }
+    }
+
+    /// For one that was woken for a call and has not taken it.
+    public func passOn(_ k: inout Key) {
+        var woken = wait.Woken.none()
+        self.at()[0].state.hold(&k, { s, _ => if s.first != 0 { s.wakeOne(self, &woken) } })
+        woken.finish(&k)
+    }
+
+    /// For the winner of a wait on it.
+    public func forget(_ t: thread.Thread, _ k: inout Key) {
+        self.at()[0].state.hold(&k, { s, _ => s.receivers.remove(t) })
+    }
+
+    /// The destructor: first the calls, then the receivers.
+    public func destroy(_ k: inout Key) -> object.Step {
+        for _ in 0..<STEP {
+            var woken = wait.Woken.none()
+            let found: Call? = self.at()[0].state.hold(&k, { s, k =>
+                s.closed = true
+                if s.first == 0 { return nil }
+                let c = Call(index: s.first - 1)
+                s.unlink(c)
+                // One that cannot be won is ended by whoever has won it.
+                c.at()[0].state.hold(&k, { st, _ =>
+                    if st.stage == .queued { _ = st.end(.revoked, &woken) }
+                })
+                c
+            })
+            woken.finish(&k)
+            if let c = found { c.name().drop() } else {
+                var last = wait.Woken.none()
+                let (done, pins) = self.at()[0].state.hold(&k, { s, k =>
+                    s.receivers.cursor = s.receivers.first
+                    if !s.receivers.revoke(&last) { return (false, 0.to[UInt32]()) }
+                    (true, waitset.ended(&s.watched, &last, &k))
+                })
+                last.finish(&k)
+                for _ in 0..<pins { self.name().unpin() }
+                return if done { .destroyed } else { .again }
+            }
+        }
+        return .again
+    }
+}
+
+/// What came of a receive.
+public linear enum Receipt {
+    case received
+    /// The call runs again.
+    case again
+    case waits(wait.Armed)
+}
+
+public func checkOut(_ d: domain.Domain, _ out: UInt64, _ k: inout Key) throws(Status) {
+    if out % 8 != 0 { throw .invalid }
+    try d.space().prepareOut(out, RECEIVED + MESSAGE, &k)
+}
+
+/// Replies to the call that a token names. The token goes when this succeeds, and when the
+/// call is over already.
+public func reply(_ d: domain.Domain, _ token: UInt64, _ c: Call, _ va: UInt64, _ k: inout Key) throws(Status) {
+    let m = try readMessage(d, va, &k)
+    let load = try Load.stage(m, d, &k)
+    let cargo = load.keep()
+    var woken = wait.Woken.none()
+    let accepted = c.at()[0].state.hold(&k, { st, _ =>
+        if !st.tokenLive { return false }
+        st.tokenLive = false
+        if st.stage != .taken { return false }
+        if st.isLate() {
+            _ = st.end(.timedOut, &woken)
+            return false
+        }
+        if !wait.win(wait.at(st.waiter), .again, &woken) { return false }
+        st.message = m
+        st.cargo = cargo
+        st.finish(nil)
+        true
+    })
+    woken.finish(&k)
+    if !accepted { Load(cargo: cargo).drop(&k) }
+    // Another thread may have closed it meanwhile.
+    do { try d.handles().close(token, &k) } catch {}
+    if !accepted { throw .revoked }
+}
