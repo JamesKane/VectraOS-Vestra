@@ -4,7 +4,7 @@
 first few is dynamic ([system §11](../design/system.md)). `docs/09-backend.md` of Vestra says so itself:
 "Dynamic linking (§13.1, §13.3–§13.5) is not started".
 
-Seen with `1eddb165`, which this tree pins, and with `a18464b`, the newest on 2027-01-01.
+Seen with `1eddb165` and with `a18464b`, which this tree pins and was the newest on 2027-01-01.
 
 ## Reproduce
 

@@ -70,4 +70,8 @@ Raw notes for the retrospective. Compiler: see `.toolchain/PIN`.
     Code for the other arch does not rot unnoticed. But a type error hides the flow errors after it.
 27. Good: arrays of values that cannot be copied (`[X.NONE; N]`) work with a `const`.
 28. **Shared libraries are not built** for a system of one's own (SPEC §13.3): [report](compiler/libraries.md).
-29. Vestra `a18464b` says it fixes 1, 5, 12 and 18. This tree still pins `1eddb165`.
+29. Vestra `a18464b`, which this tree pins since 2027-01-01, says it fixes 1, 5, 12 and 18. Tried here: 5, with a
+    generic package that sorts before the one it depends on. The images it makes are as large as before.
+30. No `const` inside a function: "expected newline or ';'". Nothing says that a `const` belongs to a module.
+31. `addr(x)` of a local is refused with "cannot find `static` declaration `x`". Clear once known: an address for
+    `asm` has to come from a static, or be made in the assembly.
