@@ -327,23 +327,34 @@ public func takeFromHeap(_ t: Thread, _ k: inout lock.Held[0]) -> Bool {
 }
 
 /// The thread waits for its refill in this core's heap. It may still be this core's, and
-/// leaves through `onCore`.
-func throttle(_ where_: Int, _ t: Thread, _ wake: UInt64, _ k: inout lock.Held[0]) {
+/// leaves through `onCore`. `false` if it has nothing to wait for any more: since it was
+/// charged, its context may have been changed, or it may have been bound to another.
+///
+/// Both of those unthrottle the thread after they have held its context's lock. Under that
+/// lock it is looked at again and put into the heap, so either the change is seen here, or
+/// the thread is found in the heap.
+public func throttle(_ t: Thread, _ k: inout lock.Held[0]) -> Bool {
     let b = t.at()
-    t.set(.throttled)
-    CORES[where_].heap.hold(&k, { root, _ =>
-        b[0].wakeAt.set(wake)
-        b[0].heapCore.set(where_.to[UInt32]())
-        b[0].heapLeft.set(0)
-        b[0].heapRight.set(0)
-        b[0].heapRank.set(1)
-        b[0].inHeap.set(true)
-        root = meld(root, t.index + 1)
-        heapAt(root)[0].heapUp.set(0)
-    })
+    let where_ = machine.core()
+    let waits = t.withContext(&k, { _, s, k =>
+        let wake = if let at = s.owes() { at } else { return false }
+        t.set(.throttled)
+        CORES[where_].heap.hold(&k, { root, _ =>
+            b[0].wakeAt.set(wake)
+            b[0].heapCore.set(where_.to[UInt32]())
+            b[0].heapLeft.set(0)
+            b[0].heapRight.set(0)
+            b[0].heapRank.set(1)
+            b[0].inHeap.set(true)
+            root = meld(root, t.index + 1)
+            heapAt(root)[0].heapUp.set(0)
+        })
+        true
+    }) ?? false
     // After the state: a kill that found it in no heap is seen here. This core holds the
     // thread, so the mark makes it wanted, and it ends where it is queued.
-    if b[0].kill.isSet() && takeFromHeap(t, &k) { _ = b[0].onCore.makeReady() }
+    if waits && b[0].kill.isSet() && takeFromHeap(t, &k) { _ = b[0].onCore.makeReady() }
+    waits
 }
 
 /// The timer fired.
@@ -375,15 +386,14 @@ public func exit(_ code: UInt64) {
 }
 
 func charge(_ t: Thread, _ ran: UInt64, _ now: UInt64, _ k: inout lock.Held[0]) -> context.Credit {
-    let credit = t.withContext(&k, { c, s => c.charge(&s, ran, now) })
-    credit ?? context.Credit(left: NEVER, wake: NEVER, quantum: NEVER)
+    let credit = t.withContext(&k, { c, s, _ => c.charge(&s, ran, now) })
+    credit ?? context.Credit(left: NEVER, quantum: NEVER)
 }
 
 struct Leaving {
     /// It was outranked, and keeps its turn.
     let front: Bool
     let throttled: Bool
-    let wake: UInt64
 }
 
 /// Lets go of the current thread, after this core's last write to it.
@@ -398,10 +408,10 @@ func release(_ t: Thread, _ now: UInt64, _ why: Leaving, _ k: inout lock.Held[0]
     machine.leaveSpace()
     machine.saveVectors(Span.of(b[0].vectors))
     let ends = b[0].exiting.get() || b[0].kill.isSet()
-    if why.throttled && !ends { throttle(where_, t, why.wake, &k) }
+    let waits = why.throttled && !ends && throttle(t, &k)
     let wanted = b[0].onCore.leave()
-    if ends { t.finish(&k) } else if !why.throttled || wanted {
-        // Preempted or yielding; or refilled before we left it.
+    if ends { t.finish(&k) } else if !waits || wanted {
+        // Preempted or yielding; or not throttled any more, now or before we left it.
         t.set(.ready)
         enqueue(t, where_, front: why.front, &k)
     }
@@ -448,10 +458,10 @@ func pick(_ now: UInt64, _ k: inout lock.Held[0]) -> (Thread, context.Credit)? {
         if !killed {
             let credit = charge(found, 0, now, &k)
             if credit.left != 0 { return (found, credit) }
-            throttle(where_, found, credit.wake, &k)
         }
+        let waits = !killed && throttle(found, &k)
         let wanted = b[0].onCore.leave()
-        if killed { found.finish(&k) } else if wanted {
+        if killed { found.finish(&k) } else if !waits || wanted {
             found.set(.ready)
             enqueue(found, where_, front: false, &k)
         }
@@ -509,7 +519,7 @@ public func next(_ k: inout lock.Held[0]) -> Thread? {
             arm(now, credit.left, &k)
             return t
         }
-        release(t, now, Leaving(front: outranked && !spent, throttled: throttled, wake: credit.wake), &k)
+        release(t, now, Leaving(front: outranked && !spent, throttled: throttled), &k)
     }
 
     // Idle before it looks: whoever queues a thread that it misses sees that, and kicks.

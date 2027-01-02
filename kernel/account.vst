@@ -19,12 +19,15 @@ public struct Record {
     let children: Atomic[UInt32]
     let depth: Atomic[UInt32]
     let dead: Atomic[Bool]
+    /// Its domain can still be found, and so asked to charge it: a dead record refuses, but
+    /// one that was freed would be somebody else's.
+    let kept: Atomic[Bool]
 }
 extension Record: pool.Blank {
     public static func blank() -> Record {
         Record(
             parent: Atomic(0), limit: Atomic(0), used: Atomic(0), children: Atomic(0), depth: Atomic(0),
-            dead: Atomic(false)
+            dead: Atomic(false), kept: Atomic(false)
         )
     }
 }
@@ -35,7 +38,8 @@ static TREE: lock.Lock[Int, lock.LEAF] = lock.Lock.of(0)
 
 func get(_ a: Atomic[UInt64]) -> UInt64 { a.load(order: .relaxed) }
 
-/// An account. It lives until nothing is charged to it and its domain has gone.
+/// An account. Its record lives until nothing is charged to it, it has no children, and
+/// its domain's record has gone (`release`).
 public struct Account {
     public let index: UInt32
 
@@ -60,6 +64,7 @@ public struct Account {
         r[0].children.store(0, order: .relaxed)
         r[0].depth.store(depth, order: .relaxed)
         r[0].dead.store(false, order: .relaxed)
+        r[0].kept.store(true, order: .relaxed)
     }
 
     /// `.budget` past the parent's limit, `.limit` past the nesting limit.
@@ -99,32 +104,41 @@ public struct Account {
     }
 
     public func uncharge[const H: Int](_ bytes: UInt64, _ k: inout lock.Held[H]) where H < lock.LEAF {
-        k.atLeaf({ k => self.settle(bytes, ending: false, &k) })
+        k.atLeaf({ k => self.settle(.uncharge(bytes), &k) })
     }
 
-    /// Its domain has been reaped: the unused part goes back up. The record goes when
-    /// nothing is charged to it and it has no children.
+    /// Its domain has been reaped: the unused part goes back up, and nothing more can be
+    /// charged.
     public func end[const H: Int](_ k: inout lock.Held[H]) where H < lock.LEAF {
-        k.atLeaf({ k => self.settle(0, ending: true, &k) })
+        k.atLeaf({ k => self.settle(.end, &k) })
     }
 
-    func settle(_ bytes: UInt64, ending: Bool, _ k: inout lock.Held[lock.UNDER_LEAF]) {
+    /// Nobody can reach it through its domain any more. Comes once, before `end` or after.
+    public func release[const H: Int](_ k: inout lock.Held[H]) where H < lock.LEAF {
+        k.atLeaf({ k => self.settle(.release, &k) })
+    }
+
+    func settle(_ what: Change, _ k: inout lock.Held[lock.UNDER_LEAF]) {
         // At most one for each level, freed when the lock is released.
         var gone: [abi.DOMAIN_DEPTH_MAX.to[Int]()]UInt32 = [0; abi.DOMAIN_DEPTH_MAX.to[Int]()]
         var n = 0
         TREE.hold(&k, { count, _ =>
-            if ending {
-                let r = self.at()
-                let unused = get(r[0].limit) - get(r[0].used)
-                r[0].limit.store(get(r[0].used), order: .relaxed)
-                r[0].dead.store(true, order: .relaxed)
-                lower(r[0].parent.load(order: .relaxed), unused)
-            } else { lower(self.index + 1, bytes) }
+            let mine = self.at()
+            match what {
+                case .uncharge(let bytes): lower(self.index + 1, bytes)
+                case .release: mine[0].kept.store(false, order: .relaxed)
+                case .end: {
+                    let unused = get(mine[0].limit) - get(mine[0].used)
+                    mine[0].limit.store(get(mine[0].used), order: .relaxed)
+                    mine[0].dead.store(true, order: .relaxed)
+                    lower(mine[0].parent.load(order: .relaxed), unused)
+                }
+            }
             var at = self.index + 1
             while at != 0 {
                 let r = RECORDS.at(at - 1)
                 let busy = get(r[0].used) != 0 || r[0].children.load(order: .relaxed) != 0
-                if busy || !r[0].dead.load(order: .relaxed) { break }
+                if busy || !r[0].dead.load(order: .relaxed) || r[0].kept.load(order: .relaxed) { break }
                 gone[n] = at - 1
                 n += 1
                 count -= 1
@@ -138,6 +152,8 @@ public struct Account {
     public func used() -> UInt64 { get(self.at()[0].used) }
     public func limit() -> UInt64 { get(self.at()[0].limit) }
 }
+
+enum Change { case uncharge(UInt64); case end; case release }
 
 /// Under the lock: lowers what is charged to a record, and to its dead ancestors with
 /// it.

@@ -72,30 +72,46 @@ func memoryOf(_ link: UInt32) -> memory.Memory { memory.Memory(index: at(link)[0
 
 // ---- the tree ----
 
+// A program chooses the tree's depth by what it maps, and a kernel stack is short: so
+// neither of these recurses. Each goes down once and remembers, for either side, the
+// record whose link is to be written next; 0 while that is still the result itself.
+
 /// The records that start below `where`, and the rest.
-func split(_ t: UInt32, _ where_: UInt64) -> (UInt32, UInt32) {
-    if t == 0 { return (0, 0) }
-    let r = at(t)
-    if r[0].start.get() < where_ {
-        let (low, high) = split(r[0].right.get(), where_)
-        r[0].right.set(low)
-        (t, high)
-    } else {
-        let (low, high) = split(r[0].left.get(), where_)
-        r[0].left.set(high)
-        (low, t)
+func split(_ root: UInt32, _ where_: UInt64) -> (UInt32, UInt32) {
+    var (low, high): (UInt32, UInt32) = (0, 0)
+    var (lowEnd, highEnd): (UInt32, UInt32) = (0, 0)
+    var t = root
+    while t != 0 {
+        if at(t)[0].start.get() < where_ {
+            if lowEnd == 0 { low = t } else { at(lowEnd)[0].right.set(t) }
+            lowEnd = t
+            t = at(t)[0].right.get()
+        } else {
+            if highEnd == 0 { high = t } else { at(highEnd)[0].left.set(t) }
+            highEnd = t
+            t = at(t)[0].left.get()
+        }
     }
+    if lowEnd != 0 { at(lowEnd)[0].right.set(0) }
+    if highEnd != 0 { at(highEnd)[0].left.set(0) }
+    (low, high)
 }
 
+/// One tree of both, where all of `low` starts below all of `high`.
 func join(_ low: UInt32, _ high: UInt32) -> UInt32 {
-    if low == 0 { return high }
-    if high == 0 { return low }
-    if at(low)[0].priority.get() > at(high)[0].priority.get() {
-        at(low)[0].right.set(join(at(low)[0].right.get(), high))
-        low
-    } else {
-        at(high)[0].left.set(join(low, at(high)[0].left.get()))
-        high
+    var (a, b) = (low, high)
+    var root: UInt32 = 0
+    var end: UInt32 = 0
+    var onRight = false
+    while true {
+        let fromLow = b == 0 || a != 0 && at(a)[0].priority.get() > at(b)[0].priority.get()
+        let next = if fromLow { a } else { b }
+        if end == 0 { root = next } else if onRight { at(end)[0].right.set(next) } else { at(end)[0].left.set(next) }
+        // The rest of one side is a tree already.
+        if a == 0 || b == 0 { return root }
+        end = next
+        onRight = fromLow
+        if fromLow { a = at(a)[0].right.get() } else { b = at(b)[0].left.get() }
     }
 }
 
@@ -263,6 +279,18 @@ public struct Space {
 
     /// How many mappings it has.
     public func count(_ k: inout K0) -> UInt32 { self.body()[0].state.hold(&k, { s, _ => s.count }) }
+    /// How many records of the tree are passed on the way to the one that holds `va` (tests).
+    public func depth(_ va: UInt64, _ k: inout K0) -> Int {
+        self.body()[0].state.hold(&k, { s, _ =>
+            var n = 0
+            var t = s.root
+            while t != 0 && !(at(t)[0].start.get() <= va && va < endOf(t)) {
+                t = if va < at(t)[0].start.get() { at(t)[0].left.get() } else { at(t)[0].right.get() }
+                n += 1
+            }
+            n
+        })
+    }
 
     // ---- records ----
 

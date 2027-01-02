@@ -207,7 +207,7 @@ public struct Thread {
     /// Runs `body` on the context it is bound to, with that locked; nothing if it has
     /// none any more.
     public func withContext[Out: Escapable & Discardable](
-        _ k: inout lock.Held[0], _ body: nonescaping (context.Context, inout context.State) -> Out
+        _ k: inout lock.Held[0], _ body: nonescaping (context.Context, inout context.State, inout lock.Held[lock.SCHED]) -> Out
     ) -> Out? {
         while true {
             let word = self.at()[0].context.loadStrong()
@@ -215,9 +215,9 @@ public struct Thread {
             let c = context.Context(index: (word - 1).to[UInt32]())
             // A record stays a context, so this is safe even if it has changed hands; and
             // under the lock it can no longer change.
-            let done: Out? = c.at()[0].state.hold(&k, { s, _ =>
+            let done: Out? = c.at()[0].state.hold(&k, { s, k =>
                 if self.at()[0].context.loadStrong() != word { return nil }
-                body(c, &s)
+                body(c, &s, &k)
             })
             if let out = sink done { return out }
         }
@@ -225,10 +225,13 @@ public struct Thread {
 
     public func updatePriority(_ k: inout lock.Held[0]) {
         let most = self.domain().maxPriority()
-        if let p = self.withContext(&k, { _, s => s.terms.priority.min(most) }) {
-            self.at()[0].priority.storeStrong(p.to[UInt64]())
-            sched.requeue(self, &k)
-        }
+        let t = self.at()
+        // Stored under the context's lock: of two changes the later one is stored last.
+        let changed = self.withContext(&k, { _, s, _ =>
+            t[0].priority.storeStrong(s.terms.priority.min(most).to[UInt64]())
+            true
+        })
+        if changed != nil { sched.requeue(self, &k) }
     }
 
     /// Moves it to another context.
@@ -243,7 +246,7 @@ public struct Thread {
         })
         if already { return }
         let word = Span.of(self.at()[0].context)
-        let old = self.withContext(&k, { old, s =>
+        let old = self.withContext(&k, { old, s, _ =>
             word[0].storeStrong(c.index.to[UInt64]() + 1)
             s.bound = 0
             old
@@ -284,7 +287,7 @@ public struct Thread {
         self.set(.exited)
         self.releasePending(&k)
         let word = Span.of(t[0].context)
-        let bound = self.withContext(&k, { c, s =>
+        let bound = self.withContext(&k, { c, s, _ =>
             word[0].storeStrong(0)
             s.bound = 0
             c

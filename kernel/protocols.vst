@@ -162,12 +162,14 @@ public struct OnCore[W: atomics.Word] {
     /// The winner of a wake: `true` if it must enqueue the thread itself, `false` if
     /// the core that still holds it will.
     public func makeReady() using W.Env -> Bool {
-        var old = self.word.loadRelaxed()
-        while old == 1 {
-            let (won, seen) = self.word.replaceAcqRel(1, 2)
+        // Only a core that leaves changes a 1 meanwhile, and does so once.
+        if self.word.loadRelaxed() == 1 {
+            let (won, _) = self.word.replaceAcqRel(1, 2)
             if won { return false }
-            old = seen
         }
+        // It has left. What it wrote until then, the registers among it, is for whoever
+        // runs the thread next.
+        _ = self.word.loadAcquire()
         true
     }
 

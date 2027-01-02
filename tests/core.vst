@@ -17,6 +17,7 @@ import tests.kernel
 public func all(_ r: inout harness.Runner) {
     r.run("core.handles", { => handles() })
     r.run("core.space", { => spaces() })
+    r.run("core.space-deep", { => deepSpace() })
     r.run("core.space-random", { => spaceRandom() })
     r.run("core.resize", { => resizes() })
     r.run("core.resize-abandoned", { => abandoned() })
@@ -88,6 +89,34 @@ func touch(_ d: domain.Domain, _ va: UInt64, _ access: UInt32, _ k: inout Key) -
 
 func sees(_ d: domain.Domain, _ va: UInt64, _ access: UInt32) -> UInt64? {
     machine.translate(d.space().tag()[0].root.get(), va, access)
+}
+
+const MANY: Int = 8000
+
+/// The priorities of a space's tree follow from how many mappings were made. A program that
+/// puts each where its priority is among the others' makes a list of the tree.
+func placeOf(_ i: Int) -> UInt64 {
+    // Its top 26 bits, in pages.
+    abi.USER_LOW + ((i.to[UInt64]() * 0x61C8_8647) & 0xFFFF_FFFF) / 64 * PAGE
+}
+func deepSpace() {
+    var k = kernel.boot()
+    let d = first(&k)
+    let held = plain(d, 1, 0, &k)
+    let m = memory.Memory.named(held.name)
+    var deepest = 0
+    for i in 0..<MANY {
+        let hint = placeOf(i)
+        _ = try! d.space().map(m, offset: 0, pages: 1, hint: hint, access: abi.READ, ceiling: abi.READ, &k)
+    }
+    for i in 0..<MANY { deepest = deepest.max(d.space().depth(placeOf(i), &k)) }
+    harness.check(deepest >= MANY / 3, "as deep as a program can make it")
+    harness.check(d.space().count(&k).to[Int]() == MANY, "all are there")
+    for i in 0..<MANY {
+        let left = try! d.space().unmap(space.Range(va: placeOf(i), pages: 1), &k)
+        harness.check(left.pages == 0, "one at a time")
+    }
+    harness.check(d.space().count(&k) == 0, "and all gone")
 }
 
 func handles() {

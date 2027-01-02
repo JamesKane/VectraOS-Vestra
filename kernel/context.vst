@@ -38,6 +38,9 @@ public struct State {
         self.left = self.terms.budget
         self.refillAt = machine.now() + self.terms.period
     }
+
+    /// When a thread that is bound to it may run again, if it has to wait for that.
+    public func owes() -> UInt64? { if self.terms.budget != 0 && self.left == 0 { self.refillAt } else { nil } }
 }
 comptime func noState() -> State {
     State(
@@ -58,8 +61,6 @@ public static POOL: pool.Pool[Body] = pool.Pool[Body].of()
 public struct Credit {
     /// `NEVER` for an unlimited context.
     public var left: UInt64
-    /// The next refill.
-    public var wake: UInt64
     /// `NEVER` for a fixed context.
     public var quantum: UInt64
 }
@@ -112,12 +113,12 @@ public struct Context {
     /// Takes `ran` from the budget, and refills it when that is due.
     public func charge(_ s: inout State, _ ran: UInt64, _ now: UInt64) -> Credit {
         let quantum = if s.fixed { NEVER } else { s.terms.quantum }
-        if s.terms.budget == 0 { return Credit(left: NEVER, wake: NEVER, quantum: quantum) }
+        if s.terms.budget == 0 { return Credit(left: NEVER, quantum: quantum) }
         s.left -= ran.min(s.left)
         if now >= s.refillAt {
             s.refillAt += ((now - s.refillAt) / s.terms.period + 1) * s.terms.period
             s.left = s.terms.budget
         }
-        Credit(left: s.left, wake: s.refillAt, quantum: quantum)
+        Credit(left: s.left, quantum: quantum)
     }
 }

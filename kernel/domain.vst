@@ -216,6 +216,7 @@ public struct Domain {
     public func step(_ k: inout lock.Held[0]) -> object.Step {
         let d = self.at()
         if self.name().isDead() {
+            self.account().release(&k)
             if let p = self.parent() { p.name().drop() }
             return .destroyed
         }
@@ -253,12 +254,16 @@ public struct Domain {
     }
 }
 
-/// `own` is the new domain's account. If this fails, the caller ends that.
+/// `own` is the new domain's account. If this fails, the caller ends that; whoever gives the
+/// record back releases it.
 func make(
     _ parent: Domain?, _ payer: account.Account, _ own: account.Account, _ authorities: UInt32, _ priority: UInt32,
     _ k: inout lock.Held[0]
 ) throws(Status) -> object.Hold {
-    let made = try object.create(.domain, payer, &k)
+    let made = do { try object.create(.domain, payer, &k) } catch let why {
+        own.release(&k) // there is no record
+        throw why
+    }
     let it = Domain.named(made.name)
     let d = it.at()
     d[0].account.set(own.index)

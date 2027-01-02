@@ -25,6 +25,7 @@ import tests.kernel
 public func all(_ r: inout harness.Runner) {
     r.run("threads.order", { => order() })
     r.run("threads.budget", { => budget() })
+    r.run("threads.charged-then-changed", { => chargedThenChanged() })
     r.run("threads.cores", { => cores() })
     r.run("threads.many-throttled", { => manyThrottled() })
     r.run("threads.random", { => randomly() })
@@ -56,7 +57,7 @@ func spawn(_ d: domain.Domain, _ priority: UInt32, _ budget: UInt64, _ period: U
     let made = try! Thread.create(d, context.Context.named(c.name), entry: ENTRY, sp: ENTRY + MIB, arg: 0, tls: 0, &k)
     Thread.named(made.keep())
 }
-func contextOf(_ t: Thread, _ k: inout Key) -> context.Context { t.withContext(&k, { c, _ => c })! }
+func contextOf(_ t: Thread, _ k: inout Key) -> context.Context { t.withContext(&k, { c, _, _ => c })! }
 
 /// What a core runs when it leaves the kernel.
 func on(_ core: Int, _ k: inout Key) -> UInt32? {
@@ -129,6 +130,36 @@ func budget() {
     harness.check(on(0, &k) == other.index && spinner.state() == .throttled, "limited again")
     spinner.kill(&k)
     harness.check(spinner.state() == .exited, "killed without running")
+}
+
+/// Between its charge and its throttling another core may change what a thread's context
+/// says, or bind it to another. It then waits for what it owes now, if it does.
+func chargedThenChanged() {
+    var k = kernel.boot()
+    let d = core.first(&k)
+    let t = spawn(d, 5, MS, 10 * MS, &k)
+    _ = sched.start(t, &k)
+    harness.check(on(0, &k) == t.index, "it runs")
+    let c = contextOf(t, &k)
+    let start = machine.now()
+    pass(MS)
+    let limited = context.Terms(priority: 5, quantum: 2 * MS, budget: MS, period: 10 * MS)
+    let credit = t.withContext(&k, { c, s, _ => c.charge(&s, MS, machine.now()) })!
+    harness.check(credit.left == 0, "charged out")
+    c.configure(context.Terms(priority: 5, quantum: 2 * MS, budget: 0, period: 0), &k)
+    harness.check(!sched.throttle(t, &k) && t.state() == .running, "unlimited: nothing to wait for")
+    c.configure(limited, &k) // full again
+    harness.check(!sched.throttle(t, &k), "a full budget: neither")
+    _ = t.withContext(&k, { c, s, _ => c.charge(&s, MS, machine.now()) })
+
+    // Bound to one that owes as well, but for less long: that is what it waits for.
+    let soon = context.Terms(priority: 5, quantum: 2 * MS, budget: MS, period: 3 * MS)
+    let other = context.Context.named((try! context.Context.create(d.account(), fixed: false, soon, &k)).keep())
+    other.at()[0].state.hold(&k, { s, _ => _ = other.charge(&s, MS, machine.now()) })
+    try! t.bind(other, &k)
+    harness.check(sched.throttle(t, &k) && t.state() == .throttled, "it waits")
+    harness.check(t.at()[0].wakeAt.get() == start + 4 * MS, "for the new context's refill")
+    harness.check(sched.takeFromHeap(t, &k), "and is found there")
 }
 
 func cores() {
@@ -230,7 +261,7 @@ func randomly() {
                 case 0: sched.timer(&k)
                 case 1: sched.giveWay()
                 case 2: if r.below(20) == 0 { x.kill(&k) }
-                case 3: if let now = x.withContext(&k, { n, s => (n, s.terms) }) {
+                case 3: if let now = x.withContext(&k, { n, s, _ => (n, s.terms) }) {
                     let (n, terms) = now
                     var other = terms
                     other.priority = r.below(200).to[UInt32]()

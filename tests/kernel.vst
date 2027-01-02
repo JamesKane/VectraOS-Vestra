@@ -143,11 +143,17 @@ func accounts() {
     harness.check(status({ => try a.charge(1, &k) }) == .budget, "an ended account takes nothing")
     a.uncharge(400, &k)
     harness.check(root.used() == 100, "all of a has come back")
-    harness.check(account.count(&k) == 2, "and its record has gone")
+    // Its domain may still be held, and asked to make something.
+    harness.check(account.count(&k) == 3, "its record stays while it can be found")
+    harness.check(status({ => try a.charge(0, &k) }) == .budget, "and takes nothing")
+    a.release(&k)
+    harness.check(account.count(&k) == 2, "then it goes")
     // A child keeps its dead parent's record.
     let c = try! b.child(limit: 50, &k)
     b.end(&k)
+    b.release(&k)
     harness.check(root.used() == 50 && account.count(&k) == 3, "only c's limit is left")
+    c.release(&k) // either may come first
     c.end(&k)
     harness.check(root.used() == 0 && account.count(&k) == 1, "both have gone")
     // The nesting limit.
